@@ -1,0 +1,397 @@
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::str::FromStr;
+use thiserror::Error;
+use tiny_keccak::{Hasher, Keccak};
+
+#[derive(Debug, Error)]
+pub enum PrimitiveError {
+    #[error("invalid hex string: {0}")]
+    InvalidHex(String),
+    #[error("invalid length: expected {expected} bytes, got {actual}")]
+    InvalidLength { expected: usize, actual: usize },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Address(pub [u8; 20]);
+
+impl Address {
+    pub const ZERO: Self = Self([0u8; 20]);
+
+    pub fn from_slice(slice: &[u8]) -> Result<Self, PrimitiveError> {
+        if slice.len() != 20 {
+            return Err(PrimitiveError::InvalidLength {
+                expected: 20,
+                actual: slice.len(),
+            });
+        }
+        let mut out = [0u8; 20];
+        out.copy_from_slice(slice);
+        Ok(Self(out))
+    }
+
+    pub fn to_checksum(&self) -> String {
+        let lower = hex::encode(self.0);
+        let mut keccak = Keccak::v256();
+        let mut hash = [0u8; 32];
+        keccak.update(lower.as_bytes());
+        keccak.finalize(&mut hash);
+
+        let mut out = String::with_capacity(42);
+        out.push_str("0x");
+        for (i, ch) in lower.chars().enumerate() {
+            let nibble = if i % 2 == 0 {
+                hash[i / 2] >> 4
+            } else {
+                hash[i / 2] & 0x0f
+            };
+            if ch.is_ascii_alphabetic() && nibble >= 8 {
+                out.push(ch.to_ascii_uppercase());
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    pub fn to_hex_lower(&self) -> String {
+        format!("0x{}", hex::encode(self.0))
+    }
+
+    pub fn short(&self) -> String {
+        let full = self.to_checksum();
+        format!("{}...{}", &full[..10], &full[34..])
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.0 == [0u8; 20]
+    }
+}
+
+impl FromStr for Address {
+    type Err = PrimitiveError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let stripped = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+        let bytes = hex::decode(stripped).map_err(|e| PrimitiveError::InvalidHex(e.to_string()))?;
+        Self::from_slice(&bytes)
+    }
+}
+
+impl fmt::Display for Address {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_checksum())
+    }
+}
+
+impl fmt::Debug for Address {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_checksum())
+    }
+}
+
+impl Serialize for Address {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_checksum())
+    }
+}
+
+impl<'de> Deserialize<'de> for Address {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Address::from_str(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct H256(pub [u8; 32]);
+
+impl H256 {
+    pub const ZERO: Self = Self([0u8; 32]);
+
+    pub fn from_slice(slice: &[u8]) -> Result<Self, PrimitiveError> {
+        if slice.len() != 32 {
+            return Err(PrimitiveError::InvalidLength {
+                expected: 32,
+                actual: slice.len(),
+            });
+        }
+        let mut out = [0u8; 32];
+        out.copy_from_slice(slice);
+        Ok(Self(out))
+    }
+
+    pub fn to_hex(&self) -> String {
+        format!("0x{}", hex::encode(self.0))
+    }
+
+    pub fn short(&self) -> String {
+        let full = self.to_hex();
+        format!("{}...", &full[..16])
+    }
+
+    pub fn as_address(&self) -> Address {
+        let mut out = [0u8; 20];
+        out.copy_from_slice(&self.0[12..32]);
+        Address(out)
+    }
+}
+
+impl FromStr for H256 {
+    type Err = PrimitiveError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let stripped = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+        let bytes = hex::decode(stripped).map_err(|e| PrimitiveError::InvalidHex(e.to_string()))?;
+        Self::from_slice(&bytes)
+    }
+}
+
+impl fmt::Display for H256 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+impl fmt::Debug for H256 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+impl Serialize for H256 {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_hex())
+    }
+}
+
+impl<'de> Deserialize<'de> for H256 {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        H256::from_str(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Block {
+    pub number: u64,
+    pub hash: H256,
+    pub parent_hash: H256,
+    pub state_root: H256,
+    pub timestamp: u64,
+    pub miner: Address,
+    pub gas_limit: u64,
+    pub gas_used: u64,
+    pub base_fee_per_gas: Option<u128>,
+    pub blob_gas_used: Option<u64>,
+    pub excess_blob_gas: Option<u64>,
+    pub size: u64,
+    pub extra_data: Vec<u8>,
+    pub tx_count: u32,
+    pub withdrawals_count: u32,
+    pub total_fees_wei: u128,
+    pub burnt_fees_wei: u128,
+    pub tx_hashes: Vec<H256>,
+}
+
+impl Block {
+    pub fn reward_wei(&self) -> u128 {
+        self.total_fees_wei.saturating_sub(self.burnt_fees_wei)
+    }
+
+    pub fn gas_used_pct(&self) -> f64 {
+        if self.gas_limit == 0 {
+            0.0
+        } else {
+            (self.gas_used as f64 / self.gas_limit as f64) * 100.0
+        }
+    }
+
+    pub fn extra_data_utf8(&self) -> String {
+        let s = String::from_utf8_lossy(&self.extra_data);
+        let cleaned: String = s
+            .chars()
+            .filter(|c| c.is_ascii_graphic() || *c == ' ')
+            .collect();
+        if cleaned.trim().is_empty() {
+            format!("0x{}", hex::encode(&self.extra_data))
+        } else {
+            cleaned.trim().to_string()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Transaction {
+    pub hash: H256,
+    pub block_number: u64,
+    pub block_hash: H256,
+    pub tx_index: u32,
+    pub timestamp: u64,
+    pub tx_type: u8,
+    pub from: Address,
+    pub to: Option<Address>,
+    pub created_contract: Option<Address>,
+    pub value_wei: u128,
+    pub gas_limit: u64,
+    pub gas_used: u64,
+    pub gas_price: u128,
+    pub effective_gas_price: u128,
+    pub max_fee_per_gas: Option<u128>,
+    pub max_priority_fee_per_gas: Option<u128>,
+    pub nonce: u64,
+    pub input: Vec<u8>,
+    pub method_selector: Option<[u8; 4]>,
+    pub method_name: String,
+    pub action_summary: Option<String>,
+    pub status: bool,
+    pub blob_versioned_hashes: Vec<H256>,
+    pub logs: Vec<LogEntry>,
+    pub token_transfers: Vec<TokenTransfer>,
+}
+
+impl Transaction {
+    pub fn fee_wei(&self) -> u128 {
+        (self.gas_used as u128).saturating_mul(self.effective_gas_price)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub address: Address,
+    pub topics: Vec<H256>,
+    pub data: Vec<u8>,
+    pub block_number: u64,
+    pub tx_hash: H256,
+    pub tx_index: u32,
+    pub log_index: u32,
+    pub decoded_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TokenStandard {
+    Erc20,
+    Erc721,
+    Erc1155,
+}
+
+impl fmt::Display for TokenStandard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TokenStandard::Erc20 => write!(f, "ERC-20"),
+            TokenStandard::Erc721 => write!(f, "ERC-721"),
+            TokenStandard::Erc1155 => write!(f, "ERC-1155"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenTransfer {
+    pub standard: TokenStandard,
+    pub token_address: Address,
+    pub from: Address,
+    pub to: Address,
+    pub amount_hex: String,
+    pub token_id_hex: Option<String>,
+    pub block_number: u64,
+    pub tx_hash: H256,
+    pub log_index: u32,
+    pub timestamp: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenInfo {
+    pub address: Address,
+    pub standard: TokenStandard,
+    pub name: String,
+    pub symbol: String,
+    pub decimals: u8,
+    pub total_supply_hex: Option<String>,
+    pub transfers_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContractInfo {
+    pub address: Address,
+    pub name: String,
+    pub compiler_version: String,
+    pub evm_version: Option<String>,
+    pub optimizer_enabled: bool,
+    pub optimizer_runs: u32,
+    pub abi_json: String,
+    pub source_code: String,
+    pub verified: bool,
+    pub proxy_implementation: Option<Address>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CallTrace {
+    pub call_type: String,
+    pub from: Address,
+    pub to: Option<Address>,
+    pub value_wei: u128,
+    pub gas: u64,
+    pub gas_used: u64,
+    pub input: Vec<u8>,
+    pub output: Vec<u8>,
+    pub error: Option<String>,
+    pub calls: Vec<CallTrace>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DailyStat {
+    pub date: String,
+    pub tx_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChainStats {
+    pub chain_id: u64,
+    pub network_name: String,
+    pub head_block: u64,
+    pub safe_block: u64,
+    pub finalized_block: u64,
+    pub indexed_blocks: u64,
+    pub indexed_txs: u64,
+    pub indexed_token_transfers: u64,
+    pub base_fee_wei: u128,
+    pub priority_fee_wei: u128,
+    pub blob_base_fee_wei: u128,
+    pub tps: f64,
+    pub eth_price_usd: f64,
+    pub eth_change_24h_pct: f64,
+    pub ethrex_client_version: String,
+    pub daily_tx_history: Vec<DailyStat>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveEvent {
+    pub block: Block,
+    pub latest_txs: Vec<Transaction>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eip55_checksum_matches_standard() {
+        let addr: Address = "0xdac17f958d2ee523a2206206994597c13d831ec7".parse().unwrap();
+        assert_eq!(
+            addr.to_checksum(),
+            "0xdAC17F958D2ee523a2206206994597C13D831ec7"
+        );
+    }
+
+    #[test]
+    fn h256_to_address_extracts_low_20_bytes() {
+        let topic: H256 =
+            "0x000000000000000000000000a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+                .parse()
+                .unwrap();
+        assert_eq!(
+            topic.as_address().to_checksum(),
+            "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
+        );
+    }
+}

@@ -1,0 +1,27 @@
+# Fast local development stack (uses an external ethrex RPC or local ethrex --dev)
+services:
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8-alpine
+    ports:
+      - "127.0.0.1:8123:8123"
+    environment:
+      CLICKHOUSE_DB: ethrex_scan
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    volumes:
+      - ./migrations/clickhouse:/docker-entrypoint-initdb.d:ro
+
+  postgres:
+    image: postgres:17-alpine
+    ports:
+      - "127.0.0.1:5432:5432"
+    environment:
+      POSTGRES_DB: ethrex_scan
+      POSTGRES_USER: ethrex_scan
+      POSTGRES_PASSWORD: ethrex_scan_dev
+    volumes:
+      - ./migrations/postgres:/docker-entrypoint-initdb.d:ro
+
+  valkey:
+    image: valkey/valkey:8-alpine
+    ports:
+      - "127.0.0.1:6379:6379"

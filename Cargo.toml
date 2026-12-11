@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/primitives",
+    "crates/ethrex-client",
+    "crates/storage",
+    "crates/decoder",
+    "crates/indexer",
+    "crates/api",
+    "crates/web",
+    "cmd/ethrex-scan",
+]
+default-members = ["cmd/ethrex-scan"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/lambdaclass/ethrex-scan"
+description = "Ultra-fast open-source Ethereum block explorer powered by ethrex"
+
+[workspace.dependencies]
+ethrex-scan-primitives = { path = "crates/primitives" }
+ethrex-scan-client = { path = "crates/ethrex-client" }
+ethrex-scan-storage = { path = "crates/storage" }
+ethrex-scan-decoder = { path = "crates/decoder" }
+ethrex-scan-indexer = { path = "crates/indexer" }
+ethrex-scan-api = { path = "crates/api" }
+ethrex-scan-web = { path = "crates/web" }
+
+anyhow = "1"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["macros"] }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+futures = "0.3"
+hex = "0.4"
+maud = "0.27"
+parking_lot = "0.12"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tiny-keccak = { version = "2", features = ["keccak"] }
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["compression-br", "compression-gzip", "cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

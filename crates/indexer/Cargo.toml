@@ -1,0 +1,15 @@
+[package]
+name = "ethrex-scan-indexer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ethrex-scan-client.workspace = true
+ethrex-scan-decoder.workspace = true
+ethrex-scan-primitives.workspace = true
+ethrex-scan-storage.workspace = true
+futures.workspace = true
+tokio.workspace = true
+tracing.workspace = true

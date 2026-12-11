@@ -1,0 +1,121 @@
+services:
+  setup_jwt:
+    image: alpine:3.21
+    volumes:
+      - secrets:/secrets
+    command: sh -c 'apk add --no-cache openssl && [ -f /secrets/jwt.hex ] || (openssl rand -hex 32 | tr -d "\n" > /secrets/jwt.hex)'
+
+  lighthouse:
+    container_name: ethrex-scan-lighthouse
+    image: sigp/lighthouse:latest
+    ports:
+      - "9000:9000/tcp"
+      - "9000:9000/udp"
+      - "9001:9001/udp"
+      - "127.0.0.1:5052:5052"
+    volumes:
+      - secrets:/secrets
+      - lighthouse-data:/root/.lighthouse
+    command: >
+      lighthouse
+      --network ${ETHREX_NETWORK:-mainnet}
+      beacon
+      --http
+      --http-address 0.0.0.0
+      --execution-endpoint http://ethrex:8551
+      --execution-jwt /secrets/jwt.hex
+      --checkpoint-sync-url https://${ETHREX_NETWORK:-mainnet}-checkpoint-sync.attestant.io
+      --checkpoint-sync-url-timeout 600
+    depends_on:
+      setup_jwt:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  ethrex:
+    container_name: ethrex-scan-node
+    image: ghcr.io/lambdaclass/ethrex:main
+    ports:
+      - "127.0.0.1:8545:8545"
+    volumes:
+      - secrets:/secrets
+      - ethrex-data:/data
+    command: >
+      --http.addr 0.0.0.0
+      --http.port 8545
+      --network ${ETHREX_NETWORK:-mainnet}
+      --authrpc.addr 0.0.0.0
+      --authrpc.port 8551
+      --authrpc.jwtsecret /secrets/jwt.hex
+      --syncmode snap
+      --datadir /data
+    ulimits:
+      nofile: 1000000
+    depends_on:
+      setup_jwt:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  clickhouse:
+    container_name: ethrex-scan-clickhouse
+    image: clickhouse/clickhouse-server:24.8-alpine
+    ports:
+      - "127.0.0.1:8123:8123"
+      - "127.0.0.1:9009:9000"
+    environment:
+      CLICKHOUSE_DB: ethrex_scan
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+      - ./migrations/clickhouse:/docker-entrypoint-initdb.d:ro
+    ulimits:
+      nofile: 262144
+    restart: unless-stopped
+
+  postgres:
+    container_name: ethrex-scan-postgres
+    image: postgres:17-alpine
+    ports:
+      - "127.0.0.1:5432:5432"
+    environment:
+      POSTGRES_DB: ethrex_scan
+      POSTGRES_USER: ethrex_scan
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ethrex_scan_dev}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./migrations/postgres:/docker-entrypoint-initdb.d:ro
+    restart: unless-stopped
+
+  valkey:
+    container_name: ethrex-scan-valkey
+    image: valkey/valkey:8-alpine
+    ports:
+      - "127.0.0.1:6379:6379"
+    restart: unless-stopped
+
+  ethrex-scan:
+    container_name: ethrex-scan-app
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "${ETHREX_SCAN_PORT:-3000}:3000"
+    environment:
+      ETHREX_SCAN_BIND: 0.0.0.0:3000
+      ETHREX_RPC_URL: ${ETHREX_RPC_URL:-http://ethrex:8545}
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_DB: ethrex_scan
+      INITIAL_BACKFILL_BLOCKS: ${INITIAL_BACKFILL_BLOCKS:-20}
+      RUST_LOG: ${RUST_LOG:-info}
+    depends_on:
+      - ethrex
+      - clickhouse
+      - postgres
+      - valkey
+    restart: unless-stopped
+
+volumes:
+  secrets:
+  lighthouse-data:
+  ethrex-data:
+  clickhouse-data:
+  postgres-data:

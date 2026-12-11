@@ -1,0 +1,9 @@
+[package]
+name = "ethrex-scan-decoder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ethrex-scan-primitives.workspace = true
+hex.workspace = true

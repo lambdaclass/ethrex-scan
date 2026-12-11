@@ -1,0 +1,408 @@
+use anyhow::Result;
+use ethrex_scan_client::{EthrexClient, RpcBlock, RpcReceipt, decode_hex_bytes};
+use ethrex_scan_decoder::{
+    decode_event_name, decode_method_name, extract_token_transfers, synthesize_action_summary,
+};
+use ethrex_scan_primitives::{
+    Block, H256, LiveEvent, LogEntry, Transaction, parse_hex_u64, parse_hex_u128,
+};
+use ethrex_scan_storage::ExplorerStore;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::broadcast;
+use tracing::{debug, info, warn};
+
+pub struct IndexerConfig {
+    pub initial_backfill_blocks: u64,
+    pub poll_interval: Duration,
+    pub concurrency: usize,
+}
+
+impl Default for IndexerConfig {
+    fn default() -> Self {
+        Self {
+            initial_backfill_blocks: 20,
+            poll_interval: Duration::from_millis(1500),
+            concurrency: 8,
+        }
+    }
+}
+
+pub struct Indexer {
+    client: Arc<EthrexClient>,
+    store: Arc<dyn ExplorerStore>,
+    live_tx: broadcast::Sender<LiveEvent>,
+    config: IndexerConfig,
+}
+
+impl Indexer {
+    pub fn new(
+        client: Arc<EthrexClient>,
+        store: Arc<dyn ExplorerStore>,
+        live_tx: broadcast::Sender<LiveEvent>,
+        config: IndexerConfig,
+    ) -> Self {
+        Self {
+            client,
+            store,
+            live_tx,
+            config,
+        }
+    }
+
+    pub async fn run(self: Arc<Self>) {
+        info!(
+            "Starting ethrex indexer against {}",
+            self.client.endpoint_label()
+        );
+        self.refresh_chain_metadata().await;
+
+        let mut last_indexed: Option<(u64, H256)> = None;
+
+        loop {
+            match self.client.block_number().await {
+                Ok(head) => {
+                    if last_indexed.is_none() {
+                        let start = head.saturating_sub(self.config.initial_backfill_blocks.saturating_sub(1));
+                        info!("Bootstrapping recent blocks {start}..={head} from ethrex");
+                        for num in start..=head {
+                            match self.index_block(num, true).await {
+                                Ok(Some(block)) => {
+                                    last_indexed = Some((block.number, block.hash));
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    warn!("Failed to bootstrap block {num}: {err}");
+                                    break;
+                                }
+                            }
+                        }
+                    } else if let Some((prev_num, prev_hash)) = last_indexed
+                        && head > prev_num
+                    {
+                        for num in (prev_num + 1)..=head {
+                            match self.fetch_and_normalize_block(num).await {
+                                Ok(Some((block, txs))) => {
+                                    // Reorg check on consecutive block
+                                    if num == prev_num + 1 && block.parent_hash != prev_hash {
+                                        warn!(
+                                            "Reorg detected at block {num} (expected parent {prev_hash}, got {}); rolling back 8 blocks",
+                                            block.parent_hash
+                                        );
+                                        let rollback_to = prev_num.saturating_sub(8);
+                                        let _ = self.store.rollback_from_block(rollback_to).await;
+                                        last_indexed = None;
+                                        break;
+                                    }
+                                    let latest_txs = txs.iter().take(6).cloned().collect();
+                                    let bnum = block.number;
+                                    let bhash = block.hash;
+                                    if let Err(err) =
+                                        self.store.insert_block_with_txs(block.clone(), txs).await
+                                    {
+                                        warn!("Store insert error at block {bnum}: {err}");
+                                        break;
+                                    }
+                                    last_indexed = Some((bnum, bhash));
+                                    let _ = self.live_tx.send(LiveEvent { block, latest_txs });
+                                    debug!("Indexed live block #{bnum}");
+                                }
+                                Ok(None) => break,
+                                Err(err) => {
+                                    warn!("Failed indexing live block {num}: {err}");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    self.refresh_gas_and_stats().await;
+                }
+                Err(err) => {
+                    warn!(
+                        "Waiting for ethrex node at {}: {err}",
+                        self.client.endpoint_label()
+                    );
+                }
+            }
+            tokio::time::sleep(self.config.poll_interval).await;
+        }
+    }
+
+    async fn refresh_chain_metadata(&self) {
+        if let Ok(mut stats) = self.store.get_stats().await {
+            if let Ok(cid) = self.client.chain_id().await {
+                stats.chain_id = cid;
+                stats.network_name = chain_id_to_name(cid).to_string();
+            }
+            if let Ok(ver) = self.client.client_version().await {
+                stats.ethrex_client_version = ver;
+            }
+            let _ = self.store.update_stats(stats).await;
+        }
+    }
+
+    async fn refresh_gas_and_stats(&self) {
+        if let Ok(mut stats) = self.store.get_stats().await {
+            if let Ok(gas_price) = self.client.gas_price().await {
+                stats.base_fee_wei = gas_price;
+            }
+            if let Ok(prio) = self.client.max_priority_fee_per_gas().await {
+                stats.priority_fee_wei = prio;
+            }
+            if let Ok(blob_fee) = self.client.blob_base_fee().await {
+                stats.blob_base_fee_wei = blob_fee;
+            }
+            // Compute recent TPS over latest blocks
+            if let Ok(recent) = self.store.list_blocks(1, 10).await
+                && recent.items.len() >= 2
+            {
+                let newest = &recent.items[0];
+                let oldest = &recent.items[recent.items.len() - 1];
+                let dt = newest.timestamp.saturating_sub(oldest.timestamp).max(1);
+                let total_txs: u64 = recent.items.iter().map(|b| b.tx_count as u64).sum();
+                stats.tps = total_txs as f64 / dt as f64;
+                if let Some(bf) = newest.base_fee_per_gas {
+                    stats.base_fee_wei = bf;
+                }
+            }
+            let _ = self.store.update_stats(stats).await;
+        }
+    }
+
+    pub async fn index_block(&self, number: u64, broadcast_live: bool) -> Result<Option<Block>> {
+        let Some((block, txs)) = self.fetch_and_normalize_block(number).await? else {
+            return Ok(None);
+        };
+        let latest_txs = txs.iter().take(6).cloned().collect();
+        self.store.insert_block_with_txs(block.clone(), txs).await?;
+        if broadcast_live {
+            let _ = self.live_tx.send(LiveEvent {
+                block: block.clone(),
+                latest_txs,
+            });
+        }
+        Ok(Some(block))
+    }
+
+    pub async fn fetch_and_normalize_block(
+        &self,
+        number: u64,
+    ) -> Result<Option<(Block, Vec<Transaction>)>> {
+        let Some(rpc_block) = self.client.get_block_by_number(number).await? else {
+            return Ok(None);
+        };
+        let receipts = match self.client.get_block_receipts(number).await {
+            Ok(Some(r)) => r,
+            _ => Vec::new(),
+        };
+        Ok(Some(normalize_block(rpc_block, receipts)))
+    }
+}
+
+/// On-demand historical block lookup (falls back directly to ethrex RPC if not yet indexed).
+pub async fn fetch_block_on_demand(
+    client: &EthrexClient,
+    store: &dyn ExplorerStore,
+    number: u64,
+) -> Result<Option<Block>> {
+    if let Some(b) = store.get_block_by_number(number).await? {
+        return Ok(Some(b));
+    }
+    let Some(rpc_block) = client.get_block_by_number(number).await? else {
+        return Ok(None);
+    };
+    let receipts = client
+        .get_block_receipts(number)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let (block, txs) = normalize_block(rpc_block, receipts);
+    store.insert_block_with_txs(block.clone(), txs).await?;
+    Ok(Some(block))
+}
+
+/// On-demand historical transaction lookup directly from ethrex RPC.
+pub async fn fetch_tx_on_demand(
+    client: &EthrexClient,
+    store: &dyn ExplorerStore,
+    hash: H256,
+) -> Result<Option<Transaction>> {
+    if let Some(tx) = store.get_tx(hash).await? {
+        return Ok(Some(tx));
+    }
+    let Some(rpc_tx) = client.get_transaction_by_hash(hash).await? else {
+        return Ok(None);
+    };
+    if let Some(bnum_hex) = &rpc_tx.block_number {
+        let bnum = parse_hex_u64(bnum_hex);
+        let _ = fetch_block_on_demand(client, store, bnum).await;
+        if let Some(tx) = store.get_tx(hash).await? {
+            return Ok(Some(tx));
+        }
+    }
+    Ok(None)
+}
+
+pub fn normalize_block(
+    rpc_block: RpcBlock,
+    receipts: Vec<RpcReceipt>,
+) -> (Block, Vec<Transaction>) {
+    let number = parse_hex_u64(&rpc_block.number);
+    let timestamp = parse_hex_u64(&rpc_block.timestamp);
+    let gas_limit = parse_hex_u64(&rpc_block.gas_limit);
+    let gas_used = parse_hex_u64(&rpc_block.gas_used);
+    let base_fee_per_gas = rpc_block.base_fee_per_gas.as_deref().map(parse_hex_u128);
+    let blob_gas_used = rpc_block.blob_gas_used.as_deref().map(parse_hex_u64);
+    let excess_blob_gas = rpc_block.excess_blob_gas.as_deref().map(parse_hex_u64);
+    let size = rpc_block.size.as_deref().map(parse_hex_u64).unwrap_or(0);
+    let extra_data = decode_hex_bytes(&rpc_block.extra_data);
+    let withdrawals_count = rpc_block
+        .withdrawals
+        .as_ref()
+        .map(|w| w.len() as u32)
+        .unwrap_or(0);
+
+    let receipt_map: HashMap<H256, RpcReceipt> = receipts
+        .into_iter()
+        .map(|r| (r.transaction_hash, r))
+        .collect();
+
+    let mut txs = Vec::with_capacity(rpc_block.transactions.len());
+    let mut tx_hashes = Vec::with_capacity(rpc_block.transactions.len());
+    let mut total_fees_wei: u128 = 0;
+
+    for (idx, rtx) in rpc_block.transactions.into_iter().enumerate() {
+        let tx_hash = rtx.hash;
+        tx_hashes.push(tx_hash);
+        let receipt = receipt_map.get(&tx_hash);
+        let input = decode_hex_bytes(&rtx.input);
+        let (method_selector, method_name) = decode_method_name(&input, rtx.to);
+        let gas_limit_tx = parse_hex_u64(&rtx.gas);
+        let gas_price = rtx.gas_price.as_deref().map(parse_hex_u128).unwrap_or(0);
+        let max_fee = rtx.max_fee_per_gas.as_deref().map(parse_hex_u128);
+        let max_prio = rtx.max_priority_fee_per_gas.as_deref().map(parse_hex_u128);
+        let value_wei = parse_hex_u128(&rtx.value);
+        let tx_index = rtx
+            .transaction_index
+            .as_deref()
+            .map(|s| parse_hex_u64(s) as u32)
+            .unwrap_or(idx as u32);
+        let tx_type = rtx
+            .tx_type
+            .as_deref()
+            .map(|s| parse_hex_u64(s) as u8)
+            .unwrap_or(0);
+
+        let (gas_used_tx, effective_gas_price, status, created_contract, logs) =
+            if let Some(rcpt) = receipt {
+                let gu = parse_hex_u64(&rcpt.gas_used);
+                let egp = rcpt
+                    .effective_gas_price
+                    .as_deref()
+                    .map(parse_hex_u128)
+                    .unwrap_or(gas_price);
+                let ok = rcpt
+                    .status
+                    .as_deref()
+                    .map(|s| parse_hex_u64(s) != 0)
+                    .unwrap_or(true);
+                let logs = rcpt
+                    .logs
+                    .iter()
+                    .enumerate()
+                    .map(|(li, rl)| LogEntry {
+                        address: rl.address,
+                        topics: rl.topics.clone(),
+                        data: decode_hex_bytes(&rl.data),
+                        block_number: number,
+                        tx_hash,
+                        tx_index,
+                        log_index: rl
+                            .log_index
+                            .as_deref()
+                            .map(|s| parse_hex_u64(s) as u32)
+                            .unwrap_or(li as u32),
+                        decoded_name: rl.topics.first().and_then(decode_event_name),
+                    })
+                    .collect();
+                (gu, egp, ok, rcpt.contract_address, logs)
+            } else {
+                (gas_limit_tx, gas_price, true, None, Vec::new())
+            };
+
+        total_fees_wei =
+            total_fees_wei.saturating_add((gas_used_tx as u128).saturating_mul(effective_gas_price));
+
+        let token_transfers = extract_token_transfers(&logs, timestamp);
+        let action_summary =
+            synthesize_action_summary(rtx.to, value_wei, &method_name, &logs, &token_transfers);
+
+        txs.push(Transaction {
+            hash: tx_hash,
+            block_number: number,
+            block_hash: rpc_block.hash,
+            tx_index,
+            timestamp,
+            tx_type,
+            from: rtx.from,
+            to: rtx.to,
+            created_contract,
+            value_wei,
+            gas_limit: gas_limit_tx,
+            gas_used: gas_used_tx,
+            gas_price,
+            effective_gas_price,
+            max_fee_per_gas: max_fee,
+            max_priority_fee_per_gas: max_prio,
+            nonce: parse_hex_u64(&rtx.nonce),
+            input,
+            method_selector,
+            method_name,
+            action_summary,
+            status,
+            blob_versioned_hashes: rtx.blob_versioned_hashes.unwrap_or_default(),
+            logs,
+            token_transfers,
+        });
+    }
+
+    let burnt_fees_wei = base_fee_per_gas
+        .map(|bf| bf.saturating_mul(gas_used as u128))
+        .unwrap_or(0);
+
+    let block = Block {
+        number,
+        hash: rpc_block.hash,
+        parent_hash: rpc_block.parent_hash,
+        state_root: rpc_block.state_root,
+        timestamp,
+        miner: rpc_block.miner,
+        gas_limit,
+        gas_used,
+        base_fee_per_gas,
+        blob_gas_used,
+        excess_blob_gas,
+        size,
+        extra_data,
+        tx_count: tx_hashes.len() as u32,
+        withdrawals_count,
+        total_fees_wei,
+        burnt_fees_wei,
+        tx_hashes,
+    };
+
+    (block, txs)
+}
+
+pub fn chain_id_to_name(chain_id: u64) -> &'static str {
+    match chain_id {
+        1 => "Ethereum Mainnet",
+        11155111 => "Sepolia Testnet",
+        17000 => "Holesky Testnet",
+        560048 => "Hoodi Testnet",
+        31337 => "Local Devnet",
+        _ => "Ethereum EVM",
+    }
+}

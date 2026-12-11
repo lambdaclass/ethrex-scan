@@ -1,0 +1,120 @@
+use anyhow::Result;
+use axum::Router;
+use clap::Parser;
+use ethrex_scan_api::ApiState;
+use ethrex_scan_client::EthrexClient;
+use ethrex_scan_indexer::{Indexer, IndexerConfig};
+use ethrex_scan_primitives::LiveEvent;
+use ethrex_scan_storage::{ExplorerStore, clickhouse::ClickHouseStore, memory::MemoryStore};
+use ethrex_scan_web::WebState;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::broadcast;
+use tower_http::compression::CompressionLayer;
+use tower_http::cors::CorsLayer;
+use tower_http::trace::TraceLayer;
+use tracing::info;
+use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "ethrex-scan",
+    about = "Ultra-fast open-source Ethereum block explorer powered by ethrex"
+)]
+struct Args {
+    /// Address and port to bind the HTTP server to
+    #[arg(long, env = "ETHREX_SCAN_BIND", default_value = "0.0.0.0:3000")]
+    bind: SocketAddr,
+
+    /// ethrex JSON-RPC HTTP URL or Unix IPC socket path
+    #[arg(long, env = "ETHREX_RPC_URL", default_value = "http://127.0.0.1:8545")]
+    ethrex_rpc: String,
+
+    /// Optional ClickHouse HTTP URL (e.g. http://127.0.0.1:8123) for durable Mainnet storage
+    #[arg(long, env = "CLICKHOUSE_URL")]
+    clickhouse_url: Option<String>,
+
+    /// ClickHouse database name
+    #[arg(long, env = "CLICKHOUSE_DB", default_value = "ethrex_scan")]
+    clickhouse_db: String,
+
+    /// Number of recent blocks to backfill immediately on startup
+    #[arg(long, env = "INITIAL_BACKFILL_BLOCKS", default_value_t = 20)]
+    backfill_blocks: u64,
+
+    /// Polling interval in milliseconds for new head blocks from ethrex
+    #[arg(long, env = "POLL_INTERVAL_MS", default_value_t = 1500)]
+    poll_interval_ms: u64,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let args = Args::parse();
+    let client = Arc::new(EthrexClient::from_url_or_ipc(&args.ethrex_rpc));
+
+    let store: Arc<dyn ExplorerStore> = if let Some(ch_url) = args.clickhouse_url {
+        info!("Using hybrid ClickHouse ({ch_url}) + hot memory store");
+        Arc::new(ClickHouseStore::new(
+            ch_url,
+            args.clickhouse_db,
+            1,
+            "Ethereum Mainnet".to_string(),
+        ))
+    } else {
+        info!("Using fast in-memory indexed store (pass --clickhouse-url for persistent ClickHouse)");
+        Arc::new(MemoryStore::new(1, "Ethereum Mainnet".to_string()))
+    };
+
+    let (live_tx, _) = broadcast::channel::<LiveEvent>(128);
+
+    let indexer = Arc::new(Indexer::new(
+        client.clone(),
+        store.clone(),
+        live_tx.clone(),
+        IndexerConfig {
+            initial_backfill_blocks: args.backfill_blocks,
+            poll_interval: Duration::from_millis(args.poll_interval_ms),
+            concurrency: 8,
+        },
+    ));
+    tokio::spawn(indexer.run());
+
+    let web_router = ethrex_scan_web::router(WebState {
+        store: store.clone(),
+        client: client.clone(),
+    });
+    let api_router = ethrex_scan_api::router(ApiState {
+        store,
+        client,
+        live_tx,
+    });
+
+    let app = Router::new()
+        .merge(web_router)
+        .merge(api_router)
+        .layer(CompressionLayer::new())
+        .layer(CorsLayer::permissive())
+        .layer(TraceLayer::new_for_http());
+
+    info!(
+        "ethrex-scan listening on http://{} (ethrex backend: {})",
+        args.bind, args.ethrex_rpc
+    );
+    let listener = tokio::net::TcpListener::bind(args.bind).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+    info!("Shutting down ethrex-scan...");
+}

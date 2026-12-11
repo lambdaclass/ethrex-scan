@@ -1,0 +1,7 @@
+target/
+result
+result-*
+.git/
+.direnv/
+*.log
+.env

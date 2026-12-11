@@ -1,0 +1,343 @@
+pub mod layout;
+pub mod pages;
+pub mod style;
+
+use axum::{
+    Router,
+    extract::{Path, Query, State},
+    http::{HeaderValue, StatusCode, header},
+    response::{IntoResponse, Redirect, Response},
+    routing::get,
+};
+use ethrex_scan_client::EthrexClient;
+use ethrex_scan_indexer::{fetch_block_on_demand, fetch_tx_on_demand};
+use ethrex_scan_primitives::{Address, H256, format_eth, format_utc};
+use ethrex_scan_storage::ExplorerStore;
+use layout::HtmlPage;
+use serde::Deserialize;
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct WebState {
+    pub store: Arc<dyn ExplorerStore>,
+    pub client: Arc<EthrexClient>,
+}
+
+pub fn router(state: WebState) -> Router {
+    Router::new()
+        .route("/", get(home))
+        .route("/assets/app.css", get(serve_css))
+        .route("/assets/app.js", get(serve_js))
+        .route("/blocks", get(blocks_list))
+        .route("/block/{id}", get(block_detail))
+        .route("/txs", get(txs_list))
+        .route("/tx/{hash}", get(tx_detail))
+        .route("/address/{addr}", get(address_detail))
+        .route("/export/address/{addr}", get(export_address_csv))
+        .route("/token/{addr}", get(token_detail))
+        .route("/tokens", get(tokens_list))
+        .route("/tokentxns", get(tokentxns_list))
+        .route("/gastracker", get(gas_tracker))
+        .route("/verifyContract", get(verify_contract))
+        .route("/apis", get(apis_docs))
+        .route("/search", get(search_redirect))
+        .with_state(state)
+}
+
+async fn serve_css() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("text/css; charset=utf-8")),
+            (header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600")),
+        ],
+        style::STYLESHEET,
+    )
+}
+
+async fn serve_js() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("application/javascript; charset=utf-8")),
+            (header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600")),
+        ],
+        style::INLINE_JS,
+    )
+}
+
+async fn home(State(state): State<WebState>) -> HtmlPage {
+    let stats = state.store.get_stats().await.unwrap();
+    let blocks = state
+        .store
+        .list_blocks(1, 6)
+        .await
+        .map(|p| p.items)
+        .unwrap_or_default();
+    let txs = state
+        .store
+        .list_txs(None, None, 1, 6)
+        .await
+        .map(|p| p.items)
+        .unwrap_or_default();
+    pages::home_page(&stats, &blocks, &txs)
+}
+
+#[derive(Deserialize)]
+struct PageParams {
+    p: Option<usize>,
+    block: Option<u64>,
+    tab: Option<String>,
+    a: Option<String>,
+}
+
+async fn blocks_list(State(state): State<WebState>, Query(q): Query<PageParams>) -> HtmlPage {
+    let stats = state.store.get_stats().await.unwrap();
+    let page = state
+        .store
+        .list_blocks(q.p.unwrap_or(1), 25)
+        .await
+        .unwrap();
+    pages::blocks_page(&stats, &page)
+}
+
+async fn block_detail(State(state): State<WebState>, Path(id): Path<String>) -> Response {
+    let stats = state.store.get_stats().await.unwrap();
+    let block = if let Ok(num) = id.parse::<u64>() {
+        fetch_block_on_demand(&state.client, state.store.as_ref(), num)
+            .await
+            .ok()
+            .flatten()
+    } else if let Ok(hash) = id.parse::<H256>() {
+        state.store.get_block_by_hash(hash).await.ok().flatten()
+    } else {
+        None
+    };
+
+    match block {
+        Some(b) => pages::block_detail_page(&stats, &b).into_response(),
+        None => (StatusCode::NOT_FOUND, pages::not_found_page(&stats, &id)).into_response(),
+    }
+}
+
+async fn txs_list(State(state): State<WebState>, Query(q): Query<PageParams>) -> HtmlPage {
+    let stats = state.store.get_stats().await.unwrap();
+    let addr = q.a.as_deref().and_then(|s| s.parse::<Address>().ok());
+    let page = state
+        .store
+        .list_txs(q.block, addr, q.p.unwrap_or(1), 25)
+        .await
+        .unwrap();
+    pages::txs_page(&stats, &page, q.block)
+}
+
+async fn tx_detail(
+    State(state): State<WebState>,
+    Path(hash_str): Path<String>,
+    Query(q): Query<PageParams>,
+) -> Response {
+    let stats = state.store.get_stats().await.unwrap();
+    let Ok(hash) = hash_str.parse::<H256>() else {
+        return (StatusCode::NOT_FOUND, pages::not_found_page(&stats, &hash_str)).into_response();
+    };
+    let tx = fetch_tx_on_demand(&state.client, state.store.as_ref(), hash)
+        .await
+        .ok()
+        .flatten();
+    let Some(tx) = tx else {
+        return (StatusCode::NOT_FOUND, pages::not_found_page(&stats, &hash_str)).into_response();
+    };
+    let tab = q.tab.as_deref().unwrap_or("overview");
+    let (trace, trace_err) = if tab == "traces" {
+        match state.client.debug_trace_transaction(hash).await {
+            Ok(t) => (Some(t), None),
+            Err(e) => (None, Some(format!("ethrex debug_traceTransaction error: {e}"))),
+        }
+    } else {
+        (None, None)
+    };
+    pages::tx_detail_page(&stats, &tx, tab, trace.as_ref(), trace_err.as_deref()).into_response()
+}
+
+async fn address_detail(
+    State(state): State<WebState>,
+    Path(addr_str): Path<String>,
+    Query(q): Query<PageParams>,
+) -> Response {
+    let stats = state.store.get_stats().await.unwrap();
+    let Ok(addr) = addr_str.parse::<Address>() else {
+        return (StatusCode::NOT_FOUND, pages::not_found_page(&stats, &addr_str)).into_response();
+    };
+    let (balance_res, nonce_res, code_res) = tokio::join!(
+        state.client.get_balance(addr),
+        state.client.get_transaction_count(addr),
+        state.client.get_code(addr),
+    );
+    let balance = balance_res.unwrap_or(0);
+    let nonce = nonce_res.unwrap_or(0);
+    let code = code_res.unwrap_or_default();
+    let is_contract = !code.is_empty();
+
+    let contract = state.store.get_contract(addr).await.ok().flatten();
+    let page_num = q.p.unwrap_or(1);
+    let txs = state
+        .store
+        .list_txs(None, Some(addr), page_num, 25)
+        .await
+        .unwrap();
+    let transfers = state
+        .store
+        .list_token_transfers(None, Some(addr), page_num, 25)
+        .await
+        .unwrap();
+    let tab = q.tab.as_deref().unwrap_or("txs");
+
+    pages::address_page(
+        &stats,
+        addr,
+        balance,
+        nonce,
+        is_contract,
+        code.len(),
+        contract.as_ref(),
+        &txs,
+        &transfers,
+        tab,
+    )
+    .into_response()
+}
+
+async fn export_address_csv(
+    State(state): State<WebState>,
+    Path(addr_csv): Path<String>,
+) -> Response {
+    let addr_str = addr_csv.strip_suffix(".csv").unwrap_or(&addr_csv);
+    let Ok(addr) = addr_str.parse::<Address>() else {
+        return (StatusCode::BAD_REQUEST, "invalid address").into_response();
+    };
+    let txs = state
+        .store
+        .list_txs(None, Some(addr), 1, 100)
+        .await
+        .map(|p| p.items)
+        .unwrap_or_default();
+    let mut csv = String::from("Txhash,Blockno,DateTime_UTC,From,To,Value_ETH,TxnFee_ETH,Method,Status\n");
+    for t in txs {
+        csv.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{}\n",
+            t.hash,
+            t.block_number,
+            format_utc(t.timestamp),
+            t.from,
+            t.to.map(|a| a.to_checksum()).unwrap_or_default(),
+            format_eth(t.value_wei),
+            format_eth(t.fee_wei()),
+            t.method_name,
+            if t.status { "Success" } else { "Fail" }
+        ));
+    }
+    (
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("text/csv; charset=utf-8")),
+            (
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_str(&format!("attachment; filename=\"{}.csv\"", addr.to_checksum()))
+                    .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+            ),
+        ],
+        csv,
+    )
+        .into_response()
+}
+
+async fn token_detail(
+    State(state): State<WebState>,
+    Path(addr_str): Path<String>,
+    Query(q): Query<PageParams>,
+) -> Response {
+    let stats = state.store.get_stats().await.unwrap();
+    let Ok(addr) = addr_str.parse::<Address>() else {
+        return (StatusCode::NOT_FOUND, pages::not_found_page(&stats, &addr_str)).into_response();
+    };
+    let holder = q.a.as_deref().and_then(|s| s.parse::<Address>().ok());
+    let info = state.store.get_token_info(addr).await.ok().flatten();
+    let transfers = state
+        .store
+        .list_token_transfers(Some(addr), holder, q.p.unwrap_or(1), 25)
+        .await
+        .unwrap();
+    pages::token_page(&stats, addr, info.as_ref(), holder, &transfers).into_response()
+}
+
+async fn tokens_list(State(state): State<WebState>) -> HtmlPage {
+    let stats = state.store.get_stats().await.unwrap();
+    let tokens = state.store.list_tokens(100).await.unwrap_or_default();
+    pages::tokens_list_page(&stats, &tokens)
+}
+
+async fn tokentxns_list(State(state): State<WebState>, Query(q): Query<PageParams>) -> HtmlPage {
+    let stats = state.store.get_stats().await.unwrap();
+    let page = state
+        .store
+        .list_token_transfers(None, None, q.p.unwrap_or(1), 25)
+        .await
+        .unwrap();
+    pages::tokentxns_page(&stats, &page)
+}
+
+async fn gas_tracker(State(state): State<WebState>) -> HtmlPage {
+    let stats = state.store.get_stats().await.unwrap();
+    pages::gas_tracker_page(&stats)
+}
+
+async fn verify_contract(State(state): State<WebState>, Query(q): Query<PageParams>) -> HtmlPage {
+    let stats = state.store.get_stats().await.unwrap();
+    pages::verify_contract_page(&stats, q.a.as_deref())
+}
+
+async fn apis_docs(State(state): State<WebState>) -> HtmlPage {
+    let stats = state.store.get_stats().await.unwrap();
+    pages::apis_page(&stats)
+}
+
+#[derive(Deserialize)]
+struct SearchParams {
+    q: Option<String>,
+}
+
+async fn search_redirect(State(state): State<WebState>, Query(params): Query<SearchParams>) -> Response {
+    let raw = params.q.unwrap_or_default();
+    let q = raw.trim();
+    if q.is_empty() {
+        return Redirect::to("/").into_response();
+    }
+    if q.parse::<u64>().is_ok() {
+        return Redirect::to(&format!("/block/{q}")).into_response();
+    }
+    if let Ok(addr) = q.parse::<Address>() {
+        return Redirect::to(&format!("/address/{}", addr.to_checksum())).into_response();
+    }
+    if let Ok(hash) = q.parse::<H256>() {
+        if state.store.get_block_by_hash(hash).await.ok().flatten().is_some() {
+            return Redirect::to(&format!("/block/{}", hash.to_hex())).into_response();
+        }
+        return Redirect::to(&format!("/tx/{}", hash.to_hex())).into_response();
+    }
+    // Check known token symbols (e.g. USDT, USDC, WETH, DAI)
+    let upper = q.to_uppercase();
+    let known = [
+        ("USDT", "0xdAC17F958D2ee523a2206206994597C13D831ec7"),
+        ("USDC", "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"),
+        ("WETH", "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"),
+        ("DAI", "0x6B175474E89094C44Da98b954EedeAC495271d0F"),
+        ("WBTC", "0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599"),
+        ("STETH", "0xae7ab96520DE3A18E5e111B5EaAb095312D7fE84"),
+        ("LINK", "0x514910771AF9Ca656af840dff83E8264EcF986CA"),
+        ("UNI", "0x1f9840a85d5aF5bf1D1762F925BDADdC4201F984"),
+    ];
+    for (sym, addr) in known {
+        if upper == sym {
+            return Redirect::to(&format!("/token/{addr}")).into_response();
+        }
+    }
+    let stats = state.store.get_stats().await.unwrap();
+    (StatusCode::NOT_FOUND, pages::not_found_page(&stats, q)).into_response()
+}
