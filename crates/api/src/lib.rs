@@ -44,8 +44,11 @@ async fn healthz(State(state): State<ApiState>) -> Json<Value> {
     let stats = state.store.get_stats().await.ok();
     Json(json!({
         "status": "ok",
-        "backend": "ethrex",
+        "execution_client": stats.as_ref().map(|s| s.ethrex_client_version.as_str()).unwrap_or("ethrex"),
+        "consensus_client": stats.as_ref().map(|s| s.ethlambda_client_version.as_str()).unwrap_or("ethlambda"),
         "head_block": stats.as_ref().map(|s| s.head_block).unwrap_or(0),
+        "beacon_head_slot": stats.as_ref().map(|s| s.beacon_head_slot).unwrap_or(0),
+        "beacon_finalized_epoch": stats.as_ref().map(|s| s.beacon_finalized_epoch).unwrap_or(0),
         "indexed_blocks": stats.as_ref().map(|s| s.indexed_blocks).unwrap_or(0),
     }))
 }

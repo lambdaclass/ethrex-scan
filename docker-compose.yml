@@ -1,3 +1,4 @@
+# 100% LambdaClass Execution (ethrex) + Consensus (ethlambda) + Explorer (ethrex-scan)
 services:
   setup_jwt:
     image: alpine:3.21
@@ -5,36 +6,12 @@ services:
       - secrets:/secrets
     command: sh -c 'apk add --no-cache openssl && [ -f /secrets/jwt.hex ] || (openssl rand -hex 32 | tr -d "\n" > /secrets/jwt.hex)'
 
-  lighthouse:
-    container_name: ethrex-scan-lighthouse
-    image: sigp/lighthouse:latest
-    ports:
-      - "9000:9000/tcp"
-      - "9000:9000/udp"
-      - "9001:9001/udp"
-      - "127.0.0.1:5052:5052"
-    volumes:
-      - secrets:/secrets
-      - lighthouse-data:/root/.lighthouse
-    command: >
-      lighthouse
-      --network ${ETHREX_NETWORK:-mainnet}
-      beacon
-      --http
-      --http-address 0.0.0.0
-      --execution-endpoint http://ethrex:8551
-      --execution-jwt /secrets/jwt.hex
-      --checkpoint-sync-url https://${ETHREX_NETWORK:-mainnet}-checkpoint-sync.attestant.io
-      --checkpoint-sync-url-timeout 600
-    depends_on:
-      setup_jwt:
-        condition: service_completed_successfully
-    restart: unless-stopped
-
   ethrex:
-    container_name: ethrex-scan-node
+    container_name: ethrex-scan-el
     image: ghcr.io/lambdaclass/ethrex:main
     ports:
+      - "30303:30303/tcp"
+      - "30303:30303/udp"
       - "127.0.0.1:8545:8545"
     volumes:
       - secrets:/secrets
@@ -53,6 +30,34 @@ services:
     depends_on:
       setup_jwt:
         condition: service_completed_successfully
+    restart: unless-stopped
+
+  ethlambda:
+    container_name: ethrex-scan-cl
+    image: ghcr.io/lambdaclass/ethlambda:latest
+    stop_signal: SIGINT
+    stop_grace_period: 60s
+    ports:
+      - "9000:9000/udp"
+      - "9001:9001/udp"
+      - "9001:9001/tcp"
+      - "127.0.0.1:5052:5052"
+    volumes:
+      - secrets:/secrets:ro
+      - ethlambda-data:/data
+    command: >
+      beacon
+      --network ${ETHREX_NETWORK:-mainnet}
+      --checkpoint-sync-url ${ETHLAMBDA_CHECKPOINT_URL:-https://beaconstate.ethstaker.cc}
+      --data-dir /data/db
+      --http-address 0.0.0.0
+      --execution-endpoint http://ethrex:8551
+      --execution-jwt-secret /secrets/jwt.hex
+    depends_on:
+      setup_jwt:
+        condition: service_completed_successfully
+      ethrex:
+        condition: service_started
     restart: unless-stopped
 
   clickhouse:
@@ -102,12 +107,14 @@ services:
     environment:
       ETHREX_SCAN_BIND: 0.0.0.0:3000
       ETHREX_RPC_URL: ${ETHREX_RPC_URL:-http://ethrex:8545}
+      ETHLAMBDA_BEACON_URL: ${ETHLAMBDA_BEACON_URL:-http://ethlambda:5052}
       CLICKHOUSE_URL: http://clickhouse:8123
       CLICKHOUSE_DB: ethrex_scan
       INITIAL_BACKFILL_BLOCKS: ${INITIAL_BACKFILL_BLOCKS:-20}
       RUST_LOG: ${RUST_LOG:-info}
     depends_on:
       - ethrex
+      - ethlambda
       - clickhouse
       - postgres
       - valkey
@@ -115,7 +122,7 @@ services:
 
 volumes:
   secrets:
-  lighthouse-data:
   ethrex-data:
+  ethlambda-data:
   clickhouse-data:
   postgres-data:

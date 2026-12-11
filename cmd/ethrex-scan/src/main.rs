@@ -2,7 +2,7 @@ use anyhow::Result;
 use axum::Router;
 use clap::Parser;
 use ethrex_scan_api::ApiState;
-use ethrex_scan_client::EthrexClient;
+use ethrex_scan_client::{EthlambdaClient, EthrexClient};
 use ethrex_scan_indexer::{Indexer, IndexerConfig};
 use ethrex_scan_primitives::LiveEvent;
 use ethrex_scan_storage::{ExplorerStore, clickhouse::ClickHouseStore, memory::MemoryStore};
@@ -27,9 +27,13 @@ struct Args {
     #[arg(long, env = "ETHREX_SCAN_BIND", default_value = "0.0.0.0:3000")]
     bind: SocketAddr,
 
-    /// ethrex JSON-RPC HTTP URL or Unix IPC socket path
+    /// ethrex execution client JSON-RPC HTTP URL or Unix IPC socket path
     #[arg(long, env = "ETHREX_RPC_URL", default_value = "http://127.0.0.1:8545")]
     ethrex_rpc: String,
+
+    /// ethlambda consensus client Beacon API URL (e.g. http://127.0.0.1:5052)
+    #[arg(long, env = "ETHLAMBDA_BEACON_URL", default_value = "http://127.0.0.1:5052")]
+    ethlambda_beacon: String,
 
     /// Optional ClickHouse HTTP URL (e.g. http://127.0.0.1:8123) for durable Mainnet storage
     #[arg(long, env = "CLICKHOUSE_URL")]
@@ -58,6 +62,11 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
     let client = Arc::new(EthrexClient::from_url_or_ipc(&args.ethrex_rpc));
+    let beacon = if args.ethlambda_beacon.trim().is_empty() {
+        None
+    } else {
+        Some(Arc::new(EthlambdaClient::new(args.ethlambda_beacon.clone())))
+    };
 
     let store: Arc<dyn ExplorerStore> = if let Some(ch_url) = args.clickhouse_url {
         info!("Using hybrid ClickHouse ({ch_url}) + hot memory store");
@@ -76,6 +85,7 @@ async fn main() -> Result<()> {
 
     let indexer = Arc::new(Indexer::new(
         client.clone(),
+        beacon.clone(),
         store.clone(),
         live_tx.clone(),
         IndexerConfig {
@@ -89,6 +99,7 @@ async fn main() -> Result<()> {
     let web_router = ethrex_scan_web::router(WebState {
         store: store.clone(),
         client: client.clone(),
+        beacon: beacon.clone(),
     });
     let api_router = ethrex_scan_api::router(ApiState {
         store,
@@ -104,8 +115,8 @@ async fn main() -> Result<()> {
         .layer(TraceLayer::new_for_http());
 
     info!(
-        "ethrex-scan listening on http://{} (ethrex backend: {})",
-        args.bind, args.ethrex_rpc
+        "ethrex-scan listening on http://{} (EL: ethrex @ {}, CL: ethlambda @ {})",
+        args.bind, args.ethrex_rpc, args.ethlambda_beacon
     );
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
     axum::serve(listener, app)

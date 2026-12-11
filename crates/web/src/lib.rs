@@ -9,7 +9,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
-use ethrex_scan_client::EthrexClient;
+use ethrex_scan_client::{EthlambdaClient, EthrexClient};
 use ethrex_scan_indexer::{fetch_block_on_demand, fetch_tx_on_demand};
 use ethrex_scan_primitives::{Address, H256, format_eth, format_utc};
 use ethrex_scan_storage::ExplorerStore;
@@ -21,6 +21,7 @@ use std::sync::Arc;
 pub struct WebState {
     pub store: Arc<dyn ExplorerStore>,
     pub client: Arc<EthrexClient>,
+    pub beacon: Option<Arc<EthlambdaClient>>,
 }
 
 pub fn router(state: WebState) -> Router {
@@ -37,6 +38,8 @@ pub fn router(state: WebState) -> Router {
         .route("/token/{addr}", get(token_detail))
         .route("/tokens", get(tokens_list))
         .route("/tokentxns", get(tokentxns_list))
+        .route("/beacon", get(beacon_status))
+        .route("/unitconverter", get(unit_converter))
         .route("/gastracker", get(gas_tracker))
         .route("/verifyContract", get(verify_contract))
         .route("/apis", get(apis_docs))
@@ -99,7 +102,11 @@ async fn blocks_list(State(state): State<WebState>, Query(q): Query<PageParams>)
     pages::blocks_page(&stats, &page)
 }
 
-async fn block_detail(State(state): State<WebState>, Path(id): Path<String>) -> Response {
+async fn block_detail(
+    State(state): State<WebState>,
+    Path(id): Path<String>,
+    Query(q): Query<PageParams>,
+) -> Response {
     let stats = state.store.get_stats().await.unwrap();
     let block = if let Ok(num) = id.parse::<u64>() {
         fetch_block_on_demand(&state.client, state.store.as_ref(), num)
@@ -112,10 +119,20 @@ async fn block_detail(State(state): State<WebState>, Path(id): Path<String>) -> 
         None
     };
 
-    match block {
-        Some(b) => pages::block_detail_page(&stats, &b).into_response(),
-        None => (StatusCode::NOT_FOUND, pages::not_found_page(&stats, &id)).into_response(),
-    }
+    let Some(b) = block else {
+        return (StatusCode::NOT_FOUND, pages::not_found_page(&stats, &id)).into_response();
+    };
+    let tab = q.tab.as_deref().unwrap_or("overview");
+    let consensus = if tab == "consensus" {
+        if let Some(beacon) = &state.beacon {
+            beacon.fetch_head_header().await.ok()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    pages::block_detail_page(&stats, &b, tab, consensus.as_ref()).into_response()
 }
 
 async fn txs_list(State(state): State<WebState>, Query(q): Query<PageParams>) -> HtmlPage {
@@ -283,6 +300,21 @@ async fn tokentxns_list(State(state): State<WebState>, Query(q): Query<PageParam
     pages::tokentxns_page(&stats, &page)
 }
 
+async fn beacon_status(State(state): State<WebState>) -> HtmlPage {
+    let stats = state.store.get_stats().await.unwrap();
+    let head = if let Some(beacon) = &state.beacon {
+        beacon.fetch_head_header().await.ok()
+    } else {
+        None
+    };
+    pages::beacon_page(&stats, head.as_ref())
+}
+
+async fn unit_converter(State(state): State<WebState>) -> HtmlPage {
+    let stats = state.store.get_stats().await.unwrap();
+    pages::unit_converter_page(&stats)
+}
+
 async fn gas_tracker(State(state): State<WebState>) -> HtmlPage {
     let stats = state.store.get_stats().await.unwrap();
     pages::gas_tracker_page(&stats)
@@ -321,7 +353,6 @@ async fn search_redirect(State(state): State<WebState>, Query(params): Query<Sea
         }
         return Redirect::to(&format!("/tx/{}", hash.to_hex())).into_response();
     }
-    // Check known token symbols (e.g. USDT, USDC, WETH, DAI)
     let upper = q.to_uppercase();
     let known = [
         ("USDT", "0xdAC17F958D2ee523a2206206994597C13D831ec7"),

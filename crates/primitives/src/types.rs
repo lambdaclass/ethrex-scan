@@ -361,6 +361,13 @@ pub struct ChainStats {
     pub eth_price_usd: f64,
     pub eth_change_24h_pct: f64,
     pub ethrex_client_version: String,
+    pub ethlambda_client_version: String,
+    pub beacon_head_slot: u64,
+    pub beacon_head_epoch: u64,
+    pub beacon_finalized_epoch: u64,
+    pub beacon_justified_epoch: u64,
+    pub beacon_sync_distance: u64,
+    pub beacon_connected: bool,
     pub daily_tx_history: Vec<DailyStat>,
 }
 

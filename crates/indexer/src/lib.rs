@@ -1,5 +1,5 @@
 use anyhow::Result;
-use ethrex_scan_client::{EthrexClient, RpcBlock, RpcReceipt, decode_hex_bytes};
+use ethrex_scan_client::{EthlambdaClient, EthrexClient, RpcBlock, RpcReceipt, decode_hex_bytes};
 use ethrex_scan_decoder::{
     decode_event_name, decode_method_name, extract_token_transfers, synthesize_action_summary,
 };
@@ -31,6 +31,7 @@ impl Default for IndexerConfig {
 
 pub struct Indexer {
     client: Arc<EthrexClient>,
+    beacon: Option<Arc<EthlambdaClient>>,
     store: Arc<dyn ExplorerStore>,
     live_tx: broadcast::Sender<LiveEvent>,
     config: IndexerConfig,
@@ -39,12 +40,14 @@ pub struct Indexer {
 impl Indexer {
     pub fn new(
         client: Arc<EthrexClient>,
+        beacon: Option<Arc<EthlambdaClient>>,
         store: Arc<dyn ExplorerStore>,
         live_tx: broadcast::Sender<LiveEvent>,
         config: IndexerConfig,
     ) -> Self {
         Self {
             client,
+            beacon,
             store,
             live_tx,
             config,
@@ -152,6 +155,17 @@ impl Indexer {
             }
             if let Ok(blob_fee) = self.client.blob_base_fee().await {
                 stats.blob_base_fee_wei = blob_fee;
+            }
+            if let Some(beacon) = &self.beacon
+                && let Ok(bstatus) = beacon.fetch_status().await
+            {
+                stats.ethlambda_client_version = bstatus.client_version;
+                stats.beacon_head_slot = bstatus.head_slot;
+                stats.beacon_head_epoch = bstatus.head_epoch;
+                stats.beacon_finalized_epoch = bstatus.finalized_epoch;
+                stats.beacon_justified_epoch = bstatus.justified_epoch;
+                stats.beacon_sync_distance = bstatus.sync_distance;
+                stats.beacon_connected = bstatus.is_connected;
             }
             // Compute recent TPS over latest blocks
             if let Ok(recent) = self.store.list_blocks(1, 10).await

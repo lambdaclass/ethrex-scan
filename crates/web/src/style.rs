@@ -3,8 +3,9 @@ pub const STYLESHEET: &str = r#"
   --bg-canvas: #fafbfd;
   --bg-card: #ffffff;
   --bg-subtle: #f8f9fa;
+  --bg-hover: #f3f5f8;
   --bg-hero-start: #111b36;
-  --bg-hero-end: #1c2c54;
+  --bg-hero-end: #182952;
   --border-color: #e9ecef;
   --border-strong: #dee2e6;
   --text-primary: #212529;
@@ -13,6 +14,7 @@ pub const STYLESHEET: &str = r#"
   --link-color: #0784c3;
   --link-hover: #066a9c;
   --shadow-card: 0 0.5rem 1.2rem rgba(189, 197, 209, 0.2);
+  --shadow-menu: 0 0.5rem 1.5rem rgba(15, 23, 42, 0.14);
   --pill-success-bg: #e6f7f1;
   --pill-success-fg: #00a186;
   --pill-success-bd: #b8ebdc;
@@ -33,8 +35,9 @@ pub const STYLESHEET: &str = r#"
   --bg-canvas: #111111;
   --bg-card: #151515;
   --bg-subtle: #1c1c1e;
+  --bg-hover: #222226;
   --bg-hero-start: #0b1120;
-  --bg-hero-end: #162038;
+  --bg-hero-end: #14203b;
   --border-color: #26262a;
   --border-strong: #323238;
   --text-primary: #f5f5f5;
@@ -43,6 +46,7 @@ pub const STYLESHEET: &str = r#"
   --link-color: #6ab5db;
   --link-hover: #8cc9e8;
   --shadow-card: 0 0.5rem 1.2rem rgba(0, 0, 0, 0.35);
+  --shadow-menu: 0 0.5rem 1.5rem rgba(0, 0, 0, 0.55);
   --pill-success-bg: rgba(0, 161, 134, 0.16);
   --pill-success-fg: #34d399;
   --pill-success-bd: rgba(0, 161, 134, 0.35);
@@ -70,7 +74,7 @@ html, body {
 }
 a { color: var(--link-color); text-decoration: none; }
 a:hover { color: var(--link-hover); text-decoration: none; }
-.mono { font-family: var(--font-mono); font-size: 0.84rem; }
+.mono { font-family: var(--font-mono); font-size: 0.835rem; }
 .muted { color: var(--text-secondary); }
 .small { font-size: 0.8125rem; }
 .xsmall { font-size: 0.75rem; }
@@ -81,11 +85,11 @@ a:hover { color: var(--link-hover); text-decoration: none; }
   padding: 0 16px;
 }
 
-/* Top Utility Bar */
+/* Top Utility Bar (Exact Etherscan 40px slim bar) */
 .topbar {
   background: var(--bg-card);
   border-bottom: 1px solid var(--border-color);
-  height: 40px;
+  height: 41px;
   display: flex;
   align-items: center;
   font-size: 0.8125rem;
@@ -109,7 +113,7 @@ a:hover { color: var(--link-hover); text-decoration: none; }
 .topbar-right {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
 }
 .topbar-search {
   display: flex;
@@ -117,9 +121,13 @@ a:hover { color: var(--link-hover); text-decoration: none; }
   background: var(--bg-subtle);
   border: 1px solid var(--border-strong);
   border-radius: 8px;
-  padding: 2px 6px;
-  width: 340px;
-  max-width: 40vw;
+  padding: 2px 8px;
+  width: 360px;
+  max-width: 38vw;
+}
+.topbar-search:focus-within {
+  border-color: var(--link-color);
+  background: var(--bg-card);
 }
 .topbar-search input {
   border: none;
@@ -139,13 +147,15 @@ a:hover { color: var(--link-hover); text-decoration: none; }
   color: var(--text-secondary);
 }
 
-/* Main Navbar */
+/* Main Navbar with exact Etherscan dropdown menus */
 .navbar {
   background: var(--bg-card);
   border-bottom: 1px solid var(--border-color);
   height: 54px;
   display: flex;
   align-items: center;
+  position: relative;
+  z-index: 40;
 }
 .navbar-inner {
   display: flex;
@@ -156,9 +166,9 @@ a:hover { color: var(--link-hover); text-decoration: none; }
 .brand {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 9px;
   font-weight: 700;
-  font-size: 1.15rem;
+  font-size: 1.2rem;
   color: var(--text-primary);
   letter-spacing: -0.02em;
 }
@@ -166,22 +176,63 @@ a:hover { color: var(--link-hover); text-decoration: none; }
   width: 28px;
   height: 28px;
   border-radius: 50%;
-  background: #111b36;
+  background: #21325b;
   color: #ffffff;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-weight: 800;
-  font-size: 0.85rem;
 }
 .nav-links {
   display: flex;
   align-items: center;
-  gap: 20px;
+  gap: 4px;
   font-size: 0.875rem;
 }
-.nav-links a { color: var(--text-primary); font-weight: 400; }
-.nav-links a:hover, .nav-links a.active { color: var(--link-color); }
+.nav-item {
+  position: relative;
+}
+.nav-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 14px 12px;
+  color: var(--text-primary);
+  font-weight: 400;
+}
+.nav-link:hover, .nav-link.active { color: var(--link-color); }
+.dropdown-menu {
+  display: none;
+  position: absolute;
+  top: 100%;
+  left: 0;
+  min-width: 230px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
+  border-top: 3px solid #0784c3;
+  border-radius: 0 0 10px 10px;
+  box-shadow: var(--shadow-menu);
+  padding: 8px 6px;
+  z-index: 50;
+}
+.nav-item:hover .dropdown-menu,
+.nav-item:focus-within .dropdown-menu {
+  display: block;
+}
+.dropdown-menu a {
+  display: block;
+  padding: 7px 12px;
+  border-radius: 6px;
+  color: var(--text-primary);
+  font-size: 0.835rem;
+}
+.dropdown-menu a:hover {
+  background: var(--bg-hover);
+  color: var(--link-color);
+}
+.dropdown-divider {
+  border-top: 1px solid var(--border-color);
+  margin: 6px 8px;
+}
 
 .icon-btn {
   background: var(--bg-card);
@@ -193,21 +244,26 @@ a:hover { color: var(--link-hover); text-decoration: none; }
   cursor: pointer;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
+  height: 30px;
 }
 .icon-btn:hover { background: var(--bg-subtle); }
 
-/* Hero Search Band */
+/* Hero Search Band (Exact Etherscan deep navy wave grid) */
 .hero {
-  background: linear-gradient(135deg, var(--bg-hero-start) 0%, var(--bg-hero-end) 100%);
+  background:
+    radial-gradient(circle at 80% 20%, rgba(7, 132, 195, 0.22), transparent 45%),
+    radial-gradient(rgba(255, 255, 255, 0.06) 1px, transparent 1px),
+    linear-gradient(135deg, var(--bg-hero-start) 0%, var(--bg-hero-end) 100%);
+  background-size: auto, 24px 24px, auto;
   color: #ffffff;
-  padding: 36px 0 74px;
+  padding: 36px 0 80px;
   position: relative;
 }
 .hero h1 {
   margin: 0 0 14px;
   font-size: 1.25rem;
-  font-weight: 600;
+  font-weight: 500;
   letter-spacing: -0.01em;
 }
 .hero-search {
@@ -215,8 +271,9 @@ a:hover { color: var(--link-hover); text-decoration: none; }
   max-width: 780px;
   background: #ffffff;
   border-radius: 10px;
-  padding: 5px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+  padding: 4px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
+  border: 1px solid rgba(255, 255, 255, 0.14);
 }
 .hero-search select {
   border: none;
@@ -226,6 +283,7 @@ a:hover { color: var(--link-hover); text-decoration: none; }
   font-size: 0.85rem;
   border-right: 1px solid #e9ecef;
   outline: none;
+  cursor: pointer;
 }
 .hero-search input {
   flex: 1;
@@ -240,15 +298,30 @@ a:hover { color: var(--link-hover); text-decoration: none; }
   color: #ffffff;
   border: none;
   border-radius: 7px;
-  padding: 8px 18px;
+  padding: 8px 14px;
   font-weight: 600;
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 .hero-search button:hover { background: #066a9c; }
 .hero-sub {
   margin-top: 10px;
   font-size: 0.8rem;
   color: rgba(255, 255, 255, 0.72);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.hero-badge {
+  background: rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 0.74rem;
+  color: #e2e8f0;
 }
 
 /* Cards & Grids */
@@ -259,7 +332,7 @@ a:hover { color: var(--link-hover); text-decoration: none; }
   box-shadow: var(--shadow-card);
 }
 .card-header {
-  padding: 14px 16px;
+  padding: 13px 16px;
   border-bottom: 1px solid var(--border-color);
   display: flex;
   align-items: center;
@@ -275,7 +348,7 @@ a:hover { color: var(--link-hover); text-decoration: none; }
   border-bottom-left-radius: 12px;
   border-bottom-right-radius: 12px;
   text-align: center;
-  font-size: 0.78rem;
+  font-size: 0.76rem;
   font-weight: 600;
   letter-spacing: 0.04em;
   text-transform: uppercase;
@@ -285,14 +358,14 @@ a:hover { color: var(--link-hover); text-decoration: none; }
 
 /* Homepage 4-cell Overview Bar */
 .overview-card {
-  margin-top: -46px;
+  margin-top: -50px;
   position: relative;
   z-index: 2;
   display: grid;
-  grid-template-columns: 1fr 1fr 1.2fr;
+  grid-template-columns: 1fr 1fr 1.15fr;
 }
 .overview-col {
-  padding: 16px 20px;
+  padding: 18px 20px;
   border-right: 1px solid var(--border-color);
   display: flex;
   flex-direction: column;
@@ -306,6 +379,21 @@ a:hover { color: var(--link-hover); text-decoration: none; }
   align-items: center;
   gap: 12px;
 }
+.stat-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.stat-icon {
+  width: 28px;
+  height: 28px;
+  color: var(--text-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  opacity: 0.82;
+}
 .stat-divider {
   border-top: 1px solid var(--border-color);
   padding-top: 14px;
@@ -315,10 +403,10 @@ a:hover { color: var(--link-hover); text-decoration: none; }
   color: var(--text-secondary);
   text-transform: uppercase;
   letter-spacing: 0.03em;
-  margin-bottom: 2px;
+  margin-bottom: 1px;
 }
 .stat-value {
-  font-size: 0.96rem;
+  font-size: 0.94rem;
   font-weight: 500;
 }
 
@@ -331,7 +419,7 @@ a:hover { color: var(--link-hover); text-decoration: none; }
 }
 .feed-row {
   display: grid;
-  grid-template-columns: 44px 1.1fr 1.4fr auto;
+  grid-template-columns: 44px 1.05fr 1.5fr auto;
   align-items: center;
   gap: 10px;
   padding: 11px 16px;
@@ -340,8 +428,8 @@ a:hover { color: var(--link-hover); text-decoration: none; }
 }
 .feed-row:last-child { border-bottom: none; }
 .feed-icon {
-  width: 40px;
-  height: 40px;
+  width: 42px;
+  height: 42px;
   border-radius: 8px;
   background: var(--bg-subtle);
   border: 1px solid var(--border-color);
@@ -349,8 +437,6 @@ a:hover { color: var(--link-hover); text-decoration: none; }
   align-items: center;
   justify-content: center;
   color: var(--text-secondary);
-  font-weight: 600;
-  font-size: 0.78rem;
 }
 
 /* 3-col Address / Token Summary Grid */
@@ -365,7 +451,7 @@ a:hover { color: var(--link-hover); text-decoration: none; }
 .page-header {
   padding: 18px 0 14px;
   border-bottom: 1px solid var(--border-color);
-  margin-bottom: 18px;
+  margin-bottom: 16px;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -392,7 +478,7 @@ a:hover { color: var(--link-hover); text-decoration: none; }
 .tab {
   padding: 6px 12px;
   border-radius: 8px;
-  font-size: 0.84rem;
+  font-size: 0.835rem;
   font-weight: 500;
   color: var(--text-primary);
   background: var(--bg-subtle);
@@ -405,24 +491,37 @@ a:hover { color: var(--link-hover); text-decoration: none; }
 }
 
 /* Key-Value Detail Grid (Exact Etherscan /tx and /block density) */
-.kv-list { padding: 6px 16px; }
+.kv-list { padding: 8px 18px; }
 .kv-row {
   display: grid;
-  grid-template-columns: 260px 1fr;
+  grid-template-columns: 270px 1fr;
   gap: 12px;
-  padding: 10px 0;
+  padding: 9px 0;
   align-items: baseline;
   font-size: 0.875rem;
 }
 .kv-sep {
   border-top: 1px solid var(--border-color);
-  margin: 6px 0;
+  margin: 8px 0;
 }
 .kv-label {
   color: var(--text-secondary);
   display: flex;
   align-items: center;
   gap: 6px;
+}
+.q-help {
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  border: 1px solid var(--border-strong);
+  color: var(--text-muted);
+  font-size: 0.68rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: help;
+  flex-shrink: 0;
 }
 .kv-val { word-break: break-word; }
 
@@ -449,8 +548,45 @@ table.data-table td {
   vertical-align: middle;
   white-space: nowrap;
 }
-table.data-table tr:hover td { background: var(--bg-subtle); }
-.age-toggle { cursor: pointer; color: var(--link-color); }
+table.data-table tr:hover td { background: var(--bg-hover); }
+.col-toggle { cursor: pointer; color: var(--link-color); user-select: none; }
+
+/* Tx Preview Popover (Exact Etherscan eye-icon popover) */
+.preview-btn {
+  background: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  color: var(--text-secondary);
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.78rem;
+}
+.preview-btn:hover { color: var(--link-color); border-color: var(--link-color); }
+.popover-card {
+  position: fixed;
+  z-index: 100;
+  width: 340px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  box-shadow: var(--shadow-menu);
+  padding: 14px;
+  font-size: 0.8rem;
+  display: none;
+}
+.popover-card.open { display: block; }
+.popover-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--border-color);
+}
+.popover-row:last-child { border-bottom: none; }
 
 /* Pills & Badges */
 .pill {
@@ -485,7 +621,7 @@ table.data-table tr:hover td { background: var(--bg-subtle); }
   max-width: 118px;
   overflow: hidden;
   text-overflow: ellipsis;
-  font-size: 0.74rem;
+  font-size: 0.73rem;
   padding: 3px 8px;
 }
 .pill-dir {
@@ -510,7 +646,7 @@ table.data-table tr:hover td { background: var(--bg-subtle); }
   border: none;
   color: var(--text-muted);
   cursor: pointer;
-  padding: 0 4px;
+  padding: 0 3px;
   font-size: 0.78rem;
 }
 .copy-btn:hover { color: var(--link-color); }
@@ -523,7 +659,7 @@ table.data-table tr:hover td { background: var(--bg-subtle); }
   padding: 10px 12px;
   font-family: var(--font-mono);
   font-size: 0.78rem;
-  max-height: 220px;
+  max-height: 240px;
   overflow: auto;
   white-space: pre-wrap;
   word-break: break-all;
@@ -550,8 +686,8 @@ table.data-table tr:hover td { background: var(--bg-subtle); }
 .pager {
   display: flex;
   align-items: center;
-  gap: 6px;
-  font-size: 0.8rem;
+  gap: 5px;
+  font-size: 0.78rem;
 }
 .pager a, .pager span {
   padding: 4px 10px;
@@ -568,6 +704,17 @@ table.data-table tr:hover td { background: var(--bg-subtle); }
   border-left: 2px solid var(--border-strong);
   padding-left: 12px;
   margin: 6px 0 6px 8px;
+}
+
+/* Token Holdings Dropdown */
+.token-dropdown {
+  width: 100%;
+  padding: 7px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  font-size: 0.82rem;
 }
 
 /* Footer */
@@ -597,7 +744,6 @@ table.data-table tr:hover td { background: var(--bg-subtle); }
 
 pub const INLINE_JS: &str = r#"
 (function(){
-  // Theme toggle
   window.toggleTheme = function() {
     var cur = document.documentElement.getAttribute('data-theme') || 'light';
     var next = cur === 'dark' ? 'light' : 'dark';
@@ -605,7 +751,6 @@ pub const INLINE_JS: &str = r#"
     try { localStorage.setItem('ethrex_scan_theme', next); } catch(e) {}
   };
 
-  // Age <-> UTC DateTime column toggle (exact Etherscan muscle memory)
   var showUtc = false;
   window.toggleAgeUtc = function() {
     showUtc = !showUtc;
@@ -617,7 +762,17 @@ pub const INLINE_JS: &str = r#"
     });
   };
 
-  // Copy to clipboard with instant check feedback
+  var showGasPrice = false;
+  window.toggleFeeGas = function() {
+    showGasPrice = !showGasPrice;
+    document.querySelectorAll('[data-fee][data-gasprice]').forEach(function(el) {
+      el.textContent = showGasPrice ? el.getAttribute('data-gasprice') : el.getAttribute('data-fee');
+    });
+    document.querySelectorAll('.fee-header-label').forEach(function(el) {
+      el.textContent = showGasPrice ? 'Gas Price' : 'Txn Fee';
+    });
+  };
+
   window.copyText = function(btn, text) {
     if (!navigator.clipboard) return;
     navigator.clipboard.writeText(text).then(function() {
@@ -625,6 +780,57 @@ pub const INLINE_JS: &str = r#"
       btn.textContent = '✓';
       setTimeout(function() { btn.textContent = orig; }, 1200);
     });
+  };
+
+  // Etherscan-exact Tx Preview eye-icon popover
+  window.showTxPreview = function(btn) {
+    var pop = document.getElementById('tx-preview-popover');
+    if (!pop) return;
+    var rect = btn.getBoundingClientRect();
+    pop.innerHTML =
+      '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">' +
+        '<strong>Additional Info</strong>' +
+        '<button type="button" class="copy-btn" onclick="closeTxPreview()">✕</button>' +
+      '</div>' +
+      '<div class="popover-row"><span class="muted">Status:</span><strong>' + btn.dataset.status + '</strong></div>' +
+      '<div class="popover-row"><span class="muted">Method:</span><span class="pill">' + btn.dataset.method + '</span></div>' +
+      '<div class="popover-row"><span class="muted">Transaction Fee:</span><span>' + btn.dataset.fee + ' ETH</span></div>' +
+      '<div class="popover-row"><span class="muted">Gas Info:</span><span>' + btn.dataset.gas + '</span></div>' +
+      '<div class="popover-row"><span class="muted">Nonce:</span><span>' + btn.dataset.nonce + ' (Pos ' + btn.dataset.pos + ')</span></div>' +
+      (btn.dataset.action ? '<div style="margin-top:8px;padding-top:6px;border-top:1px solid var(--border-color);"><div class="muted xsmall">Action</div><div>' + btn.dataset.action + '</div></div>' : '') +
+      '<div style="margin-top:8px;"><a href="/tx/' + btn.dataset.hash + '">See more details →</a></div>';
+    pop.style.left = Math.min(rect.right + 8, window.innerWidth - 360) + 'px';
+    pop.style.top = Math.min(rect.top, window.innerHeight - 240) + 'px';
+    pop.classList.add('open');
+  };
+  window.closeTxPreview = function() {
+    var pop = document.getElementById('tx-preview-popover');
+    if (pop) pop.classList.remove('open');
+  };
+  document.addEventListener('click', function(e) {
+    var pop = document.getElementById('tx-preview-popover');
+    if (pop && pop.classList.contains('open') && !pop.contains(e.target) && !e.target.closest('.preview-btn')) {
+      pop.classList.remove('open');
+    }
+  });
+
+  // View Input Data As switcher (Default / UTF-8 / Original)
+  window.switchInputMode = function(mode) {
+    ['default', 'utf8', 'original'].forEach(function(m) {
+      var el = document.getElementById('input-view-' + m);
+      if (el) el.style.display = (m === mode) ? 'block' : 'none';
+    });
+  };
+
+  // Log Data Hex <-> Dec switcher
+  window.toggleLogData = function(btn, id) {
+    var hexEl = document.getElementById('log-hex-' + id);
+    var decEl = document.getElementById('log-dec-' + id);
+    if (!hexEl || !decEl) return;
+    var showingDec = decEl.style.display === 'block';
+    decEl.style.display = showingDec ? 'none' : 'block';
+    hexEl.style.display = showingDec ? 'block' : 'none';
+    btn.textContent = showingDec ? 'Dec' : 'Hex';
   };
 
   // Keyboard shortcut '/' or Cmd+K -> focus search
@@ -635,7 +841,7 @@ pub const INLINE_JS: &str = r#"
     }
   });
 
-  // Live SSE badge on homepage
+  // Live SSE indicator
   if (document.getElementById('live-feed-indicator')) {
     try {
       var es = new EventSource('/events/live');

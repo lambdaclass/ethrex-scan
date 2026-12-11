@@ -1,6 +1,8 @@
 use crate::layout::{
-    HtmlPage, page_shell, render_address_link, render_copy_btn, render_pager, render_sparkline_svg,
+    HtmlPage, help_q, icon_block, icon_eth, icon_gauge, icon_globe, icon_search, icon_tx,
+    page_shell, render_address_link, render_copy_btn, render_pager, render_sparkline_svg,
 };
+use ethrex_scan_client::ConsensusBlockInfo;
 use ethrex_scan_decoder::split_calldata_words;
 use ethrex_scan_primitives::{
     Address, Block, CallTrace, ChainStats, ContractInfo, TokenInfo, TokenTransfer, Transaction,
@@ -8,7 +10,7 @@ use ethrex_scan_primitives::{
     format_u64_commas, format_usd, format_utc, format_utc_long, lookup_known_token, lookup_label,
 };
 use ethrex_scan_storage::PageResult;
-use maud::{Markup, html};
+use maud::{Markup, PreEscaped, html};
 
 pub fn home_page(stats: &ChainStats, blocks: &[Block], txs: &[Transaction]) -> HtmlPage {
     let body = html! {
@@ -23,36 +25,46 @@ pub fn home_page(stats: &ChainStats, blocks: &[Block], txs: &[Transaction]) -> H
                         option value="block" { "Blocks" }
                         option value="token" { "Tokens" }
                     }
-                    input type="text" name="q" placeholder="Search by Address / Txn Hash / Block / Token / Label" autocomplete="off";
-                    button type="submit" { "Search" }
+                    input type="text" name="q" placeholder="Search by Address / Txn Hash / Block / Token / Domain Name" autocomplete="off";
+                    button type="submit" aria-label="Search" { (icon_search()) }
                 }
                 div class="hero-sub" {
-                    "Powered by " strong { "ethrex" } " • Open Source (MIT/Apache-2.0) • Press "
-                    code { "/" } " anywhere to search"
+                    span { "100% Open-Source LambdaClass Stack:" }
+                    span class="hero-badge" { "EL: " (stats.ethrex_client_version) }
+                    span class="hero-badge" { "CL: " (stats.ethlambda_client_version) }
+                    span { "• Zero Ads • Press " code { "/" } " to search" }
                 }
             }
         }
 
         div class="container" {
-            // 4-Cell Overview Stats Card (exact Etherscan proportions)
+            // Exact Etherscan 4-Cell Icon Overview Card
             div class="card overview-card" {
                 div class="overview-col" {
                     div class="stat-row" {
-                        div {
-                            div class="stat-label" { "Ether Price" }
-                            div class="stat-value" {
-                                "$" (format!("{:.2}", stats.eth_price_usd))
-                                " "
-                                span class="small muted" { "(" (format!("{:+.2}%", stats.eth_change_24h_pct)) ")" }
+                        div class="stat-item" {
+                            span class="stat-icon" { (icon_eth()) }
+                            div {
+                                div class="stat-label" { "Ether Price" }
+                                div class="stat-value" {
+                                    "$" (format!("{:.2}", stats.eth_price_usd))
+                                    " "
+                                    span class="small muted" { "(" (format!("{:+.2}%", stats.eth_change_24h_pct)) ")" }
+                                }
                             }
                         }
                     }
                     div class="stat-row stat-divider" {
-                        div {
-                            div class="stat-label" { "Indexed Ledger" }
-                            div class="stat-value" {
-                                (format_u64_commas(stats.indexed_blocks)) " Blocks • "
-                                (format_u64_commas(stats.indexed_txs)) " Txns"
+                        div class="stat-item" {
+                            span class="stat-icon" { (icon_globe()) }
+                            div {
+                                div class="stat-label" { "Beacon Consensus (ethlambda)" }
+                                div class="stat-value" {
+                                    a href="/beacon" {
+                                        "Epoch " (format_u64_commas(stats.beacon_head_epoch))
+                                        " • Slot " (format_u64_commas(stats.beacon_head_slot))
+                                    }
+                                }
                             }
                         }
                     }
@@ -60,14 +72,15 @@ pub fn home_page(stats: &ChainStats, blocks: &[Block], txs: &[Transaction]) -> H
 
                 div class="overview-col" {
                     div class="stat-row" {
-                        div {
-                            div class="stat-label" { "Latest Head" }
-                            div class="stat-value" {
-                                a href=(format!("/block/{}", stats.head_block)) {
-                                    "#" (format_u64_commas(stats.head_block))
+                        div class="stat-item" {
+                            span class="stat-icon" { (icon_tx()) }
+                            div {
+                                div class="stat-label" { "Transactions" }
+                                div class="stat-value" {
+                                    a href="/txs" { (format_u64_commas(stats.indexed_txs)) }
+                                    " "
+                                    span class="small muted" { "(" (format!("{:.1}", stats.tps)) " TPS)" }
                                 }
-                                " "
-                                span class="small muted" { "(" (format!("{:.1}", stats.tps)) " TPS)" }
                             }
                         }
                         div style="text-align:right;" {
@@ -78,13 +91,24 @@ pub fn home_page(stats: &ChainStats, blocks: &[Block], txs: &[Transaction]) -> H
                         }
                     }
                     div class="stat-row stat-divider" {
-                        div {
-                            div class="stat-label" { "Last Finalized Block" }
-                            div class="stat-value" { (format_u64_commas(stats.finalized_block)) }
+                        div class="stat-item" {
+                            span class="stat-icon" { (icon_gauge()) }
+                            div {
+                                div class="stat-label" { "Last Finalized Block" }
+                                div class="stat-value" {
+                                    a href=(format!("/block/{}", stats.finalized_block)) {
+                                        (format_u64_commas(stats.finalized_block))
+                                    }
+                                }
+                            }
                         }
                         div style="text-align:right;" {
                             div class="stat-label" { "Last Safe Block" }
-                            div class="stat-value" { (format_u64_commas(stats.safe_block)) }
+                            div class="stat-value" {
+                                a href=(format!("/block/{}", stats.safe_block)) {
+                                    (format_u64_commas(stats.safe_block))
+                                }
+                            }
                         }
                     }
                 }
@@ -93,7 +117,7 @@ pub fn home_page(stats: &ChainStats, blocks: &[Block], txs: &[Transaction]) -> H
                     div class="stat-row" {
                         div class="stat-label" { "Transaction History in 14 Days" }
                         span id="live-feed-indicator" class="pill pill-success" {
-                            "Live • ethrex"
+                            "Live • ethrex + ethlambda"
                         }
                     }
                     (render_sparkline_svg(&stats.daily_tx_history))
@@ -105,17 +129,18 @@ pub fn home_page(stats: &ChainStats, blocks: &[Block], txs: &[Transaction]) -> H
                 div class="card" {
                     div class="card-header" {
                         span { "Latest Blocks" }
-                        span class="xsmall muted" { "12s slots" }
+                        a href="/beacon" class="xsmall muted" { "Slot #" (format_u64_commas(stats.beacon_head_slot)) }
                     }
                     div {
                         @if blocks.is_empty() {
                             div class="card-body muted small" {
-                                "Waiting for blocks from ethrex RPC... Ensure your ethrex node is running or set ETHREX_RPC_URL."
+                                "Waiting for blocks from ethrex (EL) + ethlambda (CL)... Start your local stack with "
+                                code { "docker compose up -d" } " or pass " code { "--ethrex-rpc" } "."
                             }
                         } @else {
                             @for b in blocks {
                                 div class="feed-row" {
-                                    div class="feed-icon" { "Bk" }
+                                    div class="feed-icon" { (icon_block()) }
                                     div {
                                         div {
                                             a href=(format!("/block/{}", b.number)) { (b.number) }
@@ -135,7 +160,7 @@ pub fn home_page(stats: &ChainStats, blocks: &[Block], txs: &[Transaction]) -> H
                                         }
                                     }
                                     div {
-                                        span class="pill" { (format_eth_short(b.reward_wei())) " ETH" }
+                                        span class="pill" title="Block Reward" { (format_eth_short(b.reward_wei())) " Eth" }
                                     }
                                 }
                             }
@@ -154,12 +179,12 @@ pub fn home_page(stats: &ChainStats, blocks: &[Block], txs: &[Transaction]) -> H
                     div {
                         @if txs.is_empty() {
                             div class="card-body muted small" {
-                                "No transactions indexed yet. Once ethrex streams blocks, live transactions appear here."
+                                "No transactions indexed yet. Once ethrex streams blocks, live decoded transactions appear here."
                             }
                         } @else {
                             @for tx in txs {
                                 div class="feed-row" {
-                                    div class="feed-icon" { "Tx" }
+                                    div class="feed-icon" { (icon_tx()) }
                                     div {
                                         div class="mono" {
                                             a href=(format!("/tx/{}", tx.hash)) title=(tx.hash.to_hex()) {
@@ -181,7 +206,7 @@ pub fn home_page(stats: &ChainStats, blocks: &[Block], txs: &[Transaction]) -> H
                                         }
                                     }
                                     div {
-                                        span class="pill" { (format_eth_short(tx.value_wei)) " ETH" }
+                                        span class="pill" title="Amount" { (format_eth_short(tx.value_wei)) " Eth" }
                                     }
                                 }
                             }
@@ -218,7 +243,7 @@ pub fn blocks_page(stats: &ChainStats, page: &PageResult<Block>) -> HtmlPage {
                             tr {
                                 th { "Block" }
                                 th {
-                                    span class="age-toggle age-header-label" onclick="toggleAgeUtc()" { "Age" }
+                                    span class="col-toggle age-header-label" onclick="toggleAgeUtc()" { "Age" }
                                 }
                                 th { "Txn" }
                                 th { "Fee Recipient" }
@@ -269,7 +294,12 @@ pub fn blocks_page(stats: &ChainStats, page: &PageResult<Block>) -> HtmlPage {
     page_shell("Blocks", stats, "blocks", true, body)
 }
 
-pub fn block_detail_page(stats: &ChainStats, block: &Block) -> HtmlPage {
+pub fn block_detail_page(
+    stats: &ChainStats,
+    block: &Block,
+    active_tab: &str,
+    consensus: Option<&ConsensusBlockInfo>,
+) -> HtmlPage {
     let status = if block.number <= stats.finalized_block {
         ("Finalized", "pill pill-success")
     } else if block.number <= stats.safe_block {
@@ -293,107 +323,177 @@ pub fn block_detail_page(stats: &ChainStats, block: &Block) -> HtmlPage {
                 }
             }
 
-            div class="card" {
-                div class="kv-list" {
-                    div class="kv-row" {
-                        div class="kv-label" { "Block Height:" }
-                        div class="kv-val" { strong { (block.number) } }
-                    }
-                    div class="kv-row" {
-                        div class="kv-label" { "Status:" }
-                        div class="kv-val" { span class=(status.1) { (status.0) } }
-                    }
-                    div class="kv-row" {
-                        div class="kv-label" { "Timestamp:" }
-                        div class="kv-val" {
-                            (format_age(block.timestamp)) " (" (format_utc_long(block.timestamp)) ")"
-                        }
-                    }
-                    div class="kv-row" {
-                        div class="kv-label" { "Transactions:" }
-                        div class="kv-val" {
-                            a href=(format!("/txs?block={}", block.number)) {
-                                (block.tx_count) " transactions"
-                            }
-                            " in this block"
-                        }
-                    }
-                    div class="kv-row" {
-                        div class="kv-label" { "Withdrawals:" }
-                        div class="kv-val" { (block.withdrawals_count) " withdrawals in this block" }
-                    }
-                    div class="kv-sep" {}
-                    div class="kv-row" {
-                        div class="kv-label" { "Fee Recipient:" }
-                        div class="kv-val" { (render_address_link(&block.miner, true)) }
-                    }
-                    div class="kv-row" {
-                        div class="kv-label" { "Block Reward:" }
-                        div class="kv-val" {
-                            (format_eth(block.reward_wei())) " ETH "
-                            span class="small muted" {
-                                "(Fees: " (format_eth(block.total_fees_wei)) " − Burnt: " (format_eth(block.burnt_fees_wei)) ")"
-                            }
-                        }
-                    }
-                    div class="kv-row" {
-                        div class="kv-label" { "Size:" }
-                        div class="kv-val" { (format_u64_commas(block.size)) " bytes" }
-                    }
-                    div class="kv-sep" {}
-                    div class="kv-row" {
-                        div class="kv-label" { "Gas Used:" }
-                        div class="kv-val" {
-                            (format_u64_commas(block.gas_used)) " (" (format!("{:.2}%", block.gas_used_pct())) ")"
-                            span class="progress" {
-                                span style=(format!("width:{:.0}%", block.gas_used_pct().min(100.0))) {}
-                            }
-                        }
-                    }
-                    div class="kv-row" {
-                        div class="kv-label" { "Gas Limit:" }
-                        div class="kv-val" { (format_u64_commas(block.gas_limit)) }
-                    }
-                    @if let Some(bf) = block.base_fee_per_gas {
+            // Exact Etherscan Block Tabs + ethlambda Consensus Info
+            div class="tabs" {
+                a href=(format!("/block/{}", block.number))
+                  class=(if active_tab == "overview" { "tab active" } else { "tab" }) { "Overview" }
+                a href=(format!("/block/{}?tab=consensus", block.number))
+                  class=(if active_tab == "consensus" { "tab active" } else { "tab" }) { "Consensus Info (ethlambda)" }
+                a href=(format!("/block/{}?tab=blobs", block.number))
+                  class=(if active_tab == "blobs" { "tab active" } else { "tab" }) { "MEV & Blob Info" }
+            }
+
+            @if active_tab == "consensus" {
+                div class="card" {
+                    div class="kv-list" {
                         div class="kv-row" {
-                            div class="kv-label" { "Base Fee Per Gas:" }
+                            div class="kv-label" { (help_q("Consensus client serving Beacon Chain data")) "Consensus Client:" }
                             div class="kv-val" {
-                                (format_eth(bf)) " ETH (" (format_gwei(bf)) " Gwei)"
+                                strong { (stats.ethlambda_client_version) }
+                                " "
+                                @if stats.beacon_connected {
+                                    span class="pill pill-success" { "Connected" }
+                                } @else {
+                                    span class="pill" { "Standby (configure ETHLAMBDA_BEACON_URL)" }
+                                }
+                            }
+                        }
+                        div class="kv-row" {
+                            div class="kv-label" { (help_q("Latest finalized epoch verified by ethlambda")) "Finalized / Justified Epoch:" }
+                            div class="kv-val" {
+                                "Finalized Epoch " strong { (stats.beacon_finalized_epoch) }
+                                " • Justified Epoch " strong { (stats.beacon_justified_epoch) }
+                            }
+                        }
+                        @if let Some(c) = consensus {
+                            div class="kv-sep" {}
+                            div class="kv-row" {
+                                div class="kv-label" { (help_q("Latest Beacon Chain slot reported by ethlambda")) "Head Slot / Epoch:" }
+                                div class="kv-val" { "Slot " strong { (c.slot) } " (Epoch " (c.epoch) ")" }
+                            }
+                            div class="kv-row" {
+                                div class="kv-label" { (help_q("Validator index that proposed this beacon block")) "Proposer Index:" }
+                                div class="kv-val" { (c.proposer_index) }
+                            }
+                            div class="kv-row" {
+                                div class="kv-label" { (help_q("Beacon block root hash")) "Beacon Block Root:" }
+                                div class="kv-val mono" { (c.block_root) }
+                            }
+                            div class="kv-row" {
+                                div class="kv-label" { (help_q("Beacon state root hash")) "Beacon State Root:" }
+                                div class="kv-val mono" { (c.state_root) }
                             }
                         }
                     }
-                    div class="kv-row" {
-                        div class="kv-label" { "Burnt Fees:" }
-                        div class="kv-val" { "🔥 " (format_eth(block.burnt_fees_wei)) " ETH" }
-                    }
-                    @if let Some(bg) = block.blob_gas_used {
+                }
+            } @else if active_tab == "blobs" {
+                div class="card" {
+                    div class="kv-list" {
                         div class="kv-row" {
-                            div class="kv-label" { "Blob Gas Used (EIP-4844):" }
-                            div class="kv-val" { (format_u64_commas(bg)) }
+                            div class="kv-label" { (help_q("Block builder / fee recipient receiving priority fees")) "Builder / Fee Recipient:" }
+                            div class="kv-val" { (render_address_link(&block.miner, true)) }
+                        }
+                        div class="kv-row" {
+                            div class="kv-label" { (help_q("Total priority fees earned by the builder after EIP-1559 burn")) "Proposer Fee Reward:" }
+                            div class="kv-val" { strong { (format_eth(block.reward_wei())) " ETH" } }
+                        }
+                        div class="kv-row" {
+                            div class="kv-label" { (help_q("Total EIP-4844 blob gas consumed in this block")) "Blob Gas Used:" }
+                            div class="kv-val" { (format_u64_commas(block.blob_gas_used.unwrap_or(0))) }
+                        }
+                        div class="kv-row" {
+                            div class="kv-label" { (help_q("Excess blob gas carried forward for EIP-4844 fee pricing")) "Excess Blob Gas:" }
+                            div class="kv-val" { (format_u64_commas(block.excess_blob_gas.unwrap_or(0))) }
                         }
                     }
-                    div class="kv-row" {
-                        div class="kv-label" { "Extra Data:" }
-                        div class="kv-val" {
-                            (block.extra_data_utf8())
-                            " "
-                            span class="mono muted xsmall" { "(0x" (hex::encode(&block.extra_data)) ")" }
+                }
+            } @else {
+                div class="card" {
+                    div class="kv-list" {
+                        div class="kv-row" {
+                            div class="kv-label" { (help_q("The block number / length of the blockchain")) "Block Height:" }
+                            div class="kv-val" { strong { (block.number) } }
                         }
-                    }
-                    div class="kv-sep" {}
-                    div class="kv-row" {
-                        div class="kv-label" { "Hash:" }
-                        div class="kv-val mono" { (block.hash) " " (render_copy_btn(&block.hash.to_hex())) }
-                    }
-                    div class="kv-row" {
-                        div class="kv-label" { "Parent Hash:" }
-                        div class="kv-val mono" {
-                            a href=(format!("/block/{}", block.number.saturating_sub(1))) { (block.parent_hash) }
+                        div class="kv-row" {
+                            div class="kv-label" { (help_q("Finality status verified via ethlambda consensus checkpoints")) "Status:" }
+                            div class="kv-val" { span class=(status.1) { (status.0) } }
                         }
-                    }
-                    div class="kv-row" {
-                        div class="kv-label" { "StateRoot:" }
-                        div class="kv-val mono" { (block.state_root) }
+                        div class="kv-row" {
+                            div class="kv-label" { (help_q("The date and time at which this block was proposed")) "Timestamp:" }
+                            div class="kv-val" {
+                                (format_age(block.timestamp)) " (" (format_utc_long(block.timestamp)) ")"
+                            }
+                        }
+                        div class="kv-row" {
+                            div class="kv-label" { (help_q("The number of transactions included in this block")) "Transactions:" }
+                            div class="kv-val" {
+                                a href=(format!("/txs?block={}", block.number)) {
+                                    (block.tx_count) " transactions"
+                                }
+                                " in this block"
+                            }
+                        }
+                        div class="kv-row" {
+                            div class="kv-label" { (help_q("Consensus layer validator withdrawals processed in this block")) "Withdrawals:" }
+                            div class="kv-val" { (block.withdrawals_count) " withdrawals in this block" }
+                        }
+                        div class="kv-sep" {}
+                        div class="kv-row" {
+                            div class="kv-label" { (help_q("Address receiving priority fees from transactions in this block")) "Fee Recipient:" }
+                            div class="kv-val" { (render_address_link(&block.miner, true)) }
+                        }
+                        div class="kv-row" {
+                            div class="kv-label" { (help_q("Total transaction fees minus EIP-1559 burnt base fees")) "Block Reward:" }
+                            div class="kv-val" {
+                                (format_eth(block.reward_wei())) " ETH "
+                                span class="small muted" {
+                                    "(Fees: " (format_eth(block.total_fees_wei)) " − Burnt: " (format_eth(block.burnt_fees_wei)) ")"
+                                }
+                            }
+                        }
+                        div class="kv-row" {
+                            div class="kv-label" { (help_q("Block size in bytes")) "Size:" }
+                            div class="kv-val" { (format_u64_commas(block.size)) " bytes" }
+                        }
+                        div class="kv-sep" {}
+                        div class="kv-row" {
+                            div class="kv-label" { (help_q("Total gas used by all transactions in this block")) "Gas Used:" }
+                            div class="kv-val" {
+                                (format_u64_commas(block.gas_used)) " (" (format!("{:.2}%", block.gas_used_pct())) ")"
+                                span class="progress" {
+                                    span style=(format!("width:{:.0}%", block.gas_used_pct().min(100.0))) {}
+                                }
+                            }
+                        }
+                        div class="kv-row" {
+                            div class="kv-label" { (help_q("Maximum gas permitted in this block")) "Gas Limit:" }
+                            div class="kv-val" { (format_u64_commas(block.gas_limit)) }
+                        }
+                        @if let Some(bf) = block.base_fee_per_gas {
+                            div class="kv-row" {
+                                div class="kv-label" { (help_q("EIP-1559 base fee burned per unit of gas")) "Base Fee Per Gas:" }
+                                div class="kv-val" {
+                                    (format_eth(bf)) " ETH (" (format_gwei(bf)) " Gwei)"
+                                }
+                            }
+                        }
+                        div class="kv-row" {
+                            div class="kv-label" { (help_q("Total ETH permanently burned by EIP-1559 in this block")) "Burnt Fees:" }
+                            div class="kv-val" { "🔥 " (format_eth(block.burnt_fees_wei)) " ETH" }
+                        }
+                        div class="kv-row" {
+                            div class="kv-label" { (help_q("Arbitrary extra data attached by the block builder")) "Extra Data:" }
+                            div class="kv-val" {
+                                (block.extra_data_utf8())
+                                " "
+                                span class="mono muted xsmall" { "(0x" (hex::encode(&block.extra_data)) ")" }
+                            }
+                        }
+                        div class="kv-sep" {}
+                        div class="kv-row" {
+                            div class="kv-label" { (help_q("Keccak-256 hash of the block header")) "Hash:" }
+                            div class="kv-val mono" { (block.hash) " " (render_copy_btn(&block.hash.to_hex())) }
+                        }
+                        div class="kv-row" {
+                            div class="kv-label" { (help_q("Hash of the parent block")) "Parent Hash:" }
+                            div class="kv-val mono" {
+                                a href=(format!("/block/{}", block.number.saturating_sub(1))) { (block.parent_hash) }
+                            }
+                        }
+                        div class="kv-row" {
+                            div class="kv-label" { (help_q("Root hash of the execution state trie")) "StateRoot:" }
+                            div class="kv-val mono" { (block.state_root) }
+                        }
                     }
                 }
             }
@@ -403,38 +503,54 @@ pub fn block_detail_page(stats: &ChainStats, block: &Block) -> HtmlPage {
     page_shell(&format!("Block #{}", block.number), stats, "blocks", true, body)
 }
 
-pub fn tx_table(
-    txs: &[Transaction],
-    perspective_addr: Option<Address>,
-) -> Markup {
+pub fn tx_table(txs: &[Transaction], perspective_addr: Option<Address>) -> Markup {
     html! {
         div class="table-wrap" {
             table class="data-table" {
                 thead {
                     tr {
+                        th style="width:36px;" { (help_q("See preview of the transaction details")) }
                         th { "Transaction Hash" }
-                        th { "Method" }
+                        th { "Method " (help_q("Function executed based on decoded input data")) }
                         th { "Block" }
                         th {
-                            span class="age-toggle age-header-label" onclick="toggleAgeUtc()" { "Age" }
+                            span class="col-toggle age-header-label" onclick="toggleAgeUtc()" { "Age" }
                         }
                         th { "From" }
                         th {}
                         th { "To" }
                         th { "Amount" }
-                        th { "Txn Fee" }
+                        th {
+                            span class="col-toggle fee-header-label" onclick="toggleFeeGas()" { "Txn Fee" }
+                        }
                     }
                 }
                 tbody {
                     @if txs.is_empty() {
                         tr {
-                            td colspan="9" class="muted" style="text-align:center;padding:24px;" {
+                            td colspan="10" class="muted" style="text-align:center;padding:24px;" {
                                 "No matching transactions indexed yet."
                             }
                         }
                     }
                     @for tx in txs {
+                        @let fee_str = format_eth_short(tx.fee_wei());
+                        @let gas_str = format!("{} / {}", format_u64_commas(tx.gas_used), format_u64_commas(tx.gas_limit));
+                        @let gp_str = format!("{} Gwei", format_gwei(tx.effective_gas_price));
                         tr {
+                            td {
+                                button type="button" class="preview-btn" title="Quick Preview"
+                                    onclick="showTxPreview(this)"
+                                    data-hash=(tx.hash.to_hex())
+                                    data-status=(if tx.status { "Success" } else { "Fail" })
+                                    data-method=(tx.method_name)
+                                    data-fee=(fee_str)
+                                    data-gas=(gas_str)
+                                    data-nonce=(tx.nonce)
+                                    data-pos=(tx.tx_index)
+                                    data-action=(tx.action_summary.as_deref().unwrap_or(""))
+                                { "👁" }
+                            }
                             td class="mono" {
                                 @if !tx.status {
                                     span class="pill pill-fail" style="margin-right:4px;" title="Reverted" { "!" }
@@ -478,7 +594,9 @@ pub fn tx_table(
                                 }
                             }
                             td { (format_eth_short(tx.value_wei)) " ETH" }
-                            td class="muted small" { (format_eth_short(tx.fee_wei())) }
+                            td class="muted small" {
+                                span data-fee=(fee_str) data-gasprice=(gp_str) { (fee_str) }
+                            }
                         }
                     }
                 }
@@ -514,6 +632,7 @@ pub fn txs_page(
                     span class="small muted" {
                         "More than " (format_u64_commas(page.total as u64)) " transactions found"
                     }
+                    span class="xsmall muted" { "Click 'Age' or 'Txn Fee' headers to toggle units" }
                 }
                 (tx_table(&page.items, None))
             }
@@ -532,6 +651,11 @@ pub fn tx_detail_page(
     let confirmations = stats.head_block.saturating_sub(tx.block_number);
     let fee_wei = tx.fee_wei();
     let (selector_opt, words) = split_calldata_words(&tx.input);
+    let raw_hex = format!("0x{}", hex::encode(&tx.input));
+    let utf8_view: String = String::from_utf8_lossy(&tx.input)
+        .chars()
+        .map(|c| if c.is_ascii_graphic() || c == ' ' || c == '\n' { c } else { '.' })
+        .collect();
 
     let body = html! {
         div class="container" {
@@ -539,7 +663,6 @@ pub fn tx_detail_page(
                 h1 class="page-title" { "Transaction Details" }
             }
 
-            // Tabs
             div class="tabs" {
                 a href=(format!("/tx/{}", tx.hash))
                   class=(if active_tab == "overview" { "tab active" } else { "tab" }) { "Overview" }
@@ -547,13 +670,13 @@ pub fn tx_detail_page(
                   class=(if active_tab == "logs" { "tab active" } else { "tab" }) {
                     "Logs (" (tx.logs.len()) ")"
                 }
-                a href=(format!("/tx/{}?tab=traces", tx.hash))
-                  class=(if active_tab == "traces" { "tab active" } else { "tab" }) {
-                    "Internal Traces (ethrex)"
-                }
                 a href=(format!("/tx/{}?tab=state", tx.hash))
                   class=(if active_tab == "state" { "tab active" } else { "tab" }) {
                     "State"
+                }
+                a href=(format!("/tx/{}?tab=traces", tx.hash))
+                  class=(if active_tab == "traces" { "tab active" } else { "tab" }) {
+                    "Internal Traces (ethrex)"
                 }
             }
 
@@ -566,10 +689,10 @@ pub fn tx_detail_page(
                         @if tx.logs.is_empty() {
                             p class="muted" { "No event logs emitted by this transaction." }
                         }
-                        @for log in &tx.logs {
+                        @for (idx, log) in tx.logs.iter().enumerate() {
                             div style="border-bottom:1px solid var(--border-color);padding:12px 0;" {
                                 div style="display:flex;gap:12px;align-items:baseline;margin-bottom:6px;" {
-                                    span class="pill" { "#" (log.log_index) }
+                                    span class="pill" { (log.log_index) }
                                     strong { "Address: " }
                                     (render_address_link(&log.address, true))
                                 }
@@ -585,13 +708,26 @@ pub fn tx_detail_page(
                                         div class="mono xsmall" style="margin:3px 0 3px 12px;" {
                                             span class="pill" style="margin-right:6px;" { (i) }
                                             (t.to_hex())
+                                            @if i > 0 && t.0[..12] == [0u8; 12] && t.0[12..] != [0u8; 20] {
+                                                " → " (render_address_link(&t.as_address(), false))
+                                            }
                                         }
                                     }
                                 }
                                 @if !log.data.is_empty() {
+                                    @let data_hex = format!("0x{}", hex::encode(&log.data));
+                                    @let dec_preview = log.data.chunks(32).enumerate().map(|(ci, ch)| {
+                                        let hx = hex::encode(ch);
+                                        format!("[{ci}]: {}", format_token_amount(&hx, 0))
+                                    }).collect::<Vec<_>>().join("\n");
                                     div style="margin-top:8px;" {
-                                        div class="xsmall muted" { "Data:" }
-                                        div class="code-box" { "0x" (hex::encode(&log.data)) }
+                                        div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;" {
+                                            span class="xsmall muted" { "Data:" }
+                                            button type="button" class="icon-btn" style="height:24px;font-size:0.72rem;"
+                                                onclick=(format!("toggleLogData(this, {idx})")) { "Dec" }
+                                        }
+                                        div id=(format!("log-hex-{idx}")) class="code-box" { (data_hex) }
+                                        div id=(format!("log-dec-{idx}")) class="code-box" style="display:none;" { (dec_preview) }
                                     }
                                 }
                             }
@@ -615,11 +751,12 @@ pub fn tx_detail_page(
                 }
             } @else if active_tab == "state" {
                 div class="card" {
-                    div class="card-header" { span { "Net Balance & Token Flow Summary" } }
+                    div class="card-header" { span { "State & Net Balance Changes" } }
                     div class="card-body" {
                         div class="kv-row" {
                             div class="kv-label" { "Sender ETH Delta:" }
                             div class="kv-val" {
+                                (render_address_link(&tx.from, false)) " "
                                 span class="pill pill-fail" {
                                     "−" (format_eth(tx.value_wei.saturating_add(fee_wei))) " ETH"
                                 }
@@ -637,7 +774,7 @@ pub fn tx_detail_page(
                         }
                         @if !tx.token_transfers.is_empty() {
                             div class="kv-sep" {}
-                            h3 class="small muted" { "Token Transfers (" (tx.token_transfers.len()) ")" }
+                            h3 class="small muted" { "Token Balance Flows (" (tx.token_transfers.len()) ")" }
                             @for tt in &tx.token_transfers {
                                 (render_inline_transfer(tt))
                             }
@@ -645,17 +782,14 @@ pub fn tx_detail_page(
                     }
                 }
             } @else {
-                // Overview Tab (Exact Etherscan 2-column key-value layout)
                 div class="card" {
                     div class="kv-list" {
                         div class="kv-row" {
-                            div class="kv-label" { "Transaction Hash:" }
-                            div class="kv-val mono" {
-                                (tx.hash) " " (render_copy_btn(&tx.hash.to_hex()))
-                            }
+                            div class="kv-label" { (help_q("A TxHash is a unique 66-character identifier generated on execution")) "Transaction Hash:" }
+                            div class="kv-val mono" { (tx.hash) " " (render_copy_btn(&tx.hash.to_hex())) }
                         }
                         div class="kv-row" {
-                            div class="kv-label" { "Status:" }
+                            div class="kv-label" { (help_q("The execution status of the transaction")) "Status:" }
                             div class="kv-val" {
                                 @if tx.status {
                                     span class="pill pill-success" { "✓ Success" }
@@ -665,7 +799,7 @@ pub fn tx_detail_page(
                             }
                         }
                         div class="kv-row" {
-                            div class="kv-label" { "Block:" }
+                            div class="kv-label" { (help_q("Number of the block in which this transaction was included")) "Block:" }
                             div class="kv-val" {
                                 a href=(format!("/block/{}", tx.block_number)) { (tx.block_number) }
                                 " "
@@ -673,7 +807,7 @@ pub fn tx_detail_page(
                             }
                         }
                         div class="kv-row" {
-                            div class="kv-label" { "Timestamp:" }
+                            div class="kv-label" { (help_q("The date and time at which this transaction was validated")) "Timestamp:" }
                             div class="kv-val" {
                                 (format_age(tx.timestamp)) " (" (format_utc_long(tx.timestamp)) ")"
                             }
@@ -682,18 +816,18 @@ pub fn tx_detail_page(
                         @if let Some(action) = &tx.action_summary {
                             div class="kv-sep" {}
                             div class="kv-row" {
-                                div class="kv-label" { "⚡ Transaction Action:" }
+                                div class="kv-label" { (help_q("Highlighted summary of what this transaction did")) "⚡ Transaction Action:" }
                                 div class="kv-val" { strong { (action) } }
                             }
                         }
 
                         div class="kv-sep" {}
                         div class="kv-row" {
-                            div class="kv-label" { "From:" }
+                            div class="kv-label" { (help_q("The sending party of the transaction")) "From:" }
                             div class="kv-val" { (render_address_link(&tx.from, true)) }
                         }
                         div class="kv-row" {
-                            div class="kv-label" { "Interacted With (To):" }
+                            div class="kv-label" { (help_q("The receiving party or smart contract interacted with")) "Interacted With (To):" }
                             div class="kv-val" {
                                 @if let Some(to) = &tx.to {
                                     (render_address_link(to, true))
@@ -710,6 +844,7 @@ pub fn tx_detail_page(
                             div class="kv-sep" {}
                             div class="kv-row" {
                                 div class="kv-label" {
+                                    (help_q("List of ERC-20 / ERC-721 / ERC-1155 tokens transferred in this tx"))
                                     "Tokens Transferred (" (tx.token_transfers.len()) "):"
                                 }
                                 div class="kv-val" {
@@ -722,7 +857,7 @@ pub fn tx_detail_page(
 
                         div class="kv-sep" {}
                         div class="kv-row" {
-                            div class="kv-label" { "Value:" }
+                            div class="kv-label" { (help_q("The ETH value transacted")) "Value:" }
                             div class="kv-val" {
                                 strong { (format_eth(tx.value_wei)) " ETH" }
                                 " "
@@ -730,14 +865,14 @@ pub fn tx_detail_page(
                             }
                         }
                         div class="kv-row" {
-                            div class="kv-label" { "Transaction Fee:" }
+                            div class="kv-label" { (help_q("Amount paid to process the transaction (Gas Used * Effective Gas Price)")) "Transaction Fee:" }
                             div class="kv-val" {
                                 (format_eth(fee_wei)) " ETH "
                                 span class="pill" { (format_usd(fee_wei, stats.eth_price_usd)) }
                             }
                         }
                         div class="kv-row" {
-                            div class="kv-label" { "Gas Price:" }
+                            div class="kv-label" { (help_q("Cost per unit of gas specified for the transaction")) "Gas Price:" }
                             div class="kv-val" {
                                 (format_gwei(tx.effective_gas_price)) " Gwei "
                                 span class="muted small" { "(" (format_eth(tx.effective_gas_price)) " ETH)" }
@@ -750,7 +885,7 @@ pub fn tx_detail_page(
                                 "More Details"
                             }
                             div class="kv-row" {
-                                div class="kv-label" { "Gas Limit & Usage by Txn:" }
+                                div class="kv-label" { (help_q("Maximum gas allocated vs actual gas consumed")) "Gas Limit & Usage by Txn:" }
                                 div class="kv-val" {
                                     (format_u64_commas(tx.gas_limit)) " | "
                                     (format_u64_commas(tx.gas_used))
@@ -760,7 +895,7 @@ pub fn tx_detail_page(
                                 }
                             }
                             div class="kv-row" {
-                                div class="kv-label" { "Gas Fees:" }
+                                div class="kv-label" { (help_q("EIP-1559 fee parameters")) "Gas Fees:" }
                                 div class="kv-val" {
                                     @if let Some(mf) = tx.max_fee_per_gas {
                                         span class="pill" { "Max: " (format_gwei(mf)) " Gwei" } " "
@@ -771,7 +906,7 @@ pub fn tx_detail_page(
                                 }
                             }
                             div class="kv-row" {
-                                div class="kv-label" { "Other Attributes:" }
+                                div class="kv-label" { (help_q("Transaction type, sender nonce, and position in block")) "Other Attributes:" }
                                 div class="kv-val" {
                                     span class="pill" { "Txn Type: " (tx.tx_type) } " "
                                     span class="pill" { "Nonce: " (tx.nonce) } " "
@@ -780,7 +915,7 @@ pub fn tx_detail_page(
                             }
                             @if !tx.blob_versioned_hashes.is_empty() {
                                 div class="kv-row" {
-                                    div class="kv-label" { "Blob Versioned Hashes:" }
+                                    div class="kv-label" { (help_q("EIP-4844 versioned hashes committed by this blob tx")) "Blob Versioned Hashes:" }
                                     div class="kv-val mono xsmall" {
                                         @for bh in &tx.blob_versioned_hashes {
                                             div { (bh.to_hex()) }
@@ -789,23 +924,31 @@ pub fn tx_detail_page(
                                 }
                             }
                             div class="kv-row" {
-                                div class="kv-label" { "Input Data:" }
+                                div class="kv-label" { (help_q("Additional calldata sent to the target address")) "Input Data:" }
                                 div class="kv-val" {
-                                    @if tx.input.is_empty() {
-                                        div class="code-box" { "0x" }
-                                    } @else {
-                                        div class="code-box" {
-                                            @if let Some(sel) = selector_opt {
-                                                "Function: " (tx.method_name) "\n"
-                                                "MethodID: " (sel) "\n"
-                                                @for (idx, word) in words.iter().enumerate() {
-                                                    "[" (idx) "]: " (word) "\n"
-                                                }
-                                            } @else {
-                                                "0x" (hex::encode(&tx.input))
-                                            }
+                                    div style="margin-bottom:6px;display:flex;gap:6px;align-items:center;" {
+                                        span class="xsmall muted" { "View Input As:" }
+                                        select onchange="switchInputMode(this.value)" style="padding:3px 8px;border:1px solid var(--border-strong);border-radius:6px;background:var(--bg-card);color:var(--text-primary);font-size:0.78rem;" {
+                                            option value="default" { "Default View" }
+                                            option value="utf8" { "UTF-8" }
+                                            option value="original" { "Original (Hex)" }
                                         }
                                     }
+                                    div id="input-view-default" class="code-box" {
+                                        @if tx.input.is_empty() {
+                                            "0x"
+                                        } @else if let Some(sel) = selector_opt {
+                                            "Function: " (tx.method_name) "\n"
+                                            "MethodID: " (sel) "\n"
+                                            @for (idx, word) in words.iter().enumerate() {
+                                                "[" (idx) "]: " (word) "\n"
+                                            }
+                                        } @else {
+                                            (raw_hex)
+                                        }
+                                    }
+                                    div id="input-view-utf8" class="code-box" style="display:none;" { (utf8_view) }
+                                    div id="input-view-original" class="code-box" style="display:none;" { (raw_hex) }
                                 }
                             }
                         }
@@ -820,9 +963,7 @@ pub fn tx_detail_page(
 
 fn render_inline_transfer(tt: &TokenTransfer) -> Markup {
     let token_info = lookup_known_token(&tt.token_address);
-    let symbol = token_info
-        .map(|t| t.symbol.as_str())
-        .unwrap_or("TOKEN");
+    let symbol = token_info.map(|t| t.symbol.as_str()).unwrap_or("TOKEN");
     let decimals = token_info.map(|t| t.decimals).unwrap_or(18);
     let amount = format_token_amount(&tt.amount_hex, decimals);
 
@@ -882,6 +1023,17 @@ pub fn address_page(
     let checksum = address.to_checksum();
     let label = lookup_label(&address);
 
+    // Distinct tokens interacted with by this address for the Token Holdings dropdown
+    let mut seen_tokens: Vec<(Address, String)> = Vec::new();
+    for tt in &transfers.items {
+        if !seen_tokens.iter().any(|(a, _)| *a == tt.token_address) {
+            let name = lookup_known_token(&tt.token_address)
+                .map(|i| format!("{} ({})", i.name, i.symbol))
+                .unwrap_or_else(|| tt.token_address.short());
+            seen_tokens.push((tt.token_address, name));
+        }
+    }
+
     let body = html! {
         div class="container" {
             div class="page-header" {
@@ -902,23 +1054,35 @@ pub fn address_page(
                     }
                 }
                 a href=(format!("/export/address/{checksum}.csv")) class="icon-btn" {
-                    "Download CSV"
+                    "Download CSV Export"
                 }
             }
 
-            // 3-Column Etherscan Address Summary Grid
+            // Exact Etherscan 3-Column Summary Cards
             div class="summary-grid-3" {
                 div class="card card-body" {
                     div style="font-weight:600;margin-bottom:10px;" { "Overview" }
                     div class="stat-label" { "ETH Balance" }
-                    div class="stat-value" style="margin-bottom:10px;" {
+                    div class="stat-value" style="margin-bottom:10px;display:flex;align-items:center;gap:5px;" {
+                        (icon_eth())
                         (format_eth(balance_wei)) " ETH"
                     }
                     div class="stat-label" { "ETH Value" }
-                    div class="stat-value" {
+                    div class="stat-value" style="margin-bottom:10px;" {
                         (format_usd(balance_wei, stats.eth_price_usd))
                         " "
                         span class="xsmall muted" { "(@" (format!("${:.2}", stats.eth_price_usd)) "/ETH)" }
+                    }
+                    div class="stat-label" { "Token Holdings" }
+                    select class="token-dropdown" onchange="if(this.value)window.location=this.value;" {
+                        option value="" {
+                            (seen_tokens.len()) " Tokens Detected (Select to filter)"
+                        }
+                        @for (taddr, tname) in &seen_tokens {
+                            option value=(format!("/token/{}?a={checksum}", taddr.to_checksum())) {
+                                (tname)
+                            }
+                        }
                     }
                 }
 
@@ -929,7 +1093,7 @@ pub fn address_page(
                         @if let Some(lbl) = label {
                             span class="label-tag" { (lbl.name) }
                         } @else {
-                            span class="muted small" { "Unlabeled (PR open labels in /labels)" }
+                            span class="muted small" { "Not labeled yet" }
                         }
                     }
                     div class="stat-label" { "Account Nonce / Type" }
@@ -944,7 +1108,7 @@ pub fn address_page(
                 }
 
                 div class="card card-body" {
-                    div style="font-weight:600;margin-bottom:10px;" { "Activity & Verification" }
+                    div style="font-weight:600;margin-bottom:10px;" { "Multichain & Tracker Info" }
                     div class="stat-label" { "Indexed Activity" }
                     div class="small" style="margin-bottom:10px;" {
                         strong { (txs.total) } " Transactions • "
@@ -955,13 +1119,12 @@ pub fn address_page(
                         @if let Some(tok) = lookup_known_token(&address) {
                             a href=(format!("/token/{checksum}")) { (tok.name) " (" (tok.symbol) ")" }
                         } @else {
-                            a href=(format!("/token/{checksum}")) { "View Token Page (if ERC-20/NFT)" }
+                            a href=(format!("/token/{checksum}")) { "Open Token Tracker View" }
                         }
                     }
                 }
             }
 
-            // Tab Strip
             div class="tabs" {
                 a href=(format!("/address/{checksum}"))
                   class=(if active_tab == "txs" { "tab active" } else { "tab" }) {
@@ -969,7 +1132,7 @@ pub fn address_page(
                 }
                 a href=(format!("/address/{checksum}?tab=tokentxns"))
                   class=(if active_tab == "tokentxns" { "tab active" } else { "tab" }) {
-                    "Token Transfers (" (transfers.total) ")"
+                    "Token Transfers (ERC-20) (" (transfers.total) ")"
                 }
                 @if is_contract {
                     a href=(format!("/address/{checksum}?tab=code"))
@@ -1034,7 +1197,7 @@ pub fn token_transfers_table(
                         th { "Transaction Hash" }
                         th { "Block" }
                         th {
-                            span class="age-toggle age-header-label" onclick="toggleAgeUtc()" { "Age" }
+                            span class="col-toggle age-header-label" onclick="toggleAgeUtc()" { "Age" }
                         }
                         th { "From" }
                         th {}
@@ -1232,6 +1395,115 @@ pub fn tokentxns_page(stats: &ChainStats, page: &PageResult<TokenTransfer>) -> H
         }
     };
     page_shell("Token Transfers", stats, "tokentxns", true, body)
+}
+
+pub fn beacon_page(stats: &ChainStats, head: Option<&ConsensusBlockInfo>) -> HtmlPage {
+    let body = html! {
+        div class="container" {
+            div class="page-header" {
+                h1 class="page-title" { "Beacon Chain Consensus (ethlambda)" }
+                @if stats.beacon_connected {
+                    span class="pill pill-success" { "Connected • " (stats.ethlambda_client_version) }
+                } @else {
+                    span class="pill" { "Waiting for ethlambda on :5052" }
+                }
+            }
+            div class="summary-grid-3" {
+                div class="card card-body" {
+                    div class="stat-label" { "Current Slot / Epoch" }
+                    div class="stat-value" {
+                        "Slot " (format_u64_commas(stats.beacon_head_slot))
+                        " (Epoch " (format_u64_commas(stats.beacon_head_epoch)) ")"
+                    }
+                }
+                div class="card card-body" {
+                    div class="stat-label" { "Finalized / Justified Epoch" }
+                    div class="stat-value" {
+                        "Finalized: " (format_u64_commas(stats.beacon_finalized_epoch))
+                        " • Justified: " (format_u64_commas(stats.beacon_justified_epoch))
+                    }
+                }
+                div class="card card-body" {
+                    div class="stat-label" { "Sync Distance" }
+                    div class="stat-value" { (format_u64_commas(stats.beacon_sync_distance)) " slots" }
+                }
+            }
+            div class="card" {
+                div class="card-header" { span { "LambdaClass Full-Stack Node Status" } }
+                div class="kv-list" {
+                    div class="kv-row" {
+                        div class="kv-label" { "Execution Layer (EL):" }
+                        div class="kv-val" { strong { (stats.ethrex_client_version) } " (Head #" (format_u64_commas(stats.head_block)) ")" }
+                    }
+                    div class="kv-row" {
+                        div class="kv-label" { "Consensus Layer (CL):" }
+                        div class="kv-val" { strong { (stats.ethlambda_client_version) } }
+                    }
+                    @if let Some(h) = head {
+                        div class="kv-sep" {}
+                        div class="kv-row" {
+                            div class="kv-label" { "Head Proposer Index:" }
+                            div class="kv-val" { (h.proposer_index) }
+                        }
+                        div class="kv-row" {
+                            div class="kv-label" { "Head Block Root:" }
+                            div class="kv-val mono" { (h.block_root) }
+                        }
+                        div class="kv-row" {
+                            div class="kv-label" { "Parent Root:" }
+                            div class="kv-val mono" { (h.parent_root) }
+                        }
+                        div class="kv-row" {
+                            div class="kv-label" { "Beacon State Root:" }
+                            div class="kv-val mono" { (h.state_root) }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    page_shell("Beacon Consensus (ethlambda)", stats, "beacon", true, body)
+}
+
+pub fn unit_converter_page(stats: &ChainStats) -> HtmlPage {
+    let body = html! {
+        div class="container" {
+            div class="page-header" {
+                h1 class="page-title" { "Ethereum Unit Converter" }
+            }
+            div class="card card-body" style="max-width:640px;" {
+                p class="muted small" { "Instant Wei / Gwei / Ether converter." }
+                div style="margin-bottom:12px;" {
+                    div class="stat-label" { "Wei (10^-18 ETH)" }
+                    input id="u-wei" type="text" value="1000000000000000000" oninput="convUnit('wei')"
+                        style="width:100%;padding:8px 10px;border:1px solid var(--border-strong);border-radius:8px;background:var(--bg-subtle);color:var(--text-primary);font-family:var(--font-mono);";
+                }
+                div style="margin-bottom:12px;" {
+                    div class="stat-label" { "Gwei (10^-9 ETH)" }
+                    input id="u-gwei" type="text" value="1000000000" oninput="convUnit('gwei')"
+                        style="width:100%;padding:8px 10px;border:1px solid var(--border-strong);border-radius:8px;background:var(--bg-subtle);color:var(--text-primary);font-family:var(--font-mono);";
+                }
+                div {
+                    div class="stat-label" { "Ether (1 ETH)" }
+                    input id="u-eth" type="text" value="1" oninput="convUnit('eth')"
+                        style="width:100%;padding:8px 10px;border:1px solid var(--border-strong);border-radius:8px;background:var(--bg-subtle);color:var(--text-primary);font-family:var(--font-mono);";
+                }
+                script {
+                    (PreEscaped(r#"
+                    function convUnit(src){
+                      var v = parseFloat(document.getElementById('u-'+src).value);
+                      if(isNaN(v)) return;
+                      var wei = src==='wei' ? v : src==='gwei' ? v*1e9 : v*1e18;
+                      if(src!=='wei') document.getElementById('u-wei').value = Math.round(wei);
+                      if(src!=='gwei') document.getElementById('u-gwei').value = wei/1e9;
+                      if(src!=='eth') document.getElementById('u-eth').value = wei/1e18;
+                    }
+                    "#))
+                }
+            }
+        }
+    };
+    page_shell("Unit Converter", stats, "tools", true, body)
 }
 
 pub fn gas_tracker_page(stats: &ChainStats) -> HtmlPage {

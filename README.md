@@ -1,6 +1,6 @@
 # ethrex-scan
 
-**Ultra-fast, open-source Ethereum block explorer written end-to-end in Rust and powered by [ethrex](https://github.com/lambdaclass/ethrex).**
+**Ultra-fast, open-source Ethereum block explorer written end-to-end in Rust on a 100% LambdaClass execution ([ethrex](https://github.com/lambdaclass/ethrex)) + consensus ([ethlambda](https://github.com/lambdaclass/ethlambda)) stack.**
 
 Dual-licensed under **MIT** and **Apache-2.0**.
 
@@ -8,9 +8,9 @@ Dual-licensed under **MIT** and **Apache-2.0**.
 
 ## Why ethrex-scan?
 
-- **Etherscan-parity density & muscle memory, zero ads**: Identical scannable layout, URL routes (`/block/N`, `/tx/0x...`, `/address/0x...`, `/token/0x...?a=0x...`), `Age`/`UTC` toggles, `IN`/`OUT`/`SELF` pills, inline token transfers, and decoded transaction actions.
-- **Fastest possible Rust web stack**: Compile-time checked HTML rendering (`maud` + `axum`) renders full SEO-ready pages in tens of microseconds with zero SPA spinner lag and <2 KB of progressive JS.
-- **Native `ethrex` backend**: Connects to your `ethrex` node over HTTP JSON-RPC or Unix IPC (`eth_getBlockReceipts`, `debug_traceTransaction`, `eth_blobBaseFee`, `eth_getCode`, on-demand historical lookups, and reorg detection).
+- **Exact Etherscan UI/UX muscle memory, zero ads**: Identical scannable layout, header dropdowns, icon-prefixed overview card, eye-icon Tx quick preview popover, URL routes (`/block/N`, `/tx/0x...`, `/address/0x...`, `/token/0x...?a=0x...`), `Age`/`UTC` & `Txn Fee`/`Gas Price` header toggles, `IN`/`OUT`/`SELF` pills, `View Input As` switcher, `Hex`/`Dec` log toggles, inline token transfers, and decoded transaction actions.
+- **Fastest possible Rust web stack**: Compile-time checked HTML rendering (`maud` + `axum`) renders full SEO-ready pages in tens of microseconds with zero SPA spinner lag and `<3 KB` of progressive JS.
+- **100% LambdaClass EL + CL backend**: Connects to **`ethrex`** (HTTP JSON-RPC or Unix IPC for `eth_getBlockReceipts`, `debug_traceTransaction`, `eth_blobBaseFee`, `eth_getBalance`, `eth_getCode`) and **`ethlambda`** (Beacon API `:5052` for live slots, finalized/justified epochs, and consensus block headers).
 - **Hybrid ClickHouse + Hot Memory / PostgreSQL storage**: Sub-millisecond hot-head reads with columnar ClickHouse persistence for full Mainnet history.
 - **Drop-in Etherscan V1 / V2 API**: `/api` and `/v2/api` compatibility alongside modern `/api/v1/*` REST and `/events/live` SSE endpoints.
 
@@ -20,16 +20,19 @@ Dual-licensed under **MIT** and **Apache-2.0**.
 
 ### 1. Run Directly with Cargo (Zero DB Setup)
 
-Point `ethrex-scan` at a running `ethrex` node (HTTP or Unix IPC socket) or any Ethereum Mainnet JSON-RPC endpoint:
+Point `ethrex-scan` at a running `ethrex` node (HTTP or Unix IPC socket) + `ethlambda` Beacon API:
 
 ```bash
-cargo run --release -- --ethrex-rpc http://127.0.0.1:8545 --bind 0.0.0.0:3000
+cargo run --release -- \
+  --ethrex-rpc http://127.0.0.1:8545 \
+  --ethlambda-beacon http://127.0.0.1:5052 \
+  --bind 0.0.0.0:3000
 ```
 
 Or using `ethrex` over local Unix IPC for lowest latency:
 
 ```bash
-cargo run --release -- --ethrex-rpc /path/to/ethrex.ipc
+cargo run --release -- --ethrex-rpc /path/to/ethrex.ipc --ethlambda-beacon http://127.0.0.1:5052
 ```
 
 Open [http://localhost:3000](http://localhost:3000).
@@ -41,10 +44,10 @@ Open [http://localhost:3000](http://localhost:3000).
 nix develop
 
 # Or build & run directly
-nix run . -- --ethrex-rpc http://127.0.0.1:8545
+nix run . -- --ethrex-rpc http://127.0.0.1:8545 --ethlambda-beacon http://127.0.0.1:5052
 ```
 
-### 3. Full Production Stack with Docker Compose (`ethrex` + `Lighthouse` + `ClickHouse` + `Postgres` + `Valkey`)
+### 3. Full Production Stack with Docker Compose (`ethrex` + `ethlambda` + `ClickHouse` + `Postgres` + `Valkey`)
 
 ```bash
 ETHREX_NETWORK=mainnet docker compose up -d
