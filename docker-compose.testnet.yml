@@ -1,0 +1,76 @@
+# Private ethrex Testnet + ClickHouse + Postgres + Valkey + ethrex-scan
+# Run with: docker compose -f docker-compose.testnet.yml up -d
+services:
+  ethrex-testnet:
+    container_name: ethrex-testnet-node
+    image: ghcr.io/lambdaclass/ethrex:main
+    ports:
+      - "127.0.0.1:8545:8545"
+    volumes:
+      - ./testnet/genesis.json:/genesis.json:ro
+      - testnet-ethrex-data:/data
+    command: >
+      --dev
+      --network /genesis.json
+      --http.addr 0.0.0.0
+      --http.port 8545
+      --datadir /data
+    restart: unless-stopped
+
+  clickhouse:
+    container_name: ethrex-testnet-clickhouse
+    image: clickhouse/clickhouse-server:24.8-alpine
+    ports:
+      - "127.0.0.1:8123:8123"
+    environment:
+      CLICKHOUSE_DB: ethrex_scan
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    volumes:
+      - ./migrations/clickhouse:/docker-entrypoint-initdb.d:ro
+    restart: unless-stopped
+
+  postgres:
+    container_name: ethrex-testnet-postgres
+    image: postgres:17-alpine
+    ports:
+      - "127.0.0.1:5432:5432"
+    environment:
+      POSTGRES_DB: ethrex_scan
+      POSTGRES_USER: ethrex_scan
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ethrex_scan_dev}
+    volumes:
+      - ./migrations/postgres:/docker-entrypoint-initdb.d:ro
+    restart: unless-stopped
+
+  valkey:
+    container_name: ethrex-testnet-valkey
+    image: valkey/valkey:8-alpine
+    ports:
+      - "127.0.0.1:6379:6379"
+    restart: unless-stopped
+
+  ethrex-scan:
+    container_name: ethrex-testnet-scan
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "${ETHREX_SCAN_PORT:-3000}:3000"
+    environment:
+      ETHREX_SCAN_BIND: 0.0.0.0:3000
+      ETHREX_RPC_URL: http://ethrex-testnet:8545
+      ETHLAMBDA_BEACON_URL: ""
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_DB: ethrex_scan
+      INITIAL_BACKFILL_BLOCKS: 50
+      POLL_INTERVAL_MS: 500
+      RUST_LOG: ${RUST_LOG:-info}
+    depends_on:
+      - ethrex-testnet
+      - clickhouse
+      - postgres
+      - valkey
+    restart: unless-stopped
+
+volumes:
+  testnet-ethrex-data:

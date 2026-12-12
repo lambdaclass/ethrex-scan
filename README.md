@@ -47,7 +47,23 @@ nix develop
 nix run . -- --ethrex-rpc http://127.0.0.1:8545 --ethlambda-beacon http://127.0.0.1:5052
 ```
 
-### 3. Full Production Stack with Docker Compose (`ethrex` + `ethlambda` + `ClickHouse` + `Postgres` + `Valkey`)
+### 3. Run Your Own Private `ethrex` Testnet (Chain ID `31338`)
+
+Spin up a private local `ethrex --dev` testnet with pre-funded dev accounts (`10,000 ETH` each) and `ethrex-scan` pointed straight at it:
+
+```bash
+# Via Nix / local ethrex binary
+./testnet/run-testnet.sh
+# or:
+nix run .#testnet
+
+# Or 100% containerized with Docker Compose (ethrex + ClickHouse + Postgres + Valkey + ethrex-scan)
+docker compose -f docker-compose.testnet.yml up -d
+```
+
+Genesis config lives in [testnet/genesis.json](testnet/genesis.json).
+
+### 4. Full Production Mainnet Stack with Docker Compose (`ethrex` + `ethlambda` + `ClickHouse` + `Postgres` + `Valkey`)
 
 ```bash
 ETHREX_NETWORK=mainnet docker compose up -d

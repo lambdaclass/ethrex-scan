@@ -413,10 +413,12 @@ pub fn normalize_block(
 pub fn chain_id_to_name(chain_id: u64) -> &'static str {
     match chain_id {
         1 => "Ethereum Mainnet",
+        9 => "ethrex Devnet",
         11155111 => "Sepolia Testnet",
         17000 => "Holesky Testnet",
         560048 => "Hoodi Testnet",
         31337 => "Local Devnet",
+        31338 => "ethrex Testnet",
         _ => "Ethereum EVM",
     }
 }
