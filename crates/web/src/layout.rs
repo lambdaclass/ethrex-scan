@@ -120,7 +120,7 @@ pub fn method_pill_class(method: &str) -> &'static str {
 
 pub fn address_avatar(addr: &Address) -> Markup {
     let palette = [
-        "#2563eb", "#0d9488", "#7c3aed", "#0284c7", "#059669", "#4f46e5", "#d97706", "#db2777",
+        "#18181b", "#059669", "#0f766e", "#3f3f46", "#047857", "#52525b", "#b45309", "#6b21a8",
     ];
     let bg = palette[(addr.0[0] as usize) % palette.len()];
     let initials = format!("{:02X}", addr.0[1]);
@@ -359,10 +359,10 @@ pub fn render_sparkline_svg(history: &[DailyStat]) -> Markup {
     let max = history.iter().map(|d| d.tx_count).max().unwrap_or(1) as f64;
     let span = (max - min).max(1.0);
     let w = 360.0;
-    let h = 94.0;
+    let h = 72.0;
     let pad_l = 36.0;
     let pad_r = 10.0;
-    let pad_y = 10.0;
+    let pad_y = 8.0;
     let mut points = String::new();
     let mut last_x = pad_l;
     let mut last_y = h - pad_y;
@@ -378,21 +378,21 @@ pub fn render_sparkline_svg(history: &[DailyStat]) -> Markup {
     let area_points = format!("{pad_l:.1},{:.1} {points}{:.1},{:.1}", h - pad_y, w - pad_r, h - pad_y);
 
     html! {
-        svg viewBox="0 0 360 94" width="100%" height="94" style="display:block;" {
+        svg viewBox="0 0 360 72" width="100%" height="72" style="display:block;" {
             defs {
-                linearGradient id="cobaltGrad" x1="0" y1="0" x2="0" y2="1" {
-                    stop offset="0%" stop-color="#2563eb" stop-opacity="0.24" {}
-                    stop offset="100%" stop-color="#2563eb" stop-opacity="0.0" {}
+                linearGradient id="emeraldGrad" x1="0" y1="0" x2="0" y2="1" {
+                    stop offset="0%" stop-color="#059669" stop-opacity="0.22" {}
+                    stop offset="100%" stop-color="#059669" stop-opacity="0.0" {}
                 }
             }
-            line x1="36" y1="10" x2="350" y2="10" stroke="currentColor" stroke-opacity="0.08" stroke-dasharray="3 3" {}
-            line x1="36" y1="47" x2="350" y2="47" stroke="currentColor" stroke-opacity="0.08" stroke-dasharray="3 3" {}
-            line x1="36" y1="84" x2="350" y2="84" stroke="currentColor" stroke-opacity="0.1" {}
-            text x="2" y="14" font-size="9" fill="currentColor" opacity="0.52" font-family="monospace" { (max_lbl) }
-            text x="2" y="86" font-size="9" fill="currentColor" opacity="0.52" font-family="monospace" { (min_lbl) }
-            polygon fill="url(#cobaltGrad)" points=(area_points) {}
-            polyline fill="none" stroke="#2563eb" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points=(points) {}
-            circle cx=(format!("{last_x:.1}")) cy=(format!("{last_y:.1}")) r="3.5" fill="#2563eb" stroke="#ffffff" stroke-width="1.5" {}
+            line x1="36" y1="8" x2="350" y2="8" stroke="currentColor" stroke-opacity="0.08" stroke-dasharray="3 3" {}
+            line x1="36" y1="36" x2="350" y2="36" stroke="currentColor" stroke-opacity="0.08" stroke-dasharray="3 3" {}
+            line x1="36" y1="64" x2="350" y2="64" stroke="currentColor" stroke-opacity="0.1" {}
+            text x="2" y="12" font-size="9" fill="currentColor" opacity="0.52" font-family="monospace" { (max_lbl) }
+            text x="2" y="66" font-size="9" fill="currentColor" opacity="0.52" font-family="monospace" { (min_lbl) }
+            polygon fill="url(#emeraldGrad)" points=(area_points) {}
+            polyline fill="none" stroke="#059669" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points=(points) {}
+            circle cx=(format!("{last_x:.1}")) cy=(format!("{last_y:.1}")) r="3.5" fill="#059669" stroke="#ffffff" stroke-width="1.5" {}
         }
     }
 }

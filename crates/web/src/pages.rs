@@ -1,7 +1,7 @@
 use crate::layout::{
     HtmlPage, address_avatar, help_q, icon_block, icon_bolt, icon_eth, icon_eye, icon_flame,
-    icon_gauge, icon_globe, icon_search, icon_tx, method_pill_class, page_shell,
-    render_address_link, render_copy_btn, render_pager, render_sparkline_svg,
+    icon_search, icon_tx, method_pill_class, page_shell, render_address_link, render_copy_btn,
+    render_pager, render_sparkline_svg,
 };
 use ethrex_scan_client::ConsensusBlockInfo;
 use ethrex_scan_decoder::split_calldata_words;
@@ -15,117 +15,98 @@ use maud::{Markup, PreEscaped, html};
 
 pub fn home_page(stats: &ChainStats, blocks: &[Block], txs: &[Transaction]) -> HtmlPage {
     let body = html! {
-        section class="hero" {
+        // Flat Editorial Command Header (Original Monochrome + Emerald identity)
+        section class="cmd-header" {
             div class="container" {
-                div class="hero-top" {
-                    h1 { "The Ethereum Blockchain Explorer" }
-                }
-                form class="hero-search" action="/search" method="get" {
-                    select name="filter" aria-label="Filter" {
-                        option value="all" { "All Filters" }
-                        option value="address" { "Addresses" }
-                        option value="tx" { "Txn Hash" }
-                        option value="block" { "Blocks" }
-                        option value="token" { "Tokens" }
+                div class="cmd-top" {
+                    div {
+                        h1 class="cmd-title" { "Ethereum Explorer" }
+                        div class="cmd-subtitle" {
+                            "Open-source, ad-free execution & consensus telemetry powered by ethrex + ethlambda"
+                        }
                     }
-                    input type="text" name="q" placeholder="Search by Address / Txn Hash / Block / Token / Domain Name" autocomplete="off";
-                    span class="hero-kbd" { "⌘K" }
-                    button type="submit" aria-label="Search" { (icon_search()) }
+                    span id="live-feed-indicator" class="pill pill-success" {
+                        span class="pulse-dot" {}
+                        "Live • #" (format_u64_commas(stats.head_block))
+                    }
                 }
-                div class="hero-sub" {
-                    span { "Quick Jump:" }
+                form class="cmd-search" action="/search" method="get" {
+                    select name="filter" aria-label="Filter" {
+                        option value="all" { "All" }
+                        option value="address" { "Address" }
+                        option value="tx" { "Txn Hash" }
+                        option value="block" { "Block" }
+                        option value="token" { "Token" }
+                    }
+                    input type="text" name="q" placeholder="Search by Address / Txn Hash / Block / Token / Symbol..." autocomplete="off";
+                    span class="cmd-kbd" { "⌘K" }
+                    button type="submit" aria-label="Search" {
+                        (icon_search())
+                        span { "Search" }
+                    }
+                }
+                div class="cmd-chips" {
+                    span class="mono xsmall" { "QUICK:" }
                     a href="/token/0xdAC17F958D2ee523a2206206994597C13D831ec7" class="hero-chip" { "USDT" }
                     a href="/token/0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" class="hero-chip" { "USDC" }
                     a href="/address/0x3fC91A3afd70395Cd496C647d5a6CC9D4B2b7FAD" class="hero-chip" { "Uniswap Router" }
                     a href="/gastracker" class="hero-chip" { "Gas Tracker" }
-                    a href="/beacon" class="hero-chip" { "Beacon (" (stats.ethlambda_client_version) ")" }
+                    a href="/beacon" class="hero-chip" { "Beacon Consensus" }
+                    a href="/apis" class="hero-chip" { "Etherscan V2 API" }
                 }
             }
         }
 
         div class="container" {
-            // Exact Etherscan 4-Cell Icon Overview Card
-            div class="card overview-card" {
-                div class="overview-col" {
-                    div class="stat-row" {
-                        div class="stat-item" {
-                            span class="stat-icon" { (icon_eth()) }
-                            div {
-                                div class="stat-label" { "Ether Price" }
-                                div class="stat-value" {
-                                    "$" (format!("{:.2}", stats.eth_price_usd))
-                                    " "
-                                    span class="small muted" { "(" (format!("{:+.2}%", stats.eth_change_24h_pct)) ")" }
-                                }
-                            }
-                        }
+            // Modular 4-Cell Bento Metrics Strip (Zero Overlapping Hero Card)
+            div class="bento-strip" {
+                div class="bento-cell" {
+                    div class="bento-top" {
+                        span class="stat-label" { "Ether Price" }
+                        span class="pill pill-success" { (format!("{:+.2}%", stats.eth_change_24h_pct)) }
                     }
-                    div class="stat-row stat-divider" {
-                        div class="stat-item" {
-                            span class="stat-icon stat-icon-emerald" { (icon_globe()) }
-                            div {
-                                div class="stat-label" { "Beacon Consensus (ethlambda)" }
-                                div class="stat-value" {
-                                    a href="/beacon" {
-                                        "Epoch " (format_u64_commas(stats.beacon_head_epoch))
-                                        " • Slot " (format_u64_commas(stats.beacon_head_slot))
-                                    }
-                                }
-                            }
-                        }
+                    div class="bento-big" { "$" (format!("{:.2}", stats.eth_price_usd)) }
+                    div class="bento-meta" {
+                        span { "Med Gas" }
+                        a href="/gastracker" style="font-weight:600;" { (format_gwei(stats.base_fee_wei)) " Gwei" }
                     }
                 }
 
-                div class="overview-col" {
-                    div class="stat-row" {
-                        div class="stat-item" {
-                            span class="stat-icon stat-icon-violet" { (icon_tx()) }
-                            div {
-                                div class="stat-label" { "Transactions" }
-                                div class="stat-value" {
-                                    a href="/txs" { (format_u64_commas(stats.indexed_txs)) }
-                                    " "
-                                    span class="small muted" { "(" (format!("{:.1}", stats.tps)) " TPS)" }
-                                }
-                            }
-                        }
-                        div style="text-align:right;" {
-                            div class="stat-label" { "Med Gas Price" }
-                            div class="stat-value" {
-                                a href="/gastracker" { (format_gwei(stats.base_fee_wei)) " Gwei" }
-                            }
-                        }
+                div class="bento-cell" {
+                    div class="bento-top" {
+                        span class="stat-label" { "Throughput" }
+                        span class="pill" { (format!("{:.1} TPS", stats.tps)) }
                     }
-                    div class="stat-row stat-divider" {
-                        div class="stat-item" {
-                            span class="stat-icon stat-icon-sky" { (icon_gauge()) }
-                            div {
-                                div class="stat-label" { "Last Finalized Block" }
-                                div class="stat-value" {
-                                    a href=(format!("/block/{}", stats.finalized_block)) {
-                                        (format_u64_commas(stats.finalized_block))
-                                    }
-                                }
-                            }
-                        }
-                        div style="text-align:right;" {
-                            div class="stat-label" { "Last Safe Block" }
-                            div class="stat-value" {
-                                a href=(format!("/block/{}", stats.safe_block)) {
-                                    (format_u64_commas(stats.safe_block))
-                                }
-                            }
-                        }
+                    div class="bento-big" {
+                        a href="/txs" style="color:var(--text-primary);" { (format_u64_commas(stats.indexed_txs)) }
+                        span class="small muted" style="font-weight:400;" { " txns" }
+                    }
+                    div class="bento-meta" {
+                        span { "Indexed Blocks" }
+                        a href="/blocks" style="font-weight:600;" { (format_u64_commas(stats.indexed_blocks)) }
                     }
                 }
 
-                div class="overview-col" {
-                    div class="stat-row" {
-                        div class="stat-label" { "Transaction History in 14 Days" }
-                        span id="live-feed-indicator" class="pill pill-success" {
-                            span class="pulse-dot" {}
-                            "Live • ethrex + ethlambda"
+                div class="bento-cell" {
+                    div class="bento-top" {
+                        span class="stat-label" { "Finality (CL)" }
+                        a href="/beacon" class="pill" { "Epoch " (format_u64_commas(stats.beacon_head_epoch)) }
+                    }
+                    div class="bento-big" {
+                        a href=(format!("/block/{}", stats.finalized_block)) style="color:var(--text-primary);" {
+                            "#" (format_u64_commas(stats.finalized_block))
                         }
+                    }
+                    div class="bento-meta" {
+                        span { "Safe #" (format_u64_commas(stats.safe_block)) }
+                        span { "Slot " (format_u64_commas(stats.beacon_head_slot)) }
+                    }
+                }
+
+                div class="bento-cell" {
+                    div class="bento-top" {
+                        span class="stat-label" { "14-Day Tx Activity" }
+                        span class="xsmall muted mono" { "MAINNET" }
                     }
                     (render_sparkline_svg(&stats.daily_tx_history))
                 }
@@ -1551,7 +1532,7 @@ pub fn gas_tracker_page(stats: &ChainStats) -> HtmlPage {
                 }
                 div class="card card-body" style="text-align:center;" {
                     div class="stat-label" { "Average" }
-                    div style="font-size:1.6rem;font-weight:700;color:#2563eb;margin:6px 0;" {
+                    div style="font-size:1.6rem;font-weight:700;color:var(--text-primary);margin:6px 0;" {
                         (format_gwei(avg)) " Gwei"
                     }
                     div class="small muted" {
