@@ -120,7 +120,7 @@ pub fn method_pill_class(method: &str) -> &'static str {
 
 pub fn address_avatar(addr: &Address) -> Markup {
     let palette = [
-        "#18181b", "#059669", "#0f766e", "#3f3f46", "#047857", "#52525b", "#b45309", "#6b21a8",
+        "#14120f", "#d9480f", "#9a3412", "#047857", "#44403c", "#b45309", "#7c2d12", "#292524",
     ];
     let bg = palette[(addr.0[0] as usize) % palette.len()];
     let initials = format!("{:02X}", addr.0[1]);
@@ -149,7 +149,7 @@ pub fn page_shell(
                 title { (title) " | ethrex-scan" }
                 link rel="preconnect" href="https://fonts.googleapis.com";
                 link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="";
-                link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap";
+                link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap";
                 link rel="stylesheet" href="/assets/app.css";
                 script {
                     (PreEscaped("try{var t=localStorage.getItem('ethrex_scan_theme');if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}"))
@@ -380,19 +380,19 @@ pub fn render_sparkline_svg(history: &[DailyStat]) -> Markup {
     html! {
         svg viewBox="0 0 360 72" width="100%" height="72" style="display:block;" {
             defs {
-                linearGradient id="emeraldGrad" x1="0" y1="0" x2="0" y2="1" {
-                    stop offset="0%" stop-color="#059669" stop-opacity="0.22" {}
-                    stop offset="100%" stop-color="#059669" stop-opacity="0.0" {}
+                linearGradient id="burntOrangeGrad" x1="0" y1="0" x2="0" y2="1" {
+                    stop offset="0%" stop-color="#d9480f" stop-opacity="0.24" {}
+                    stop offset="100%" stop-color="#d9480f" stop-opacity="0.0" {}
                 }
             }
-            line x1="36" y1="8" x2="350" y2="8" stroke="currentColor" stroke-opacity="0.08" stroke-dasharray="3 3" {}
-            line x1="36" y1="36" x2="350" y2="36" stroke="currentColor" stroke-opacity="0.08" stroke-dasharray="3 3" {}
-            line x1="36" y1="64" x2="350" y2="64" stroke="currentColor" stroke-opacity="0.1" {}
-            text x="2" y="12" font-size="9" fill="currentColor" opacity="0.52" font-family="monospace" { (max_lbl) }
-            text x="2" y="66" font-size="9" fill="currentColor" opacity="0.52" font-family="monospace" { (min_lbl) }
-            polygon fill="url(#emeraldGrad)" points=(area_points) {}
-            polyline fill="none" stroke="#059669" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points=(points) {}
-            circle cx=(format!("{last_x:.1}")) cy=(format!("{last_y:.1}")) r="3.5" fill="#059669" stroke="#ffffff" stroke-width="1.5" {}
+            line x1="36" y1="8" x2="350" y2="8" stroke="currentColor" stroke-opacity="0.1" stroke-dasharray="3 3" {}
+            line x1="36" y1="36" x2="350" y2="36" stroke="currentColor" stroke-opacity="0.1" stroke-dasharray="3 3" {}
+            line x1="36" y1="64" x2="350" y2="64" stroke="currentColor" stroke-opacity="0.14" {}
+            text x="2" y="12" font-size="9" fill="currentColor" opacity="0.58" font-family="monospace" { (max_lbl) }
+            text x="2" y="66" font-size="9" fill="currentColor" opacity="0.58" font-family="monospace" { (min_lbl) }
+            polygon fill="url(#burntOrangeGrad)" points=(area_points) {}
+            polyline fill="none" stroke="#d9480f" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" points=(points) {}
+            circle cx=(format!("{last_x:.1}")) cy=(format!("{last_y:.1}")) r="3.8" fill="#d9480f" stroke="#fffefb" stroke-width="1.6" {}
         }
     }
 }
