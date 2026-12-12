@@ -23,7 +23,7 @@ impl IntoResponse for HtmlPage {
 
 pub fn icon_eth() -> Markup {
     html! {
-        (PreEscaped(r#"<svg width="16" height="16" viewBox="0 0 256 417" fill="currentColor"><path d="M127.961 0l-2.795 9.5v275.668l2.795 2.79 127.962-75.638z" opacity=".85"/><path d="M127.962 0L0 212.32l127.962 75.639V154.158z"/><path d="M127.961 312.187l-1.575 1.92v98.199l1.575 4.6L256 236.587z" opacity=".85"/><path d="M127.962 416.905v-104.72L0 236.585z"/></svg>"#))
+        (PreEscaped(r#"<svg width="15" height="15" viewBox="0 0 256 417" fill="currentColor"><path d="M127.961 0l-2.795 9.5v275.668l2.795 2.79 127.962-75.638z" opacity=".82"/><path d="M127.962 0L0 212.32l127.962 75.639V154.158z"/><path d="M127.961 312.187l-1.575 1.92v98.199l1.575 4.6L256 236.587z" opacity=".82"/><path d="M127.962 416.905v-104.72L0 236.585z"/></svg>"#))
     }
 }
 
@@ -35,37 +35,97 @@ pub fn icon_gas() -> Markup {
 
 pub fn icon_block() -> Markup {
     html! {
-        (PreEscaped(r#"<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>"#))
+        (PreEscaped(r#"<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>"#))
     }
 }
 
 pub fn icon_tx() -> Markup {
     html! {
-        (PreEscaped(r#"<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>"#))
+        (PreEscaped(r#"<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>"#))
     }
 }
 
 pub fn icon_globe() -> Markup {
     html! {
-        (PreEscaped(r#"<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>"#))
+        (PreEscaped(r#"<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>"#))
     }
 }
 
 pub fn icon_gauge() -> Markup {
     html! {
-        (PreEscaped(r#"<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 14l4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg>"#))
+        (PreEscaped(r#"<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round"><path d="M12 14l4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg>"#))
     }
 }
 
 pub fn icon_search() -> Markup {
     html! {
-        (PreEscaped(r#"<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>"#))
+        (PreEscaped(r#"<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>"#))
+    }
+}
+
+pub fn icon_eye() -> Markup {
+    html! {
+        (PreEscaped(r#"<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>"#))
+    }
+}
+
+pub fn icon_copy() -> Markup {
+    html! {
+        (PreEscaped(r#"<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>"#))
+    }
+}
+
+pub fn icon_theme() -> Markup {
+    html! {
+        (PreEscaped(r#"<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>"#))
+    }
+}
+
+pub fn icon_bolt() -> Markup {
+    html! {
+        (PreEscaped(r#"<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>"#))
+    }
+}
+
+pub fn icon_flame() -> Markup {
+    html! {
+        (PreEscaped(r##"<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#f97316" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z"/></svg>"##))
+    }
+}
+
+pub fn icon_chevron_down() -> Markup {
+    html! {
+        (PreEscaped(r#"<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>"#))
     }
 }
 
 pub fn help_q(tooltip: &str) -> Markup {
     html! {
         span class="q-help" title=(tooltip) { "?" }
+    }
+}
+
+pub fn method_pill_class(method: &str) -> &'static str {
+    match method {
+        "Transfer" | "Transfer From" | "Safe Transfer From" => "pill pill-info pill-method",
+        "Swap" | "Execute" | "Multicall" | "Exact Input Single" | "Exact Input" | "Unoswap"
+        | "Swap Exact Tokens" | "Swap Exact ETH" | "Swap Tokens For ETH" => {
+            "pill pill-violet pill-method"
+        }
+        "Approve" | "Permit" | "Set Approval For All" => "pill pill-out pill-method",
+        "Contract Creation" | "Deposit" | "Supply" => "pill pill-success pill-method",
+        _ => "pill pill-method",
+    }
+}
+
+pub fn address_avatar(addr: &Address) -> Markup {
+    let palette = [
+        "#2563eb", "#0d9488", "#7c3aed", "#0284c7", "#059669", "#4f46e5", "#d97706", "#db2777",
+    ];
+    let bg = palette[(addr.0[0] as usize) % palette.len()];
+    let initials = format!("{:02X}", addr.0[1]);
+    html! {
+        span class="addr-avatar" style=(format!("background:{bg};")) { (initials) }
     }
 }
 
@@ -87,31 +147,36 @@ pub fn page_shell(
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 title { (title) " | ethrex-scan" }
+                link rel="preconnect" href="https://fonts.googleapis.com";
+                link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="";
+                link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap";
                 link rel="stylesheet" href="/assets/app.css";
                 script {
                     (PreEscaped("try{var t=localStorage.getItem('ethrex_scan_theme');if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}"))
                 }
             }
             body {
-                // Exact Etherscan Slim Top Utility Bar
+                // Slim Telemetry Top Bar
                 div class="topbar" {
                     div class="container topbar-inner" {
                         div class="topbar-metrics" {
                             span {
                                 "ETH Price: "
-                                a href="/" style="color:var(--link-color);" {
-                                    "$" (format!("{:.2}", stats.eth_price_usd))
+                                a href="/" {
+                                    strong { "$" (format!("{:.2}", stats.eth_price_usd)) }
                                 }
                                 " "
                                 span class=(price_class) {
                                     "(" (price_sign) (format!("{:.2}%", stats.eth_change_24h_pct)) ")"
                                 }
                             }
-                            span style="display:inline-flex;align-items:center;gap:4px;" {
+                            span class="topbar-sep" {}
+                            span style="display:inline-flex;align-items:center;gap:5px;" {
                                 (icon_gas())
                                 "Gas: "
-                                a href="/gastracker" { (gas_gwei) " Gwei" }
+                                a href="/gastracker" { strong { (gas_gwei) " Gwei" } }
                             }
+                            span class="topbar-sep" {}
                             span class="xsmall" title="LambdaClass Execution + Consensus Stack" {
                                 "Stack: "
                                 a href="/beacon" {
@@ -128,9 +193,9 @@ pub fn page_shell(
                                 }
                             }
                             button type="button" class="icon-btn" onclick="toggleTheme()" title="Switch Light / Dark Mode" {
-                                "☀ / ☾"
+                                (icon_theme())
                             }
-                            a href="/beacon" class="icon-btn" title="Ethereum Network & ethlambda Consensus" {
+                            a href="/beacon" class="icon-btn" title="Ethereum Network & Consensus" {
                                 (icon_eth())
                                 span { (stats.network_name) }
                             }
@@ -138,12 +203,12 @@ pub fn page_shell(
                     }
                 }
 
-                // Primary Navbar with Dropdowns
+                // Sticky Primary Navbar
                 header class="navbar" {
                     div class="container navbar-inner" {
                         a href="/" class="brand" {
                             span class="brand-mark" {
-                                (PreEscaped(r#"<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"/><polyline points="3.27 6.96 12 12 20.73 6.96"/><line x1="12" y1="22" x2="12" y2="12"/></svg>"#))
+                                (PreEscaped(r#"<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"/><polyline points="3.27 6.96 12 12 20.73 6.96"/><line x1="12" y1="22" x2="12" y2="12"/></svg>"#))
                             }
                             span { "ethrex-scan" }
                             span class="brand-sub" { "OSS" }
@@ -154,70 +219,102 @@ pub fn page_shell(
                             }
                             div class="nav-item" {
                                 a href="/txs" class=(if active_nav == "blocks" || active_nav == "txs" || active_nav == "beacon" { "nav-link active" } else { "nav-link" }) {
-                                    "Blockchain ▾"
+                                    "Blockchain" (icon_chevron_down())
                                 }
                                 div class="dropdown-menu" {
-                                    a href="/txs" { "Transactions" }
-                                    a href="/blocks" { "View Blocks" }
+                                    a href="/txs" { span { "Transactions" } }
+                                    a href="/blocks" { span { "View Blocks" } }
                                     div class="dropdown-divider" {}
-                                    a href="/beacon" { "Beacon Consensus (ethlambda)" }
-                                    a href="/gastracker" { "Gas Tracker" }
+                                    a href="/beacon" { span { "Beacon Consensus (ethlambda)" } }
+                                    a href="/gastracker" { span { "Gas Tracker" } }
                                 }
                             }
                             div class="nav-item" {
                                 a href="/tokens" class=(if active_nav == "tokens" || active_nav == "tokentxns" { "nav-link active" } else { "nav-link" }) {
-                                    "Tokens ▾"
+                                    "Tokens" (icon_chevron_down())
                                 }
                                 div class="dropdown-menu" {
-                                    a href="/tokens" { "Top Tokens (ERC-20)" }
-                                    a href="/tokentxns" { "Token Transfers (ERC-20)" }
+                                    a href="/tokens" { span { "Top Tokens (ERC-20)" } }
+                                    a href="/tokentxns" { span { "Token Transfers (ERC-20)" } }
                                 }
                             }
                             div class="nav-item" {
                                 a href="/apis" class=(if active_nav == "apis" || active_nav == "verify" { "nav-link active" } else { "nav-link" }) {
-                                    "Developers ▾"
+                                    "Developers" (icon_chevron_down())
                                 }
                                 div class="dropdown-menu" {
-                                    a href="/apis" { "API Documentation (V1/V2)" }
-                                    a href="/verifyContract" { "Verify Contract" }
-                                    a href="/unitconverter" { "Unit Converter" }
+                                    a href="/apis" { span { "API Documentation (V1/V2)" } }
+                                    a href="/verifyContract" { span { "Verify Contract" } }
+                                    a href="/unitconverter" { span { "Unit Converter" } }
                                 }
                             }
                             div class="nav-item" {
                                 a href="/gastracker" class=(if active_nav == "gas" || active_nav == "tools" { "nav-link active" } else { "nav-link" }) {
-                                    "More ▾"
+                                    "More" (icon_chevron_down())
                                 }
                                 div class="dropdown-menu" {
-                                    a href="/gastracker" { "Gas Tracker" }
-                                    a href="/unitconverter" { "Unit Converter" }
-                                    a href="/beacon" { "ethlambda Beacon Status" }
+                                    a href="/gastracker" { span { "Gas Tracker" } }
+                                    a href="/unitconverter" { span { "Unit Converter" } }
+                                    a href="/beacon" { span { "ethlambda Beacon Status" } }
                                 }
                             }
                         }
                     }
                 }
 
-                main {
-                    (body)
-                }
+                main { (body) }
 
-                // Shared Etherscan Tx Preview Eye-Icon Popover
                 div id="tx-preview-popover" class="popover-card" {}
 
                 footer class="footer" {
-                    div class="container footer-inner" {
-                        div {
-                            strong { "ethrex-scan" }
-                            " — Open-source Ethereum Explorer (MIT / Apache-2.0) • 100% LambdaClass Rust Stack: "
-                            a href="https://github.com/lambdaclass/ethrex" target="_blank" rel="noopener" { "ethrex" }
-                            " (EL) + "
-                            a href="https://github.com/lambdaclass/ethlambda" target="_blank" rel="noopener" { "ethlambda" }
-                            " (CL) • Zero Ads"
+                    div class="container" {
+                        div class="footer-grid" {
+                            div {
+                                div class="brand" style="margin-bottom:8px;font-size:1rem;" {
+                                    span class="brand-mark" style="width:24px;height:24px;" {
+                                        (PreEscaped(r#"<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"/></svg>"#))
+                                    }
+                                    span { "ethrex-scan" }
+                                }
+                                p class="small muted" style="margin:0;max-width:340px;" {
+                                    "Ultra-fast, zero-ad, open-source Ethereum block explorer written in Rust on LambdaClass's ethrex + ethlambda stack."
+                                }
+                            }
+                            div {
+                                h4 class="footer-heading" { "Blockchain" }
+                                ul class="footer-list" {
+                                    li { a href="/blocks" { "View Blocks" } }
+                                    li { a href="/txs" { "Transactions" } }
+                                    li { a href="/tokens" { "Top Tokens" } }
+                                    li { a href="/tokentxns" { "Token Transfers" } }
+                                }
+                            }
+                            div {
+                                h4 class="footer-heading" { "Developers" }
+                                ul class="footer-list" {
+                                    li { a href="/apis" { "Etherscan V1/V2 API" } }
+                                    li { a href="/verifyContract" { "Verify Contract" } }
+                                    li { a href="/gastracker" { "Gas Tracker" } }
+                                    li { a href="/unitconverter" { "Unit Converter" } }
+                                }
+                            }
+                            div {
+                                h4 class="footer-heading" { "LambdaClass Stack" }
+                                ul class="footer-list" {
+                                    li { a href="https://github.com/lambdaclass/ethrex" target="_blank" rel="noopener" { "ethrex (Execution)" } }
+                                    li { a href="https://github.com/lambdaclass/ethlambda" target="_blank" rel="noopener" { "ethlambda (Consensus)" } }
+                                    li { a href="/beacon" { "Live Beacon Status" } }
+                                    li { a href="/healthz" { "Node Health JSON" } }
+                                }
+                            }
                         }
-                        div class="small" {
-                            "EL Head: #" (format_u64_commas(stats.head_block))
-                            " • CL Slot: " (format_u64_commas(stats.beacon_head_slot))
-                            " (Finalized Epoch " (stats.beacon_finalized_epoch) ")"
+                        div class="footer-bottom" {
+                            div { "Dual-licensed MIT / Apache-2.0 • Zero Ads • Zero Tracking" }
+                            div class="mono xsmall" {
+                                "EL #" (format_u64_commas(stats.head_block))
+                                " • CL Slot " (format_u64_commas(stats.beacon_head_slot))
+                                " • Finalized Epoch " (stats.beacon_finalized_epoch)
+                            }
                         }
                     }
                 }
@@ -241,7 +338,7 @@ pub fn render_address_link(addr: &Address, show_copy: bool) -> Markup {
             }
             @if show_copy {
                 button type="button" class="copy-btn" title="Copy Address"
-                    onclick=(format!("copyText(this,'{full}')")) { "⧉" }
+                    onclick=(format!("copyText(this,'{full}')")) { (icon_copy()) }
             }
         }
     }
@@ -250,7 +347,7 @@ pub fn render_address_link(addr: &Address, show_copy: bool) -> Markup {
 pub fn render_copy_btn(text: &str) -> Markup {
     html! {
         button type="button" class="copy-btn" title="Copy to clipboard"
-            onclick=(format!("copyText(this,'{text}')")) { "⧉" }
+            onclick=(format!("copyText(this,'{text}')")) { (icon_copy()) }
     }
 }
 
@@ -262,35 +359,40 @@ pub fn render_sparkline_svg(history: &[DailyStat]) -> Markup {
     let max = history.iter().map(|d| d.tx_count).max().unwrap_or(1) as f64;
     let span = (max - min).max(1.0);
     let w = 360.0;
-    let h = 92.0;
+    let h = 94.0;
     let pad_l = 36.0;
-    let pad_r = 8.0;
+    let pad_r = 10.0;
     let pad_y = 10.0;
     let mut points = String::new();
+    let mut last_x = pad_l;
+    let mut last_y = h - pad_y;
     for (i, d) in history.iter().enumerate() {
         let x = pad_l + (i as f64 / (history.len() - 1) as f64) * (w - pad_l - pad_r);
         let y = (h - pad_y) - ((d.tx_count as f64 - min) / span) * (h - 2.0 * pad_y);
         points.push_str(&format!("{x:.1},{y:.1} "));
+        last_x = x;
+        last_y = y;
     }
     let max_lbl = format!("{:.1}M", max / 1_000_000.0);
     let min_lbl = format!("{:.1}M", min / 1_000_000.0);
     let area_points = format!("{pad_l:.1},{:.1} {points}{:.1},{:.1}", h - pad_y, w - pad_r, h - pad_y);
 
     html! {
-        svg viewBox="0 0 360 92" width="100%" height="92" style="display:block;" {
+        svg viewBox="0 0 360 94" width="100%" height="94" style="display:block;" {
             defs {
                 linearGradient id="cobaltGrad" x1="0" y1="0" x2="0" y2="1" {
-                    stop offset="0%" stop-color="#2563eb" stop-opacity="0.22" {}
+                    stop offset="0%" stop-color="#2563eb" stop-opacity="0.24" {}
                     stop offset="100%" stop-color="#2563eb" stop-opacity="0.0" {}
                 }
             }
-            line x1="36" y1="10" x2="352" y2="10" stroke="currentColor" stroke-opacity="0.08" {}
-            line x1="36" y1="46" x2="352" y2="46" stroke="currentColor" stroke-opacity="0.08" {}
-            line x1="36" y1="82" x2="352" y2="82" stroke="currentColor" stroke-opacity="0.08" {}
-            text x="2" y="14" font-size="9" fill="currentColor" opacity="0.55" { (max_lbl) }
-            text x="2" y="84" font-size="9" fill="currentColor" opacity="0.55" { (min_lbl) }
+            line x1="36" y1="10" x2="350" y2="10" stroke="currentColor" stroke-opacity="0.08" stroke-dasharray="3 3" {}
+            line x1="36" y1="47" x2="350" y2="47" stroke="currentColor" stroke-opacity="0.08" stroke-dasharray="3 3" {}
+            line x1="36" y1="84" x2="350" y2="84" stroke="currentColor" stroke-opacity="0.1" {}
+            text x="2" y="14" font-size="9" fill="currentColor" opacity="0.52" font-family="monospace" { (max_lbl) }
+            text x="2" y="86" font-size="9" fill="currentColor" opacity="0.52" font-family="monospace" { (min_lbl) }
             polygon fill="url(#cobaltGrad)" points=(area_points) {}
-            polyline fill="none" stroke="#2563eb" stroke-width="2" stroke-linejoin="round" points=(points) {}
+            polyline fill="none" stroke="#2563eb" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points=(points) {}
+            circle cx=(format!("{last_x:.1}")) cy=(format!("{last_y:.1}")) r="3.5" fill="#2563eb" stroke="#ffffff" stroke-width="1.5" {}
         }
     }
 }
@@ -303,7 +405,7 @@ pub fn render_pager(base_url: &str, page: usize, total_pages: usize) -> Markup {
         div class="pager" {
             a href=(format!("{base_url}{sep}p=1")) class=(if page <= 1 { "disabled" } else { "" }) { "First" }
             a href=(format!("{base_url}{sep}p={prev}")) class=(if page <= 1 { "disabled" } else { "" }) { "‹" }
-            span { "Page " (page) " of " (total_pages) }
+            span class="num" { "Page " (page) " of " (total_pages) }
             a href=(format!("{base_url}{sep}p={next}")) class=(if page >= total_pages { "disabled" } else { "" }) { "›" }
             a href=(format!("{base_url}{sep}p={total_pages}")) class=(if page >= total_pages { "disabled" } else { "" }) { "Last" }
         }

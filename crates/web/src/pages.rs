@@ -1,6 +1,7 @@
 use crate::layout::{
-    HtmlPage, help_q, icon_block, icon_eth, icon_gauge, icon_globe, icon_search, icon_tx,
-    page_shell, render_address_link, render_copy_btn, render_pager, render_sparkline_svg,
+    HtmlPage, address_avatar, help_q, icon_block, icon_bolt, icon_eth, icon_eye, icon_flame,
+    icon_gauge, icon_globe, icon_search, icon_tx, method_pill_class, page_shell,
+    render_address_link, render_copy_btn, render_pager, render_sparkline_svg,
 };
 use ethrex_scan_client::ConsensusBlockInfo;
 use ethrex_scan_decoder::split_calldata_words;
@@ -16,7 +17,9 @@ pub fn home_page(stats: &ChainStats, blocks: &[Block], txs: &[Transaction]) -> H
     let body = html! {
         section class="hero" {
             div class="container" {
-                h1 { "The Ethereum Blockchain Explorer" }
+                div class="hero-top" {
+                    h1 { "The Ethereum Blockchain Explorer" }
+                }
                 form class="hero-search" action="/search" method="get" {
                     select name="filter" aria-label="Filter" {
                         option value="all" { "All Filters" }
@@ -26,13 +29,16 @@ pub fn home_page(stats: &ChainStats, blocks: &[Block], txs: &[Transaction]) -> H
                         option value="token" { "Tokens" }
                     }
                     input type="text" name="q" placeholder="Search by Address / Txn Hash / Block / Token / Domain Name" autocomplete="off";
+                    span class="hero-kbd" { "⌘K" }
                     button type="submit" aria-label="Search" { (icon_search()) }
                 }
                 div class="hero-sub" {
-                    span { "100% Open-Source LambdaClass Stack:" }
-                    span class="hero-badge" { "EL: " (stats.ethrex_client_version) }
-                    span class="hero-badge" { "CL: " (stats.ethlambda_client_version) }
-                    span { "• Zero Ads • Press " code { "/" } " to search" }
+                    span { "Quick Jump:" }
+                    a href="/token/0xdAC17F958D2ee523a2206206994597C13D831ec7" class="hero-chip" { "USDT" }
+                    a href="/token/0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" class="hero-chip" { "USDC" }
+                    a href="/address/0x3fC91A3afd70395Cd496C647d5a6CC9D4B2b7FAD" class="hero-chip" { "Uniswap Router" }
+                    a href="/gastracker" class="hero-chip" { "Gas Tracker" }
+                    a href="/beacon" class="hero-chip" { "Beacon (" (stats.ethlambda_client_version) ")" }
                 }
             }
         }
@@ -56,7 +62,7 @@ pub fn home_page(stats: &ChainStats, blocks: &[Block], txs: &[Transaction]) -> H
                     }
                     div class="stat-row stat-divider" {
                         div class="stat-item" {
-                            span class="stat-icon" { (icon_globe()) }
+                            span class="stat-icon stat-icon-emerald" { (icon_globe()) }
                             div {
                                 div class="stat-label" { "Beacon Consensus (ethlambda)" }
                                 div class="stat-value" {
@@ -73,7 +79,7 @@ pub fn home_page(stats: &ChainStats, blocks: &[Block], txs: &[Transaction]) -> H
                 div class="overview-col" {
                     div class="stat-row" {
                         div class="stat-item" {
-                            span class="stat-icon" { (icon_tx()) }
+                            span class="stat-icon stat-icon-violet" { (icon_tx()) }
                             div {
                                 div class="stat-label" { "Transactions" }
                                 div class="stat-value" {
@@ -92,7 +98,7 @@ pub fn home_page(stats: &ChainStats, blocks: &[Block], txs: &[Transaction]) -> H
                     }
                     div class="stat-row stat-divider" {
                         div class="stat-item" {
-                            span class="stat-icon" { (icon_gauge()) }
+                            span class="stat-icon stat-icon-sky" { (icon_gauge()) }
                             div {
                                 div class="stat-label" { "Last Finalized Block" }
                                 div class="stat-value" {
@@ -141,9 +147,9 @@ pub fn home_page(stats: &ChainStats, blocks: &[Block], txs: &[Transaction]) -> H
                         } @else {
                             @for b in blocks {
                                 div class="feed-row" {
-                                    div class="feed-icon" { (icon_block()) }
+                                    div class="feed-icon feed-icon-block" { (icon_block()) }
                                     div {
-                                        div {
+                                        div style="font-weight:600;" {
                                             a href=(format!("/block/{}", b.number)) { (b.number) }
                                         }
                                         div class="xsmall muted" { (format_age(b.timestamp)) }
@@ -161,7 +167,7 @@ pub fn home_page(stats: &ChainStats, blocks: &[Block], txs: &[Transaction]) -> H
                                         }
                                     }
                                     div {
-                                        span class="pill" title="Block Reward" { (format_eth_short(b.reward_wei())) " Eth" }
+                                        span class="pill" title="Block Reward" { (format_eth_short(b.reward_wei())) " ETH" }
                                     }
                                 }
                             }
@@ -198,16 +204,19 @@ pub fn home_page(stats: &ChainStats, blocks: &[Block], txs: &[Transaction]) -> H
                                         div class="small" {
                                             "From " (render_address_link(&tx.from, false))
                                         }
-                                        div class="small" {
+                                        div class="small" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;" {
                                             @if let Some(to) = &tx.to {
-                                                "To " (render_address_link(to, false))
+                                                span { "To " (render_address_link(to, false)) }
                                             } @else {
-                                                span class="pill" { "Contract Creation" }
+                                                span class="pill pill-success" { "Contract Creation" }
+                                            }
+                                            span class=(method_pill_class(&tx.method_name)) style="padding:1px 6px;font-size:0.68rem;" {
+                                                (tx.method_name)
                                             }
                                         }
                                     }
                                     div {
-                                        span class="pill" title="Amount" { (format_eth_short(tx.value_wei)) " Eth" }
+                                        span class="pill" title="Amount" { (format_eth_short(tx.value_wei)) " ETH" }
                                     }
                                 }
                             }
@@ -266,12 +275,14 @@ pub fn blocks_page(stats: &ChainStats, page: &PageResult<Block>) -> HtmlPage {
                                     }
                                     td { a href=(format!("/txs?block={}", b.number)) { (b.tx_count) } }
                                     td { (render_address_link(&b.miner, true)) }
+                                    @let pct = b.gas_used_pct();
+                                    @let pcls = if pct < 50.0 { "progress progress-low" } else if pct < 85.0 { "progress progress-mid" } else { "progress progress-high" };
                                     td {
                                         (format_u64_commas(b.gas_used))
                                         " "
-                                        span class="xsmall muted" { "(" (format!("{:.1}%", b.gas_used_pct())) ")" }
-                                        span class="progress" {
-                                            span style=(format!("width:{:.0}%", b.gas_used_pct().min(100.0))) {}
+                                        span class="xsmall muted" { "(" (format!("{pct:.1}%")) ")" }
+                                        span class=(pcls) {
+                                            span style=(format!("width:{:.0}%", pct.min(100.0))) {}
                                         }
                                     }
                                     td { (format_u64_commas(b.gas_limit)) }
@@ -470,7 +481,9 @@ pub fn block_detail_page(
                         }
                         div class="kv-row" {
                             div class="kv-label" { (help_q("Total ETH permanently burned by EIP-1559 in this block")) "Burnt Fees:" }
-                            div class="kv-val" { "🔥 " (format_eth(block.burnt_fees_wei)) " ETH" }
+                            div class="kv-val" style="display:flex;align-items:center;gap:5px;" {
+                                (icon_flame()) (format_eth(block.burnt_fees_wei)) " ETH"
+                            }
                         }
                         div class="kv-row" {
                             div class="kv-label" { (help_q("Arbitrary extra data attached by the block builder")) "Extra Data:" }
@@ -550,7 +563,7 @@ pub fn tx_table(txs: &[Transaction], perspective_addr: Option<Address>) -> Marku
                                     data-nonce=(tx.nonce)
                                     data-pos=(tx.tx_index)
                                     data-action=(tx.action_summary.as_deref().unwrap_or(""))
-                                { "👁" }
+                                { (icon_eye()) }
                             }
                             td class="mono" {
                                 @if !tx.status {
@@ -561,7 +574,7 @@ pub fn tx_table(txs: &[Transaction], perspective_addr: Option<Address>) -> Marku
                                 }
                             }
                             td {
-                                span class="pill pill-method" title=(tx.method_name) { (tx.method_name) }
+                                span class=(method_pill_class(&tx.method_name)) title=(tx.method_name) { (tx.method_name) }
                             }
                             td {
                                 a href=(format!("/block/{}", tx.block_number)) { (tx.block_number) }
@@ -817,8 +830,13 @@ pub fn tx_detail_page(
                         @if let Some(action) = &tx.action_summary {
                             div class="kv-sep" {}
                             div class="kv-row" {
-                                div class="kv-label" { (help_q("Highlighted summary of what this transaction did")) "⚡ Transaction Action:" }
-                                div class="kv-val" { strong { (action) } }
+                                div class="kv-label" { (help_q("Highlighted summary of what this transaction did")) "Transaction Action:" }
+                                div class="kv-val" {
+                                    div class="action-banner" {
+                                        span style="color:var(--accent);display:inline-flex;" { (icon_bolt()) }
+                                        span { (action) }
+                                    }
+                                }
                             }
                         }
 
@@ -1040,6 +1058,7 @@ pub fn address_page(
             div class="page-header" {
                 div {
                     h1 class="page-title" {
+                        (address_avatar(&address))
                         (if is_contract { "Contract" } else { "Address" })
                         " "
                         span class="mono" style="font-size:0.95rem;font-weight:400;" { (checksum) }
