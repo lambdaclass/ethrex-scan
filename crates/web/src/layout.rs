@@ -138,12 +138,15 @@ pub fn page_shell(
                     }
                 }
 
-                // Exact Etherscan Primary Navbar with Dropdowns
+                // Primary Navbar with Dropdowns
                 header class="navbar" {
                     div class="container navbar-inner" {
                         a href="/" class="brand" {
-                            span class="brand-mark" { (icon_eth()) }
+                            span class="brand-mark" {
+                                (PreEscaped(r#"<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"/><polyline points="3.27 6.96 12 12 20.73 6.96"/><line x1="12" y1="22" x2="12" y2="12"/></svg>"#))
+                            }
                             span { "ethrex-scan" }
+                            span class="brand-sub" { "OSS" }
                         }
                         nav class="nav-links" {
                             div class="nav-item" {
@@ -271,15 +274,23 @@ pub fn render_sparkline_svg(history: &[DailyStat]) -> Markup {
     }
     let max_lbl = format!("{:.1}M", max / 1_000_000.0);
     let min_lbl = format!("{:.1}M", min / 1_000_000.0);
+    let area_points = format!("{pad_l:.1},{:.1} {points}{:.1},{:.1}", h - pad_y, w - pad_r, h - pad_y);
 
     html! {
         svg viewBox="0 0 360 92" width="100%" height="92" style="display:block;" {
+            defs {
+                linearGradient id="cobaltGrad" x1="0" y1="0" x2="0" y2="1" {
+                    stop offset="0%" stop-color="#2563eb" stop-opacity="0.22" {}
+                    stop offset="100%" stop-color="#2563eb" stop-opacity="0.0" {}
+                }
+            }
             line x1="36" y1="10" x2="352" y2="10" stroke="currentColor" stroke-opacity="0.08" {}
             line x1="36" y1="46" x2="352" y2="46" stroke="currentColor" stroke-opacity="0.08" {}
             line x1="36" y1="82" x2="352" y2="82" stroke="currentColor" stroke-opacity="0.08" {}
             text x="2" y="14" font-size="9" fill="currentColor" opacity="0.55" { (max_lbl) }
             text x="2" y="84" font-size="9" fill="currentColor" opacity="0.55" { (min_lbl) }
-            polyline fill="none" stroke="#0784c3" stroke-width="1.8" stroke-linejoin="round" points=(points) {}
+            polygon fill="url(#cobaltGrad)" points=(area_points) {}
+            polyline fill="none" stroke="#2563eb" stroke-width="2" stroke-linejoin="round" points=(points) {}
         }
     }
 }

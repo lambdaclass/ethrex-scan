@@ -117,6 +117,7 @@ pub fn home_page(stats: &ChainStats, blocks: &[Block], txs: &[Transaction]) -> H
                     div class="stat-row" {
                         div class="stat-label" { "Transaction History in 14 Days" }
                         span id="live-feed-indicator" class="pill pill-success" {
+                            span class="pulse-dot" {}
                             "Live • ethrex + ethlambda"
                         }
                     }
@@ -1311,7 +1312,7 @@ pub fn token_page(
             }
 
             @if let Some(holder) = holder_filter {
-                div class="card card-body" style="margin-bottom:16px;border-left:4px solid #0784c3;" {
+                div class="card card-body" style="margin-bottom:16px;border-left:4px solid var(--accent);" {
                     strong { "Filtered by Token Holder: " }
                     (render_address_link(&holder, true))
                     " • "
@@ -1531,7 +1532,7 @@ pub fn gas_tracker_page(stats: &ChainStats) -> HtmlPage {
                 }
                 div class="card card-body" style="text-align:center;" {
                     div class="stat-label" { "Average" }
-                    div style="font-size:1.6rem;font-weight:700;color:#0784c3;margin:6px 0;" {
+                    div style="font-size:1.6rem;font-weight:700;color:#2563eb;margin:6px 0;" {
                         (format_gwei(avg)) " Gwei"
                     }
                     div class="small muted" {
