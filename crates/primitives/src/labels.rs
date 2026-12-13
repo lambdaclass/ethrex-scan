@@ -51,6 +51,10 @@ pub fn lookup_label(addr: &Address) -> Option<&'static AddressLabel> {
                 ("0x71660c4005BA85c37ccec55d0C4493E66Fe775d3", "Coinbase 1", "exchange", false),
                 ("0x2910543Af39abA0Cd09dBb2D50200b3E800A63D2", "Kraken 13", "exchange", false),
                 ("0x6cC5F688a315f3dC28A7781717a9A798a59fDA7b", "OKX", "exchange", false),
+                // Notable EOAs & Security Warnings
+                ("0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045", "vitalik.eth", "ens", false),
+                ("0x098B716B8Aaf21512996dC57EB0615e2383E2f96", "Ronin Bridge Exploiter", "exploit", true),
+                ("0x56D8B635A7C88FD1104D23d632AF40c1C3Aac4e3", "Nomad Bridge Exploiter", "exploit", true),
                 // ENS & L2 Bridges
                 ("0x00000000000C2E074eC69A0dFb2997BA6C7d2e1e", "ENS: Registry with Fallback", "ens", false),
                 ("0x49048044D57e1C92A77f79988d21Fa8fAF74E97e", "Base: Portal", "bridge", false),

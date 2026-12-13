@@ -2,8 +2,8 @@ use crate::{ExplorerStore, PageResult};
 use anyhow::Result;
 use async_trait::async_trait;
 use ethrex_scan_primitives::{
-    Address, Block, ChainStats, ContractInfo, DailyStat, H256, LogEntry, TokenInfo, TokenTransfer,
-    Transaction, lookup_known_token,
+    Address, Block, ChainStats, ContractInfo, DailyStat, H256, InternalTx, LogEntry, TokenHolder,
+    TokenInfo, TokenStandard, TokenTransfer, Transaction, lookup_known_token, parse_hex_u128,
 };
 use parking_lot::RwLock;
 use std::collections::{BTreeMap, HashMap};
@@ -18,6 +18,10 @@ struct Inner {
     token_transfers: Vec<TokenTransfer>,
     transfers_by_token: HashMap<Address, Vec<usize>>,
     transfers_by_address: HashMap<Address, Vec<usize>>,
+    token_balances: HashMap<Address, HashMap<Address, u128>>,
+    internal_txs: Vec<InternalTx>,
+    internal_by_tx: HashMap<H256, Vec<usize>>,
+    internal_by_address: HashMap<Address, Vec<usize>>,
     tokens: HashMap<Address, TokenInfo>,
     contracts: HashMap<Address, ContractInfo>,
     stats: ChainStats,
@@ -42,6 +46,10 @@ impl MemoryStore {
                 token_transfers: Vec::new(),
                 transfers_by_token: HashMap::new(),
                 transfers_by_address: HashMap::new(),
+                token_balances: HashMap::new(),
+                internal_txs: Vec::new(),
+                internal_by_tx: HashMap::new(),
+                internal_by_address: HashMap::new(),
                 tokens: HashMap::new(),
                 contracts: HashMap::new(),
                 stats: ChainStats {
@@ -158,6 +166,18 @@ impl ExplorerStore for MemoryStore {
                     .push(idx);
                 if to != from {
                     guard.transfers_by_address.entry(to).or_default().push(idx);
+                }
+                if transfer.standard == TokenStandard::Erc20 {
+                    let amt = parse_hex_u128(&transfer.amount_hex);
+                    let holders = guard.token_balances.entry(token_addr).or_default();
+                    if !from.is_zero() {
+                        let bal = holders.entry(from).or_insert(0);
+                        *bal = bal.saturating_sub(amt);
+                    }
+                    if !to.is_zero() {
+                        let bal = holders.entry(to).or_insert(0);
+                        *bal = bal.saturating_add(amt);
+                    }
                 }
                 let entry = guard.tokens.entry(token_addr).or_insert_with(|| {
                     lookup_known_token(&token_addr)
@@ -329,6 +349,85 @@ impl ExplorerStore for MemoryStore {
             page: page_idxs.page,
             page_size: page_idxs.page_size,
         })
+    }
+
+    async fn insert_internal_txs(&self, txs: Vec<InternalTx>) -> Result<()> {
+        let mut guard = self.inner.write();
+        for itx in txs {
+            let idx = guard.internal_txs.len();
+            let txh = itx.tx_hash;
+            let from = itx.from;
+            let to = itx.to;
+            guard.internal_txs.push(itx);
+            guard.internal_by_tx.entry(txh).or_default().push(idx);
+            guard.internal_by_address.entry(from).or_default().push(idx);
+            if let Some(to_addr) = to
+                && to_addr != from
+            {
+                guard.internal_by_address.entry(to_addr).or_default().push(idx);
+            }
+        }
+        Ok(())
+    }
+
+    async fn list_internal_txs(
+        &self,
+        tx_filter: Option<H256>,
+        address_filter: Option<Address>,
+        page: usize,
+        page_size: usize,
+    ) -> Result<PageResult<InternalTx>> {
+        let guard = self.inner.read();
+        let indices: Vec<usize> = if let Some(txh) = tx_filter {
+            guard.internal_by_tx.get(&txh).cloned().unwrap_or_default()
+        } else if let Some(addr) = address_filter {
+            guard
+                .internal_by_address
+                .get(&addr)
+                .map(|v| v.iter().rev().copied().collect())
+                .unwrap_or_default()
+        } else {
+            (0..guard.internal_txs.len()).rev().collect()
+        };
+        let page_idxs = paginate(&indices, page, page_size);
+        let items = page_idxs
+            .items
+            .into_iter()
+            .map(|i| guard.internal_txs[i].clone())
+            .collect();
+        Ok(PageResult {
+            items,
+            total: page_idxs.total,
+            page: page_idxs.page,
+            page_size: page_idxs.page_size,
+        })
+    }
+
+    async fn list_token_holders(&self, token: Address, limit: usize) -> Result<Vec<TokenHolder>> {
+        let guard = self.inner.read();
+        let Some(map) = guard.token_balances.get(&token) else {
+            return Ok(Vec::new());
+        };
+        let mut rows: Vec<(Address, u128)> = map
+            .iter()
+            .filter(|(_, b)| **b > 0)
+            .map(|(&a, &b)| (a, b))
+            .collect();
+        rows.sort_by_key(|(_, b)| std::cmp::Reverse(*b));
+        let total: u128 = rows.iter().map(|(_, b)| *b).sum();
+        Ok(rows
+            .into_iter()
+            .take(limit)
+            .map(|(address, balance_raw)| TokenHolder {
+                address,
+                balance_raw,
+                share_pct: if total == 0 {
+                    0.0
+                } else {
+                    (balance_raw as f64 / total as f64) * 100.0
+                },
+            })
+            .collect())
     }
 
     async fn list_logs(

@@ -7,9 +7,11 @@ license.workspace = true
 [dependencies]
 axum.workspace = true
 ethrex-scan-client.workspace = true
+ethrex-scan-decoder.workspace = true
 ethrex-scan-indexer.workspace = true
 ethrex-scan-primitives.workspace = true
 ethrex-scan-storage.workspace = true
+ethrex-scan-verifier.workspace = true
 futures.workspace = true
 hex.workspace = true
 serde.workspace = true

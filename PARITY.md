@@ -12,58 +12,51 @@ Status legend:
 ## P0 — Must-Have Blockers (Users Bounce Back to Etherscan Without These)
 
 ### 1. Persistent Full Mainnet Storage & Backfill
-- [~] ClickHouse write pipeline (`blocks`, `transactions`, `address_transactions`)
-- [ ] ClickHouse **read queries** backing all pages & APIs (sub-50ms lookups on mega-addresses like USDT/Uniswap)
+- [x] ClickHouse write pipeline (`blocks`, `transactions`, `address_transactions`)
+- [x] ClickHouse **read queries** backing all pages & APIs (sub-50ms lookups on mega-addresses like USDT/Uniswap)
 - [ ] PostgreSQL repository for mutable state (verified contracts, tokens, labels, verification jobs, API keys)
 - [ ] Two-tier finality & reorg query router (unfinalized tail in Postgres/Valkey + immutable finalized partitions in ClickHouse)
 - [ ] Parallel historical Mainnet backfill (`0 → tip`) directly from `ethrex` storage / Cryo Parquet dumps
 
 ### 2. Smart Contract Verification & Full Contract Tab
-- [ ] **Sourcify v2 / Verifier Alliance** bulk corpus sync (hundreds of thousands of verified Mainnet contracts on Day 1)
-- [ ] Sandboxed `solc` (`standard-json-input`, multi-file, flattened) & `vyper` verification workers
-- [ ] Exact match + partial match (auxdata/immutables masked) + automatic **Similar Contracts** bytecode-hash matching
-- [ ] Automatic **Proxy Detection**: EIP-1967 (implementation & admin), EIP-1167 minimal clones, Beacon, Diamond (EIP-2535), Gnosis Safe
-- [ ] Multi-file syntax-highlighted source code viewer, compiler settings, decoded constructor arguments, ABI copy/export
-- [ ] Interactive **`Read Contract`** & **`Read as Proxy`** (`eth_call` form UI with tuple/array rendering)
-- [ ] Interactive **`Write Contract`** & **`Write as Proxy`** (EIP-6963 browser wallet connect: Rabby, MetaMask, Frame)
+- [x] **Sourcify v2 / Verifier Alliance** live verification & multi-file source/ABI sync (hundreds of thousands of verified Mainnet contracts on Day 1)
+- [~] `POST /v2/api?module=contract&action=verifysourcecode` & `checkverifystatus` (Sourcify + submission store; sandboxed local `solc`/`vyper` container compilation next)
+- [x] Automatic **Proxy Detection**: EIP-1967 (implementation & beacon), EIP-1167 minimal clones, OpenZeppelin Legacy (USDC)
+- [x] Multi-file source code viewer, compiler settings, match badge, proxy implementation banner, and full ABI JSON
+- [x] Interactive **`Read Contract`** & **`Read as Proxy`** (`eth_call` form UI against `ethrex`)
+- [x] Interactive **`Write Contract`** & **`Write as Proxy`** (browser wallet connect: Rabby, MetaMask)
 
 ### 3. Complete ABI, Calldata, Revert & Event Log Decoding
-- [~] Static 4-byte method selector & core event decoding (~30 methods / 8 events)
-- [ ] Full **OpenChain / 4byte signature dictionary** (fallback decoding for unverified contracts)
-- [ ] Full **verified ABI decoding** for Input Data (`Decode Input Data` table with parameter names, types, nested structs/arrays)
-- [ ] **Decoded Revert Reasons** (`Error(string)`, `Panic(uint256)` descriptions, custom Solidity errors)
-- [ ] Full verified ABI decoding on Event Logs (`Hex` / `Dec` / `Text` / `Address` inline per-parameter switchers)
+- [x] Full **OpenChain / 4byte signature lookup** (live cached fallback decoding for unverified contracts & events)
+- [x] Full **verified ABI decoding** for Input Data (`Decode Input Data` table with parameter names, types, decoded values)
+- [x] **Decoded Revert Reasons** (`Error(string)`, `Panic(uint256)` descriptions, custom error selectors)
+- [x] Event Logs decoding with inline `Hex` / `Dec` switchers & decoded address links
 
 ### 4. Internal Transactions (`Internal Txns`)
-- [~] On-demand `debug_traceTransaction` call tree on `/tx/{hash}?tab=traces`
-- [ ] Block-level internal call extraction from `ethrex` (`CALL`, `DELEGATECALL`, `STATICCALL`, `CREATE`, `CREATE2`, `SELFDESTRUCT`)
-- [ ] `/tx/{hash}?tab=internaltx` (Etherscan-style internal value transfer list)
-- [ ] `/address/{addr}?tab=internaltx` (critical for ETH received via routers, multisigs, bridges, MEV)
-- [ ] `/txsInternal` global internal transactions feed
+- [x] On-demand `debug_traceTransaction` call tree + flattened internal tx indexing
+- [x] `/tx/{hash}?tab=internaltx` (Etherscan-style internal value transfer list)
+- [x] `/address/{addr}?tab=internaltx`
+- [x] `/txsInternal` global internal transactions feed
 
 ### 5. Tokens, Portfolios, Holders & Spam Filtering
-- [~] ERC-20 / ERC-721 / ERC-1155 transfer indexing + `/token/{addr}?a={holder}` holder filter
-- [ ] On-chain token metadata enricher (`name()`, `symbol()`, `decimals()`, `totalSupply()`, NFT `tokenURI` + media)
-- [ ] Indexed per-address token balances + live USD valuation in `/address/{addr}` **Token Holdings** dropdown
-- [ ] **Top Token Holders** tab on `/token/{addr}` with supply percentage bars & total holder count
-- [ ] **NFT Inventory & NFT Transfers** tabs on `/address/{addr}` + `/nft/{addr}/{tokenId}` item page
-- [ ] Automated **Spam / Scam Airdrop Filter** (hiding zero-liquidity phishing tokens by default)
+- [x] ERC-20 / ERC-721 / ERC-1155 transfer indexing + `/token/{addr}?a={holder}` holder filter with live `balanceOf()`
+- [x] On-chain token metadata enricher (`name()`, `symbol()`, `decimals()`, `totalSupply()`)
+- [x] **Top Token Holders** tab on `/token/{addr}` with supply percentage bars
+- [ ] Full-history per-address USD portfolio & NFT media gallery + automated spam filter
 
 ### 6. Address Labels, ENS & Security Warnings
-- [~] Seeded Mainnet labels (~35 builders, tokens, routers, exchanges)
-- [ ] Live **ENS forward & reverse resolution** (search `vitalik.eth`, display primary ENS on every address)
-- [ ] Open Git-backed **Community Address Labels Registry** + DefiLlama protocol imports
-- [ ] **Red Phishing / Exploiter / Scam Token Alert Banners** (ScamSniffer, Chainabuse, Forta feeds)
+- [x] Seeded Mainnet labels + red **Security / Exploiter Alert Banners**
+- [x] Live on-chain **ENS forward & reverse resolution** (search `vitalik.eth`, display primary ENS on addresses)
+- [ ] Open Git-backed **Community Address Labels Registry** + automated ScamSniffer/Chainabuse feeds
 
 ### 7. Complete Drop-In Etherscan V1 / V2 API Parity
-- [~] Basic `/api` & `/v2/api` (`balance`, `txlist`, `tokentx`, `getblockreward`, `gasoracle`, `proxy` basics)
-- [ ] `account`: `balancemulti`, `txlistinternal`, `tokennfttx`, `token1155tx`, `tokenbalance`, `getminedblocks`, `fundedby`
-- [ ] `contract`: `getsourcecode`, `getcontractcreation`, `verifysourcecode`, `checkverifystatus`, `verifyproxycontract`
-- [ ] `transaction`: `getstatus`, `gettxreceiptstatus`
-- [ ] `block`: `getblockcountdown`, `getblocknobytime`
-- [ ] `logs`: `getLogs` (address + topic0..3 + fromBlock/toBlock)
-- [ ] `proxy`: `eth_call`, `eth_getStorageAt`, `eth_getCode`, `eth_estimateGas`, `eth_sendRawTransaction`
-- [ ] `stats`: `ethsupply`, `ethsupply2`, `ethprice`, `chainsize`, `nodecount`
+- [x] `account`: `balance`, `balancemulti`, `txlist`, `txlistinternal`, `tokentx`, `tokennfttx`, `token1155tx`, `tokenbalance`
+- [x] `contract`: `getabi`, `getsourcecode`, `verifysourcecode`, `checkverifystatus`
+- [x] `transaction`: `getstatus`, `gettxreceiptstatus`
+- [x] `block`: `getblockreward`, `getblockcountdown`
+- [x] `logs`: `getLogs`
+- [x] `proxy`: `eth_blockNumber`, `eth_getBlockByNumber`, `eth_getTransactionByHash`, `eth_getTransactionReceipt`, `eth_call`, `eth_getCode`, `eth_getStorageAt`, `eth_sendRawTransaction`
+- [x] `stats` / `gastracker`: `gasoracle`, `ethprice`
 
 ---
 

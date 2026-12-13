@@ -1,14 +1,17 @@
 use crate::layout::{
     HtmlPage, address_avatar, help_q, icon_block, icon_bolt, icon_eth, icon_eye, icon_flame,
-    icon_search, icon_tx, method_pill_class, page_shell, render_address_link, render_copy_btn,
-    render_pager, render_sparkline_svg,
+    icon_search, icon_tx, method_pill_class, page_shell, render_address_link,
+    render_address_link_subtle, render_copy_btn, render_pager, render_sparkline_svg,
 };
 use ethrex_scan_client::ConsensusBlockInfo;
-use ethrex_scan_decoder::split_calldata_words;
+use ethrex_scan_decoder::{
+    AbiFunction, DecodedCalldata, parse_abi_functions, split_calldata_words,
+};
 use ethrex_scan_primitives::{
-    Address, Block, CallTrace, ChainStats, ContractInfo, TokenInfo, TokenTransfer, Transaction,
-    WEI_PER_GWEI, format_age, format_eth, format_eth_short, format_gwei, format_token_amount,
-    format_u64_commas, format_usd, format_utc, format_utc_long, lookup_known_token, lookup_label,
+    Address, Block, CallTrace, ChainStats, ContractInfo, InternalTx, TokenHolder, TokenInfo,
+    TokenTransfer, Transaction, WEI_PER_GWEI, format_age, format_eth, format_eth_short,
+    format_gwei, format_price_usd, format_token_amount, format_u64_commas, format_usd, format_utc,
+    format_utc_long, lookup_known_token, lookup_label,
 };
 use ethrex_scan_storage::PageResult;
 use maud::{Markup, PreEscaped, html};
@@ -65,7 +68,7 @@ pub fn home_page(stats: &ChainStats, blocks: &[Block], txs: &[Transaction]) -> H
                         span class="stat-label" { "Ether Price" }
                         span class="pill pill-success" { (format!("{:+.2}%", stats.eth_change_24h_pct)) }
                     }
-                    div class="bento-big" { "$" (format!("{:.2}", stats.eth_price_usd)) }
+                    div class="bento-big" { (format_price_usd(stats.eth_price_usd)) }
                     div class="bento-meta" {
                         span { "Med Gas" }
                         a href="/gastracker" style="font-weight:600;" { (format_gwei(stats.base_fee_wei)) " Gwei" }
@@ -137,18 +140,18 @@ pub fn home_page(stats: &ChainStats, blocks: &[Block], txs: &[Transaction]) -> H
                                     }
                                     div {
                                         div class="small" {
-                                            "Fee Recipient "
-                                            (render_address_link(&b.miner, false))
+                                            span class="muted" { "Fee Recipient " }
+                                            (render_address_link_subtle(&b.miner, false))
                                         }
                                         div class="xsmall muted" {
-                                            a href=(format!("/txs?block={}", b.number)) {
+                                            a href=(format!("/txs?block={}", b.number)) class="addr-ink" {
                                                 (b.tx_count) " txns"
                                             }
                                             " in 12 secs"
                                         }
                                     }
                                     div {
-                                        span class="pill" title="Block Reward" { (format_eth_short(b.reward_wei())) " ETH" }
+                                        span class="pill feed-eth-pill" title="Block Reward" { (format_eth_short(b.reward_wei())) " ETH" }
                                     }
                                 }
                             }
@@ -183,11 +186,15 @@ pub fn home_page(stats: &ChainStats, blocks: &[Block], txs: &[Transaction]) -> H
                                     }
                                     div {
                                         div class="small" {
-                                            "From " (render_address_link(&tx.from, false))
+                                            span class="muted" { "From " }
+                                            (render_address_link_subtle(&tx.from, false))
                                         }
                                         div class="small" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;" {
                                             @if let Some(to) = &tx.to {
-                                                span { "To " (render_address_link(to, false)) }
+                                                span {
+                                                    span class="muted" { "To " }
+                                                    (render_address_link_subtle(to, false))
+                                                }
                                             } @else {
                                                 span class="pill pill-success" { "Contract Creation" }
                                             }
@@ -197,7 +204,7 @@ pub fn home_page(stats: &ChainStats, blocks: &[Block], txs: &[Transaction]) -> H
                                         }
                                     }
                                     div {
-                                        span class="pill" title="Amount" { (format_eth_short(tx.value_wei)) " ETH" }
+                                        span class="pill feed-eth-pill" title="Amount" { (format_eth_short(tx.value_wei)) " ETH" }
                                     }
                                 }
                             }
@@ -640,6 +647,8 @@ pub fn tx_detail_page(
     stats: &ChainStats,
     tx: &Transaction,
     active_tab: &str,
+    decoded_input: Option<&DecodedCalldata>,
+    internal_txs: &[InternalTx],
     trace: Option<&CallTrace>,
     trace_err: Option<&str>,
 ) -> HtmlPage {
@@ -661,6 +670,11 @@ pub fn tx_detail_page(
             div class="tabs" {
                 a href=(format!("/tx/{}", tx.hash))
                   class=(if active_tab == "overview" { "tab active" } else { "tab" }) { "Overview" }
+                a href=(format!("/tx/{}?tab=internaltx", tx.hash))
+                  class=(if active_tab == "internaltx" { "tab active" } else { "tab" }) {
+                    "Internal Txns"
+                    @if !internal_txs.is_empty() { " (" (internal_txs.len()) ")" }
+                }
                 a href=(format!("/tx/{}?tab=logs", tx.hash))
                   class=(if active_tab == "logs" { "tab active" } else { "tab" }) {
                     "Logs (" (tx.logs.len()) ")"
@@ -671,11 +685,18 @@ pub fn tx_detail_page(
                 }
                 a href=(format!("/tx/{}?tab=traces", tx.hash))
                   class=(if active_tab == "traces" { "tab active" } else { "tab" }) {
-                    "Internal Traces (ethrex)"
+                    "Call Trace (ethrex)"
                 }
             }
 
-            @if active_tab == "logs" {
+            @if active_tab == "internaltx" {
+                div class="card" {
+                    div class="card-header" {
+                        span { "Contract Internal Transactions" }
+                    }
+                    (internal_txs_table(internal_txs))
+                }
+            } @else if active_tab == "logs" {
                 div class="card" {
                     div class="card-header" {
                         span { "Transaction Receipt Event Logs (" (tx.logs.len()) ")" }
@@ -949,6 +970,41 @@ pub fn tx_detail_page(
                                     }
                                     div id="input-view-utf8" class="code-box" style="display:none;" { (utf8_view) }
                                     div id="input-view-original" class="code-box" style="display:none;" { (raw_hex) }
+                                    @if let Some(dec) = decoded_input {
+                                        div style="margin-top:10px;" {
+                                            div class="xsmall muted" style="margin-bottom:4px;font-weight:600;" {
+                                                "Decoded Input Data: " code { (dec.signature) }
+                                            }
+                                            div class="table-wrap" style="border:1px solid var(--border-color);border-radius:8px;overflow:hidden;" {
+                                                table class="data-table" {
+                                                    thead {
+                                                        tr {
+                                                            th { "#" }
+                                                            th { "Name" }
+                                                            th { "Type" }
+                                                            th { "Data" }
+                                                        }
+                                                    }
+                                                    tbody {
+                                                        @for p in &dec.params {
+                                                            tr {
+                                                                td { (p.index) }
+                                                                td class="mono" { (p.name) }
+                                                                td class="mono muted" { (p.ty) }
+                                                                td class="mono" style="white-space:normal;word-break:break-all;" {
+                                                                    @if p.ty == "address" && let Ok(a) = p.value.parse::<Address>() {
+                                                                        (render_address_link(&a, true))
+                                                                    } @else {
+                                                                        (p.value)
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1011,17 +1067,24 @@ fn render_trace_tree(node: &CallTrace, depth: usize) -> Markup {
 pub fn address_page(
     stats: &ChainStats,
     address: Address,
+    ens_name: Option<&str>,
     balance_wei: u128,
     nonce: u64,
     is_contract: bool,
     bytecode_len: usize,
     contract: Option<&ContractInfo>,
+    proxy_impl_contract: Option<&ContractInfo>,
     txs: &PageResult<Transaction>,
+    internal_txs: &PageResult<InternalTx>,
     transfers: &PageResult<TokenTransfer>,
     active_tab: &str,
 ) -> HtmlPage {
     let checksum = address.to_checksum();
     let label = lookup_label(&address);
+    let is_code_section = matches!(
+        active_tab,
+        "code" | "read" | "write" | "readProxy" | "writeProxy"
+    );
 
     // Distinct tokens interacted with by this address for the Token Holdings dropdown
     let mut seen_tokens: Vec<(Address, String)> = Vec::new();
@@ -1045,12 +1108,18 @@ pub fn address_page(
                         span class="mono" style="font-size:0.95rem;font-weight:400;" { (checksum) }
                         (render_copy_btn(&checksum))
                     }
-                    @if let Some(lbl) = label {
-                        div style="margin-top:6px;display:flex;gap:6px;align-items:center;" {
+                    div style="margin-top:6px;display:flex;gap:6px;align-items:center;flex-wrap:wrap;" {
+                        @if let Some(ens) = ens_name {
+                            span class="pill pill-success" { "ENS: " (ens) }
+                        }
+                        @if let Some(lbl) = label {
                             span class=(if lbl.is_warning { "pill pill-fail" } else { "label-tag" }) {
                                 (lbl.name)
                             }
                             span class="pill xsmall" { (lbl.category) }
+                        }
+                        @if let Some(c) = contract && let Some(pt) = &c.proxy_type {
+                            span class="pill pill-violet xsmall" { (pt) }
                         }
                     }
                 }
@@ -1059,10 +1128,16 @@ pub fn address_page(
                 }
             }
 
-            // Exact Etherscan 3-Column Summary Cards
+            @if let Some(lbl) = label && lbl.is_warning {
+                div class="warning-banner" {
+                    "Security Alert: This address is flagged as \"" (lbl.name) "\" (" (lbl.category) "). Exercise extreme caution."
+                }
+            }
+
+            // 3-Column Summary Cards
             div class="summary-grid-3" {
                 div class="card card-body" {
-                    div style="font-weight:600;margin-bottom:10px;" { "Overview" }
+                    div style="font-weight:700;margin-bottom:10px;" { "Overview" }
                     div class="stat-label" { "ETH Balance" }
                     div class="stat-value" style="margin-bottom:10px;display:flex;align-items:center;gap:5px;" {
                         (icon_eth())
@@ -1072,7 +1147,7 @@ pub fn address_page(
                     div class="stat-value" style="margin-bottom:10px;" {
                         (format_usd(balance_wei, stats.eth_price_usd))
                         " "
-                        span class="xsmall muted" { "(@" (format!("${:.2}", stats.eth_price_usd)) "/ETH)" }
+                        span class="xsmall muted" { "(@" (format_price_usd(stats.eth_price_usd)) "/ETH)" }
                     }
                     div class="stat-label" { "Token Holdings" }
                     select class="token-dropdown" onchange="if(this.value)window.location=this.value;" {
@@ -1088,12 +1163,15 @@ pub fn address_page(
                 }
 
                 div class="card card-body" {
-                    div style="font-weight:600;margin-bottom:10px;" { "More Info" }
-                    div class="stat-label" { "Public Name Tag" }
-                    div style="margin-bottom:10px;" {
+                    div style="font-weight:700;margin-bottom:10px;" { "More Info" }
+                    div class="stat-label" { "Public Name Tag / ENS" }
+                    div style="margin-bottom:10px;display:flex;gap:6px;flex-wrap:wrap;" {
+                        @if let Some(ens) = ens_name {
+                            span class="pill pill-success" { (ens) }
+                        }
                         @if let Some(lbl) = label {
                             span class="label-tag" { (lbl.name) }
-                        } @else {
+                        } @else if ens_name.is_none() {
                             span class="muted small" { "Not labeled yet" }
                         }
                     }
@@ -1109,18 +1187,25 @@ pub fn address_page(
                 }
 
                 div class="card card-body" {
-                    div style="font-weight:600;margin-bottom:10px;" { "Multichain & Tracker Info" }
+                    div style="font-weight:700;margin-bottom:10px;" { "Tracker & Proxy Info" }
                     div class="stat-label" { "Indexed Activity" }
                     div class="small" style="margin-bottom:10px;" {
                         strong { (txs.total) } " Transactions • "
                         strong { (transfers.total) } " Token Transfers"
                     }
-                    div class="stat-label" { "Token Tracker" }
-                    div class="small" {
-                        @if let Some(tok) = lookup_known_token(&address) {
-                            a href=(format!("/token/{checksum}")) { (tok.name) " (" (tok.symbol) ")" }
-                        } @else {
-                            a href=(format!("/token/{checksum}")) { "Open Token Tracker View" }
+                    @if let Some(c) = contract && let Some(impl_addr) = &c.proxy_implementation {
+                        div class="stat-label" { "Proxy Implementation" }
+                        div class="small" style="margin-bottom:8px;" {
+                            (render_address_link(impl_addr, true))
+                        }
+                    } @else {
+                        div class="stat-label" { "Token Tracker" }
+                        div class="small" {
+                            @if let Some(tok) = lookup_known_token(&address) {
+                                a href=(format!("/token/{checksum}")) { (tok.name) " (" (tok.symbol) ")" }
+                            } @else {
+                                a href=(format!("/token/{checksum}")) { "Open Token Tracker View" }
+                            }
                         }
                     }
                 }
@@ -1131,13 +1216,17 @@ pub fn address_page(
                   class=(if active_tab == "txs" { "tab active" } else { "tab" }) {
                     "Transactions (" (txs.total) ")"
                 }
+                a href=(format!("/address/{checksum}?tab=internaltx"))
+                  class=(if active_tab == "internaltx" { "tab active" } else { "tab" }) {
+                    "Internal Transactions (" (internal_txs.total) ")"
+                }
                 a href=(format!("/address/{checksum}?tab=tokentxns"))
                   class=(if active_tab == "tokentxns" { "tab active" } else { "tab" }) {
                     "Token Transfers (ERC-20) (" (transfers.total) ")"
                 }
                 @if is_contract {
                     a href=(format!("/address/{checksum}?tab=code"))
-                      class=(if active_tab == "code" { "tab active" } else { "tab" }) {
+                      class=(if is_code_section { "tab active" } else { "tab" }) {
                         "Contract"
                         @if contract.map(|c| c.verified).unwrap_or(false) {
                             " ✓"
@@ -1146,7 +1235,15 @@ pub fn address_page(
                 }
             }
 
-            @if active_tab == "tokentxns" {
+            @if active_tab == "internaltx" {
+                div class="card" {
+                    div class="card-header" {
+                        span class="small muted" { "Latest " (internal_txs.items.len()) " internal transactions" }
+                        (render_pager(&format!("/address/{checksum}?tab=internaltx"), internal_txs.page, internal_txs.total_pages()))
+                    }
+                    (internal_txs_table(&internal_txs.items))
+                }
+            } @else if active_tab == "tokentxns" {
                 div class="card" {
                     div class="card-header" {
                         span class="small muted" { "Latest " (transfers.items.len()) " token transfers" }
@@ -1154,21 +1251,8 @@ pub fn address_page(
                     }
                     (token_transfers_table(&transfers.items, Some(address)))
                 }
-            } @else if active_tab == "code" {
-                div class="card card-body" {
-                    @if let Some(c) = contract {
-                        div style="margin-bottom:12px;" {
-                            span class="pill pill-success" { "✓ Contract Source Code Verified" }
-                            " " strong { (c.name) } " • Compiler: " (c.compiler_version)
-                        }
-                        div class="code-box" style="max-height:480px;" { (c.source_code) }
-                    } @else {
-                        p { "Contract bytecode (" (bytecode_len) " bytes) is deployed on-chain, but source code has not been verified yet." }
-                        a href=(format!("/verifyContract?a={checksum}")) class="icon-btn" {
-                            "Verify and Publish Source Code →"
-                        }
-                    }
-                }
+            } @else if is_code_section {
+                (render_contract_section(&checksum, bytecode_len, contract, proxy_impl_contract, active_tab))
             } @else {
                 div class="card" {
                     div class="card-header" {
@@ -1184,6 +1268,219 @@ pub fn address_page(
     };
 
     page_shell(&format!("Address {}", address.short()), stats, "txs", true, body)
+}
+
+fn render_contract_section(
+    target_checksum: &str,
+    bytecode_len: usize,
+    contract: Option<&ContractInfo>,
+    proxy_impl: Option<&ContractInfo>,
+    active_tab: &str,
+) -> Markup {
+    let has_proxy = proxy_impl.is_some();
+    html! {
+        div class="card card-body" {
+            // Contract Sub-Tabs: Code | Read Contract | Write Contract | Read as Proxy | Write as Proxy
+            div class="tabs" style="margin-bottom:16px;" {
+                a href=(format!("/address/{target_checksum}?tab=code"))
+                  class=(if active_tab == "code" { "tab active" } else { "tab" }) { "Code" }
+                @if contract.is_some() {
+                    a href=(format!("/address/{target_checksum}?tab=read"))
+                      class=(if active_tab == "read" { "tab active" } else { "tab" }) { "Read Contract" }
+                    a href=(format!("/address/{target_checksum}?tab=write"))
+                      class=(if active_tab == "write" { "tab active" } else { "tab" }) { "Write Contract" }
+                }
+                @if has_proxy {
+                    a href=(format!("/address/{target_checksum}?tab=readProxy"))
+                      class=(if active_tab == "readProxy" { "tab active" } else { "tab" }) { "Read as Proxy" }
+                    a href=(format!("/address/{target_checksum}?tab=writeProxy"))
+                      class=(if active_tab == "writeProxy" { "tab active" } else { "tab" }) { "Write as Proxy" }
+                }
+            }
+
+            @if active_tab == "read" && let Some(c) = contract {
+                (render_abi_interaction(target_checksum, &c.address.to_checksum(), &c.abi_json, false))
+            } @else if active_tab == "write" && let Some(c) = contract {
+                (render_abi_interaction(target_checksum, &c.address.to_checksum(), &c.abi_json, true))
+            } @else if active_tab == "readProxy" && let Some(p) = proxy_impl {
+                div class="action-banner" style="margin-bottom:14px;" {
+                    "Reading via Proxy Implementation: " (render_address_link(&p.address, true))
+                    " (" (p.name) ")"
+                }
+                (render_abi_interaction(target_checksum, &p.address.to_checksum(), &p.abi_json, false))
+            } @else if active_tab == "writeProxy" && let Some(p) = proxy_impl {
+                div class="action-banner" style="margin-bottom:14px;" {
+                    "Writing via Proxy Implementation: " (render_address_link(&p.address, true))
+                    " (" (p.name) ")"
+                }
+                (render_abi_interaction(target_checksum, &p.address.to_checksum(), &p.abi_json, true))
+            } @else if let Some(c) = contract {
+                div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:14px;" {
+                    div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;" {
+                        span class="pill pill-success" { "✓ Contract Source Code Verified (" (c.match_type) ")" }
+                        strong { (c.name) }
+                    }
+                    div class="small muted mono" {
+                        "Compiler: " (c.compiler_version)
+                        " • Optimizer: " (if c.optimizer_enabled { format!("Yes ({} runs)", c.optimizer_runs) } else { "No".to_string() })
+                    }
+                }
+                @if let Some(impl_addr) = &c.proxy_implementation {
+                    div class="action-banner" style="margin-bottom:14px;" {
+                        "Detected " (c.proxy_type.as_deref().unwrap_or("Proxy")) " → Implementation: "
+                        (render_address_link(impl_addr, true))
+                    }
+                }
+                @if !c.source_files.is_empty() {
+                    @for (idx, sf) in c.source_files.iter().enumerate() {
+                        div style="margin-bottom:14px;" {
+                            div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;" {
+                                span class="small mono" style="font-weight:600;" {
+                                    "File " (idx + 1) " of " (c.source_files.len()) ": " (sf.path)
+                                }
+                            }
+                            div class="code-box" style="max-height:420px;" { (sf.content) }
+                        }
+                    }
+                } @else {
+                    div class="code-box" style="max-height:480px;" { (c.source_code) }
+                }
+                div style="margin-top:18px;" {
+                    div class="stat-label" style="margin-bottom:6px;" { "Contract ABI (JSON)" }
+                    div class="code-box" style="max-height:220px;" { (c.abi_json) }
+                }
+            } @else {
+                p { "Contract bytecode (" (format_u64_commas(bytecode_len as u64)) " bytes) is deployed on-chain, but source code was not found in Sourcify v2 or local registry yet." }
+                a href=(format!("/verifyContract?a={target_checksum}")) class="icon-btn" {
+                    "Verify and Publish Source Code →"
+                }
+            }
+        }
+    }
+}
+
+fn render_abi_interaction(
+    target_addr: &str,
+    abi_addr: &str,
+    abi_json: &str,
+    is_write: bool,
+) -> Markup {
+    let all_fns = parse_abi_functions(abi_json);
+    let fns: Vec<AbiFunction> = all_fns
+        .into_iter()
+        .filter(|f| {
+            let is_read = f.state_mutability == "view" || f.state_mutability == "pure";
+            if is_write { !is_read } else { is_read }
+        })
+        .collect();
+
+    html! {
+        @if is_write {
+            div style="display:flex;align-items:center;gap:10px;margin-bottom:14px;flex-wrap:wrap;" {
+                button type="button" class="fn-btn" style="margin-top:0;" onclick="connectWallet()" {
+                    "Connect Web3 Wallet (Rabby / MetaMask)"
+                }
+                span id="wallet-status" class="pill" { "Not connected" }
+            }
+        }
+        @if fns.is_empty() {
+            p class="muted small" { "No " (if is_write { "write" } else { "read" }) " functions found in ABI." }
+        }
+        @for (idx, f) in fns.iter().enumerate() {
+            details class="fn-card" open[f.inputs.is_empty() && !is_write && idx < 4] {
+                summary {
+                    span { (idx + 1) ". " (f.name) }
+                    span class="xsmall muted" { (f.state_mutability) }
+                }
+                div class="fn-card-body" {
+                    form data-target=(target_addr) data-abi=(abi_addr) data-sig=(f.signature)
+                         onsubmit=(if is_write { "return writeContractFn(this)" } else { "return queryContractFn(this)" }) {
+                        @if is_write && f.state_mutability == "payable" {
+                            div style="margin-bottom:8px;" {
+                                label class="xsmall muted" { "payableAmount (ETH)" }
+                                input type="text" class="fn-input" data-payable="1" placeholder="0.0";
+                            }
+                        }
+                        @for inp in &f.inputs {
+                            div style="margin-bottom:8px;" {
+                                label class="xsmall muted" { (inp.name) " (" (inp.ty) ")" }
+                                input type="text" class="fn-input" data-arg="1" placeholder=(format!("{} ({})", inp.name, inp.ty));
+                            }
+                        }
+                        button type="submit" class="fn-btn" {
+                            (if is_write { "Write" } else { "Query" })
+                        }
+                        div class="fn-result" {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn internal_txs_table(items: &[InternalTx]) -> Markup {
+    html! {
+        div class="table-wrap" {
+            table class="data-table" {
+                thead {
+                    tr {
+                        th { "Parent Txn Hash" }
+                        th { "Block" }
+                        th { "Type" }
+                        th { "From" }
+                        th {}
+                        th { "To" }
+                        th { "Value" }
+                        th { "Gas Used" }
+                    }
+                }
+                tbody {
+                    @if items.is_empty() {
+                        tr {
+                            td colspan="8" class="muted" style="text-align:center;padding:24px;" {
+                                "No internal transactions indexed yet (enable debug_traceTransaction on your local ethrex node to index internal calls)."
+                            }
+                        }
+                    }
+                    @for it in items {
+                        tr {
+                            td class="mono" {
+                                a href=(format!("/tx/{}", it.tx_hash)) { (it.tx_hash.short()) }
+                            }
+                            td { a href=(format!("/block/{}", it.block_number)) { (it.block_number) } }
+                            td { span class="pill" { (it.call_type) } }
+                            td { (render_address_link(&it.from, false)) }
+                            td { span class="pill pill-success" { "→" } }
+                            td {
+                                @if let Some(to) = &it.to {
+                                    (render_address_link(to, false))
+                                } @else {
+                                    span class="pill" { "CREATE" }
+                                }
+                            }
+                            td { (format_eth_short(it.value_wei)) " ETH" }
+                            td class="muted small" { (format_u64_commas(it.gas_used)) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn internal_txs_page(stats: &ChainStats, page: &PageResult<InternalTx>) -> HtmlPage {
+    let body = html! {
+        div class="container" {
+            div class="page-header" {
+                h1 class="page-title" { "Contract Internal Transactions" }
+                (render_pager("/txsInternal", page.page, page.total_pages()))
+            }
+            div class="card" {
+                (internal_txs_table(&page.items))
+            }
+        }
+    };
+    page_shell("Contract Internal Transactions", stats, "txs", true, body)
 }
 
 pub fn token_transfers_table(
@@ -1256,17 +1553,24 @@ pub fn token_transfers_table(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn token_page(
     stats: &ChainStats,
     token_addr: Address,
     info: Option<&TokenInfo>,
     holder_filter: Option<Address>,
+    holder_balance_hex: Option<&str>,
     transfers: &PageResult<TokenTransfer>,
+    holders: &[TokenHolder],
+    active_tab: &str,
 ) -> HtmlPage {
     let checksum = token_addr.to_checksum();
     let name = info.map(|i| i.name.as_str()).unwrap_or("ERC-20 Token");
     let symbol = info.map(|i| i.symbol.as_str()).unwrap_or("TOKEN");
     let decimals = info.map(|i| i.decimals).unwrap_or(18);
+    let supply_fmt = info
+        .and_then(|i| i.total_supply_hex.as_deref())
+        .map(|h| format_token_amount(h, decimals));
 
     let base_url = match holder_filter {
         Some(h) => format!("/token/{checksum}?a={}", h.to_checksum()),
@@ -1280,19 +1584,27 @@ pub fn token_page(
                     "Token " (name) " "
                     span class="muted" { "(" (symbol) ")" }
                 }
-                a href=(format!("/address/{checksum}")) class="icon-btn" { "View Contract →" }
+                a href=(format!("/address/{checksum}?tab=code")) class="icon-btn" { "View Contract & Read/Write →" }
             }
 
             div class="summary-grid-3" {
                 div class="card card-body" {
-                    div style="font-weight:600;margin-bottom:10px;" { "Overview" }
-                    div class="stat-label" { "Symbol" }
-                    div class="stat-value" style="margin-bottom:10px;" { (symbol) }
-                    div class="stat-label" { "Indexed Transfers" }
-                    div class="stat-value" { (format_u64_commas(transfers.total as u64)) }
+                    div style="font-weight:700;margin-bottom:10px;" { "Overview" }
+                    div class="stat-label" { "Max Total Supply" }
+                    div class="stat-value" style="margin-bottom:10px;" {
+                        @if let Some(sup) = &supply_fmt {
+                            (sup) " " (symbol)
+                        } @else {
+                            (symbol)
+                        }
+                    }
+                    div class="stat-label" { "Indexed Transfers / Active Holders" }
+                    div class="stat-value" {
+                        (format_u64_commas(transfers.total as u64)) " • " (holders.len()) " tracked"
+                    }
                 }
                 div class="card card-body" {
-                    div style="font-weight:600;margin-bottom:10px;" { "Contract Info" }
+                    div style="font-weight:700;margin-bottom:10px;" { "Contract Info" }
                     div class="stat-label" { "Token Contract" }
                     div class="mono small" style="margin-bottom:10px;" {
                         (render_address_link(&token_addr, true))
@@ -1301,7 +1613,7 @@ pub fn token_page(
                     div class="stat-value" { (decimals) }
                 }
                 div class="card card-body" {
-                    div style="font-weight:600;margin-bottom:10px;" { "Filter by Holder" }
+                    div style="font-weight:700;margin-bottom:10px;" { "Filter by Holder" }
                     form action=(format!("/token/{checksum}")) method="get" style="display:flex;gap:6px;" {
                         input type="text" name="a" placeholder="0x holder address..."
                             value=(holder_filter.map(|h| h.to_checksum()).unwrap_or_default())
@@ -1313,19 +1625,82 @@ pub fn token_page(
 
             @if let Some(holder) = holder_filter {
                 div class="card card-body" style="margin-bottom:16px;border-left:4px solid var(--accent);" {
-                    strong { "Filtered by Token Holder: " }
-                    (render_address_link(&holder, true))
-                    " • "
-                    a href=(format!("/token/{checksum}")) { "Clear Filter" }
+                    div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;" {
+                        div {
+                            strong { "Filtered by Token Holder: " }
+                            (render_address_link(&holder, true))
+                            " • "
+                            a href=(format!("/token/{checksum}")) { "Clear Filter" }
+                        }
+                        @if let Some(bal_hex) = holder_balance_hex {
+                            div class="stat-value" {
+                                "Live Balance: " (format_token_amount(bal_hex, decimals)) " " (symbol)
+                            }
+                        }
+                    }
                 }
             }
 
-            div class="card" {
-                div class="card-header" {
-                    span { "Transfers" }
-                    (render_pager(&base_url, transfers.page, transfers.total_pages()))
+            div class="tabs" {
+                a href=(base_url)
+                  class=(if active_tab == "transfers" { "tab active" } else { "tab" }) { "Transfers" }
+                a href=(format!("/token/{checksum}?tab=holders"))
+                  class=(if active_tab == "holders" { "tab active" } else { "tab" }) {
+                    "Holders (" (holders.len()) ")"
                 }
-                (token_transfers_table(&transfers.items, holder_filter))
+                a href=(format!("/address/{checksum}?tab=code")) class="tab" { "Contract" }
+            }
+
+            @if active_tab == "holders" {
+                div class="card" {
+                    div class="card-header" {
+                        span { "Top Indexed Token Holders" }
+                    }
+                    div class="table-wrap" {
+                        table class="data-table" {
+                            thead {
+                                tr {
+                                    th { "Rank" }
+                                    th { "Address" }
+                                    th { "Quantity" }
+                                    th { "Percentage" }
+                                }
+                            }
+                            tbody {
+                                @if holders.is_empty() {
+                                    tr {
+                                        td colspan="4" class="muted" style="text-align:center;padding:24px;" {
+                                            "No holder balances tracked yet for this token."
+                                        }
+                                    }
+                                }
+                                @for (rank, h) in holders.iter().enumerate() {
+                                    tr {
+                                        td { (rank + 1) }
+                                        td { (render_address_link(&h.address, true)) }
+                                        td class="mono" {
+                                            (format_token_amount(&format!("0x{:x}", h.balance_raw), decimals)) " " (symbol)
+                                        }
+                                        td {
+                                            (format!("{:.2}%", h.share_pct))
+                                            span class="progress progress-mid" {
+                                                span style=(format!("width:{:.0}%", h.share_pct.min(100.0))) {}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } @else {
+                div class="card" {
+                    div class="card-header" {
+                        span { "Transfers" }
+                        (render_pager(&base_url, transfers.page, transfers.total_pages()))
+                    }
+                    (token_transfers_table(&transfers.items, holder_filter))
+                }
             }
         }
     };

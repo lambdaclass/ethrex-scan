@@ -63,6 +63,13 @@ pub fn format_gwei(wei: u128) -> String {
     }
 }
 
+pub fn format_price_usd(price: f64) -> String {
+    let whole = price.trunc().abs() as u64;
+    let cents = ((price.fract().abs()) * 100.0).round() as u64;
+    let (whole, cents) = if cents >= 100 { (whole + 1, 0) } else { (whole, cents) };
+    format!("${}.{:02}", format_u64_commas(whole), cents)
+}
+
 pub fn format_usd(wei: u128, eth_price_usd: f64) -> String {
     let eth = wei as f64 / WEI_PER_ETH as f64;
     let usd = eth * eth_price_usd;

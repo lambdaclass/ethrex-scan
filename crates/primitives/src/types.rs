@@ -311,6 +311,12 @@ pub struct TokenInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContractSourceFile {
+    pub path: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContractInfo {
     pub address: Address,
     pub name: String,
@@ -320,8 +326,35 @@ pub struct ContractInfo {
     pub optimizer_runs: u32,
     pub abi_json: String,
     pub source_code: String,
+    #[serde(default)]
+    pub source_files: Vec<ContractSourceFile>,
+    pub match_type: String,
     pub verified: bool,
+    pub proxy_type: Option<String>,
     pub proxy_implementation: Option<Address>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InternalTx {
+    pub block_number: u64,
+    pub tx_hash: H256,
+    pub trace_id: String,
+    pub call_type: String,
+    pub from: Address,
+    pub to: Option<Address>,
+    pub value_wei: u128,
+    pub gas: u64,
+    pub gas_used: u64,
+    pub is_error: bool,
+    pub error: Option<String>,
+    pub timestamp: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenHolder {
+    pub address: Address,
+    pub balance_raw: u128,
+    pub share_pct: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

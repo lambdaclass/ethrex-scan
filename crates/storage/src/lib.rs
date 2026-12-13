@@ -4,7 +4,8 @@ pub mod memory;
 use anyhow::Result;
 use async_trait::async_trait;
 use ethrex_scan_primitives::{
-    Address, Block, ChainStats, ContractInfo, H256, LogEntry, TokenInfo, TokenTransfer, Transaction,
+    Address, Block, ChainStats, ContractInfo, H256, InternalTx, LogEntry, TokenHolder, TokenInfo,
+    TokenTransfer, Transaction,
 };
 
 #[derive(Debug, Clone)]
@@ -50,6 +51,17 @@ pub trait ExplorerStore: Send + Sync {
         page: usize,
         page_size: usize,
     ) -> Result<PageResult<TokenTransfer>>;
+
+    async fn insert_internal_txs(&self, txs: Vec<InternalTx>) -> Result<()>;
+    async fn list_internal_txs(
+        &self,
+        tx_filter: Option<H256>,
+        address_filter: Option<Address>,
+        page: usize,
+        page_size: usize,
+    ) -> Result<PageResult<InternalTx>>;
+
+    async fn list_token_holders(&self, token: Address, limit: usize) -> Result<Vec<TokenHolder>>;
 
     async fn list_logs(
         &self,

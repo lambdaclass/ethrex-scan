@@ -361,11 +361,11 @@ a:hover { color: var(--link-hover); text-decoration: underline; text-underline-o
 /* Warm Editorial Command Header (High-Contrast Typography & Paper Grid) */
 .cmd-header {
   background:
-    radial-gradient(var(--border-strong) 0.9px, transparent 0.9px),
+    radial-gradient(rgba(168, 162, 158, 0.35) 0.85px, transparent 0.85px),
     var(--bg-card);
   background-size: 22px 22px, auto;
   border-bottom: 1px solid var(--border-color);
-  padding: 32px 0 28px;
+  padding: 30px 0 26px;
 }
 .cmd-top {
   display: flex;
@@ -593,6 +593,103 @@ a:hover { color: var(--link-hover); text-decoration: underline; text-underline-o
 }
 .feed-row:hover { background: var(--bg-hover); }
 .feed-row:last-child { border-bottom: none; }
+.feed-eth-pill {
+  min-width: 104px;
+  justify-content: flex-end;
+  font-family: var(--font-mono);
+}
+.addr-ink {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+.addr-ink:hover {
+  color: var(--accent);
+}
+.entity-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 5px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  font-weight: 600;
+  font-size: 0.77rem;
+}
+.entity-chip:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  text-decoration: none;
+}
+.warning-banner {
+  background: var(--pill-fail-bg);
+  border: 1px solid var(--pill-fail-bd);
+  border-left: 4px solid #dc2626;
+  border-radius: 8px;
+  padding: 10px 14px;
+  margin-bottom: 16px;
+  color: var(--pill-fail-fg);
+  font-size: 0.84rem;
+  font-weight: 600;
+}
+.fn-card {
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  margin-bottom: 10px;
+  background: var(--bg-card);
+  overflow: hidden;
+}
+.fn-card summary {
+  padding: 10px 14px;
+  background: var(--bg-card-header);
+  cursor: pointer;
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  font-weight: 600;
+  list-style: none;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.fn-card-body {
+  padding: 12px 14px;
+  border-top: 1px solid var(--border-color);
+}
+.fn-input {
+  width: 100%;
+  padding: 7px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  margin-top: 4px;
+}
+.fn-btn {
+  background: var(--ink);
+  color: var(--bg-card);
+  border: none;
+  border-radius: 6px;
+  padding: 6px 14px;
+  font-size: 0.79rem;
+  font-weight: 600;
+  cursor: pointer;
+  margin-top: 10px;
+}
+.fn-btn:hover { background: var(--accent); color: #ffffff; }
+.fn-result {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-color);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  white-space: pre-wrap;
+  word-break: break-all;
+  display: none;
+}
 .feed-icon {
   width: 38px;
   height: 38px;
@@ -1115,5 +1212,96 @@ pub const INLINE_JS: &str = r##"
       });
     } catch(e) {}
   }
+
+  // Interactive Read Contract query
+  window.queryContractFn = async function(form) {
+    var out = form.querySelector('.fn-result');
+    out.style.display = 'block';
+    out.textContent = 'Querying ethrex...';
+    var args = [];
+    form.querySelectorAll('input[data-arg]').forEach(function(inp) { args.push(inp.value); });
+    try {
+      var res = await fetch('/api/v1/contract/' + form.dataset.target + '/read', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          abi_address: form.dataset.abi,
+          signature: form.dataset.sig,
+          args: args
+        })
+      });
+      var data = await res.json();
+      if (!data.ok) {
+        out.textContent = 'Error: ' + (data.error || 'call reverted');
+      } else if (data.outputs && data.outputs.length) {
+        out.textContent = data.outputs.map(function(o) {
+          return (o.name || ('out' + o.index)) + ' (' + o.ty + '): ' + o.value;
+        }).join('\n');
+      } else {
+        out.textContent = 'Raw: ' + data.raw;
+      }
+    } catch(err) {
+      out.textContent = 'Network error: ' + err;
+    }
+    return false;
+  };
+
+  // EIP-6963 / window.ethereum Wallet Connect + Interactive Write Contract
+  var connectedAccount = null;
+  window.connectWallet = async function() {
+    var statusEl = document.getElementById('wallet-status');
+    if (!window.ethereum) {
+      if (statusEl) statusEl.textContent = 'No browser wallet detected (install Rabby or MetaMask)';
+      return;
+    }
+    try {
+      var accts = await window.ethereum.request({ method: 'eth_requestAccounts' });
+      connectedAccount = accts && accts[0] ? accts[0] : null;
+      if (statusEl && connectedAccount) {
+        statusEl.textContent = 'Connected: ' + connectedAccount.slice(0, 8) + '...' + connectedAccount.slice(-6);
+        statusEl.className = 'pill pill-success';
+      }
+    } catch(err) {
+      if (statusEl) statusEl.textContent = 'Wallet rejected: ' + (err.message || err);
+    }
+  };
+
+  window.writeContractFn = async function(form) {
+    var out = form.querySelector('.fn-result');
+    out.style.display = 'block';
+    if (!window.ethereum) {
+      out.textContent = 'No browser wallet found (install Rabby or MetaMask).';
+      return false;
+    }
+    if (!connectedAccount) { await window.connectWallet(); }
+    if (!connectedAccount) { out.textContent = 'Connect a wallet first.'; return false; }
+    out.textContent = 'Encoding calldata...';
+    var args = [];
+    form.querySelectorAll('input[data-arg]').forEach(function(inp) { args.push(inp.value); });
+    var valueEth = form.querySelector('input[data-payable]') ? form.querySelector('input[data-payable]').value : '';
+    try {
+      var res = await fetch('/api/v1/contract/' + form.dataset.target + '/encode', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          abi_address: form.dataset.abi,
+          signature: form.dataset.sig,
+          args: args
+        })
+      });
+      var enc = await res.json();
+      if (!enc.ok) { out.textContent = 'Encode error: ' + enc.error; return false; }
+      var txParams = { from: connectedAccount, to: enc.to, data: enc.data };
+      if (valueEth && parseFloat(valueEth) > 0) {
+        txParams.value = '0x' + BigInt(Math.round(parseFloat(valueEth) * 1e18)).toString(16);
+      }
+      out.textContent = 'Waiting for wallet signature...';
+      var txHash = await window.ethereum.request({ method: 'eth_sendTransaction', params: [txParams] });
+      out.innerHTML = 'Broadcasted: <a href="/tx/' + txHash + '">' + txHash + '</a>';
+    } catch(err) {
+      out.textContent = 'Wallet error: ' + (err.message || err);
+    }
+    return false;
+  };
 })();
 "##;

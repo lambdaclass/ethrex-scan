@@ -323,6 +323,32 @@ impl EthrexClient {
         Ok(decode_hex_bytes(&hex))
     }
 
+    pub async fn get_storage_at(&self, address: Address, slot: &str) -> Result<H256, RpcError> {
+        let hex: String = self
+            .call(
+                "eth_getStorageAt",
+                json!([address.to_hex_lower(), slot, "latest"]),
+            )
+            .await?;
+        hex.parse::<H256>().map_err(|_| RpcError::MissingResult)
+    }
+
+    pub async fn get_logs(&self, filter: Value) -> Result<Vec<RpcLog>, RpcError> {
+        self.call("eth_getLogs", json!([filter])).await
+    }
+
+    pub async fn send_raw_transaction(&self, raw_tx_hex: &str) -> Result<H256, RpcError> {
+        let hex: String = self
+            .call("eth_sendRawTransaction", json!([raw_tx_hex]))
+            .await?;
+        hex.parse::<H256>().map_err(|_| RpcError::MissingResult)
+    }
+
+    pub async fn estimate_gas(&self, call_obj: Value) -> Result<u64, RpcError> {
+        let hex: String = self.call("eth_estimateGas", json!([call_obj])).await?;
+        Ok(parse_hex_u64(&hex))
+    }
+
     pub async fn get_transaction_count(&self, address: Address) -> Result<u64, RpcError> {
         let hex: String = self
             .call(

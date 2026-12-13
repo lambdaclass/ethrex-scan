@@ -1,10 +1,12 @@
 use anyhow::Result;
 use ethrex_scan_client::{EthlambdaClient, EthrexClient, RpcBlock, RpcReceipt, decode_hex_bytes};
 use ethrex_scan_decoder::{
-    decode_event_name, decode_method_name, extract_token_transfers, synthesize_action_summary,
+    decode_abi_string_or_bytes32, decode_event_name, decode_method_name, extract_token_transfers,
+    lookup_function_signature, synthesize_action_summary,
 };
 use ethrex_scan_primitives::{
-    Block, H256, LiveEvent, LogEntry, Transaction, parse_hex_u64, parse_hex_u128,
+    Address, Block, CallTrace, H256, InternalTx, LiveEvent, LogEntry, TokenInfo, TokenStandard,
+    Transaction, parse_hex_u64, parse_hex_u128,
 };
 use ethrex_scan_storage::ExplorerStore;
 use std::collections::HashMap;
@@ -60,6 +62,25 @@ impl Indexer {
             self.client.endpoint_label()
         );
         self.refresh_chain_metadata().await;
+
+        // Background live ETH/USD price poller (every 60s, zero crash if offline)
+        let price_store = self.store.clone();
+        tokio::spawn(async move {
+            let http = reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .expect("price http client");
+            loop {
+                if let Some((price, change)) = fetch_live_eth_price(&http).await
+                    && let Ok(mut stats) = price_store.get_stats().await
+                {
+                    stats.eth_price_usd = price;
+                    stats.eth_change_24h_pct = change;
+                    let _ = price_store.update_stats(stats).await;
+                }
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        });
 
         let mut last_indexed: Option<(u64, H256)> = None;
 
@@ -257,6 +278,169 @@ pub async fn fetch_tx_on_demand(
         }
     }
     Ok(None)
+}
+
+/// Fetches live ETH/USD spot price and 24h change from public market APIs.
+async fn fetch_live_eth_price(http: &reqwest::Client) -> Option<(f64, f64)> {
+    // Try CoinGecko simple price first
+    if let Ok(resp) = http
+        .get("https://api.coingecko.com/api/v3/simple/price?ids=ethereum&vs_currencies=usd&include_24hr_change=true")
+        .send()
+        .await
+        && resp.status().is_success()
+        && let Ok(val) = resp.json::<serde_json::Value>().await
+        && let Some(usd) = val.pointer("/ethereum/usd").and_then(|v| v.as_f64())
+    {
+        let chg = val
+            .pointer("/ethereum/usd_24h_change")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        return Some((usd, chg));
+    }
+    // Fallback: Coinbase spot price
+    if let Ok(resp) = http
+        .get("https://api.coinbase.com/v2/prices/ETH-USD/spot")
+        .send()
+        .await
+        && resp.status().is_success()
+        && let Ok(val) = resp.json::<serde_json::Value>().await
+        && let Some(usd_str) = val.pointer("/data/amount").and_then(|v| v.as_str())
+        && let Ok(usd) = usd_str.parse::<f64>()
+    {
+        return Some((usd, 0.0));
+    }
+    None
+}
+
+/// On-chain ERC-20 token metadata enricher (`name()`, `symbol()`, `decimals()`, `totalSupply()`).
+pub async fn enrich_token_metadata(
+    client: &EthrexClient,
+    store: &dyn ExplorerStore,
+    token_addr: Address,
+) -> Option<TokenInfo> {
+    if let Ok(Some(existing)) = store.get_token_info(token_addr).await
+        && existing.symbol != "TOKEN"
+    {
+        return Some(existing);
+    }
+    let (name_res, sym_res, dec_res, sup_res) = tokio::join!(
+        client.eth_call(token_addr, &[0x06, 0xfd, 0xde, 0x03]), // name()
+        client.eth_call(token_addr, &[0x95, 0xd8, 0x9b, 0x41]), // symbol()
+        client.eth_call(token_addr, &[0x31, 0x3c, 0xe5, 0x67]), // decimals()
+        client.eth_call(token_addr, &[0x18, 0x16, 0x0d, 0xdd]), // totalSupply()
+    );
+    let name = name_res
+        .ok()
+        .and_then(|b| decode_abi_string_or_bytes32(&b))
+        .unwrap_or_else(|| format!("Token {}", token_addr.short()));
+    let symbol = sym_res
+        .ok()
+        .and_then(|b| decode_abi_string_or_bytes32(&b))
+        .unwrap_or_else(|| "TOKEN".to_string());
+    let decimals = dec_res
+        .ok()
+        .and_then(|b| if b.len() >= 32 { Some(b[31]) } else { None })
+        .unwrap_or(18);
+    let total_supply_hex = sup_res
+        .ok()
+        .filter(|b| b.len() >= 32)
+        .map(|b| format!("0x{}", hex::encode(&b[..32])));
+
+    let existing_transfers = store
+        .get_token_info(token_addr)
+        .await
+        .ok()
+        .flatten()
+        .map(|t| t.transfers_count)
+        .unwrap_or(0);
+
+    let info = TokenInfo {
+        address: token_addr,
+        standard: TokenStandard::Erc20,
+        name,
+        symbol,
+        decimals,
+        total_supply_hex,
+        transfers_count: existing_transfers,
+    };
+    let _ = store.upsert_token_info(info.clone()).await;
+    Some(info)
+}
+
+/// Queries live ERC-20 `balanceOf(address)` for a specific token and holder.
+pub async fn fetch_erc20_balance(
+    client: &EthrexClient,
+    token_addr: Address,
+    holder: Address,
+) -> Option<String> {
+    let mut calldata = [0u8; 36];
+    calldata[..4].copy_from_slice(&[0x70, 0xa0, 0x82, 0x31]); // balanceOf(address)
+    calldata[16..36].copy_from_slice(&holder.0);
+    let ret = client.eth_call(token_addr, &calldata).await.ok()?;
+    if ret.len() >= 32 {
+        Some(format!("0x{}", hex::encode(&ret[..32])))
+    } else {
+        None
+    }
+}
+
+/// Flattens a hierarchical `CallTrace` into Etherscan-style internal transactions.
+pub fn flatten_call_trace(
+    root: &CallTrace,
+    block_number: u64,
+    tx_hash: H256,
+    timestamp: u64,
+) -> Vec<InternalTx> {
+    fn walk(
+        node: &CallTrace,
+        path: &str,
+        block_number: u64,
+        tx_hash: H256,
+        timestamp: u64,
+        out: &mut Vec<InternalTx>,
+    ) {
+        if !path.is_empty() {
+            out.push(InternalTx {
+                block_number,
+                tx_hash,
+                trace_id: path.to_string(),
+                call_type: node.call_type.clone(),
+                from: node.from,
+                to: node.to,
+                value_wei: node.value_wei,
+                gas: node.gas,
+                gas_used: node.gas_used,
+                is_error: node.error.is_some(),
+                error: node.error.clone(),
+                timestamp,
+            });
+        }
+        for (idx, child) in node.calls.iter().enumerate() {
+            let next = if path.is_empty() {
+                format!("{idx}")
+            } else {
+                format!("{path}_{idx}")
+            };
+            walk(child, &next, block_number, tx_hash, timestamp, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, "", block_number, tx_hash, timestamp, &mut out);
+    out
+}
+
+/// Enriches unknown 4-byte method names in a transaction via OpenChain.
+pub async fn enrich_tx_signatures(tx: &mut Transaction) {
+    if let Some(sel) = tx.method_selector
+        && tx.method_name.starts_with("0x")
+        && let Some(sig) = lookup_function_signature(sel).await
+    {
+        if let Some(open) = sig.find('(') {
+            tx.method_name = sig[..open].to_string();
+        } else {
+            tx.method_name = sig;
+        }
+    }
 }
 
 pub fn normalize_block(

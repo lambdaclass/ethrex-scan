@@ -6,6 +6,7 @@ use ethrex_scan_client::{EthlambdaClient, EthrexClient};
 use ethrex_scan_indexer::{Indexer, IndexerConfig};
 use ethrex_scan_primitives::LiveEvent;
 use ethrex_scan_storage::{ExplorerStore, clickhouse::ClickHouseStore, memory::MemoryStore};
+use ethrex_scan_verifier::{EnsResolver, SourcifyClient};
 use ethrex_scan_web::WebState;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -96,14 +97,20 @@ async fn main() -> Result<()> {
     ));
     tokio::spawn(indexer.run());
 
+    let sourcify = Arc::new(SourcifyClient::new());
+    let ens = Arc::new(EnsResolver::new());
+
     let web_router = ethrex_scan_web::router(WebState {
         store: store.clone(),
         client: client.clone(),
         beacon: beacon.clone(),
+        sourcify: sourcify.clone(),
+        ens,
     });
     let api_router = ethrex_scan_api::router(ApiState {
         store,
         client,
+        sourcify,
         live_tx,
     });
 

@@ -5,6 +5,7 @@ members = [
     "crates/ethrex-client",
     "crates/storage",
     "crates/decoder",
+    "crates/verifier",
     "crates/indexer",
     "crates/api",
     "crates/web",
@@ -24,6 +25,7 @@ ethrex-scan-primitives = { path = "crates/primitives" }
 ethrex-scan-client = { path = "crates/ethrex-client" }
 ethrex-scan-storage = { path = "crates/storage" }
 ethrex-scan-decoder = { path = "crates/decoder" }
+ethrex-scan-verifier = { path = "crates/verifier" }
 ethrex-scan-indexer = { path = "crates/indexer" }
 ethrex-scan-api = { path = "crates/api" }
 ethrex-scan-web = { path = "crates/web" }

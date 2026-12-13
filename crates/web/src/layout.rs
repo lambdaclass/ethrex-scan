@@ -1,7 +1,7 @@
 use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use ethrex_scan_primitives::{
-    Address, ChainStats, DailyStat, format_gwei, format_u64_commas, lookup_label,
+    Address, ChainStats, DailyStat, format_gwei, format_price_usd, format_u64_commas, lookup_label,
 };
 use maud::{DOCTYPE, Markup, PreEscaped, html};
 
@@ -163,7 +163,7 @@ pub fn page_shell(
                             span {
                                 "ETH Price: "
                                 a href="/" {
-                                    strong { "$" (format!("{:.2}", stats.eth_price_usd)) }
+                                    strong { (format_price_usd(stats.eth_price_usd)) }
                                 }
                                 " "
                                 span class=(price_class) {
@@ -223,6 +223,7 @@ pub fn page_shell(
                                 }
                                 div class="dropdown-menu" {
                                     a href="/txs" { span { "Transactions" } }
+                                    a href="/txsInternal" { span { "Contract Internal Txns" } }
                                     a href="/blocks" { span { "View Blocks" } }
                                     div class="dropdown-divider" {}
                                     a href="/beacon" { span { "Beacon Consensus (ethlambda)" } }
@@ -325,16 +326,29 @@ pub fn page_shell(
 }
 
 pub fn render_address_link(addr: &Address, show_copy: bool) -> Markup {
+    render_address_link_styled(addr, show_copy, false)
+}
+
+pub fn render_address_link_subtle(addr: &Address, show_copy: bool) -> Markup {
+    render_address_link_styled(addr, show_copy, true)
+}
+
+fn render_address_link_styled(addr: &Address, show_copy: bool, subtle_hex: bool) -> Markup {
     let full = addr.to_checksum();
     let label = lookup_label(addr);
-    let display = label
-        .map(|l| l.name.to_string())
-        .unwrap_or_else(|| addr.short());
 
     html! {
         span style="display:inline-flex;align-items:center;gap:4px;" {
-            a href=(format!("/address/{full}")) title=(full) class=(if label.is_some() { "" } else { "mono" }) {
-                (display)
+            @if let Some(lbl) = label {
+                a href=(format!("/address/{full}")) title=(full)
+                  class=(if lbl.is_warning { "pill pill-fail" } else { "entity-chip" }) {
+                    (lbl.name)
+                }
+            } @else {
+                a href=(format!("/address/{full}")) title=(full)
+                  class=(if subtle_hex { "mono addr-ink" } else { "mono" }) {
+                    (addr.short())
+                }
             }
             @if show_copy {
                 button type="button" class="copy-btn" title="Copy Address"

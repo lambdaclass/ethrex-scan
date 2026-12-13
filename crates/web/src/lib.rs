@@ -10,9 +10,17 @@ use axum::{
     routing::get,
 };
 use ethrex_scan_client::{EthlambdaClient, EthrexClient};
-use ethrex_scan_indexer::{fetch_block_on_demand, fetch_tx_on_demand};
-use ethrex_scan_primitives::{Address, H256, format_eth, format_utc};
+use ethrex_scan_decoder::{
+    decode_calldata_with_abi, decode_calldata_with_signature, lookup_event_signature,
+    lookup_function_signature,
+};
+use ethrex_scan_indexer::{
+    enrich_token_metadata, enrich_tx_signatures, fetch_block_on_demand, fetch_erc20_balance,
+    fetch_tx_on_demand, flatten_call_trace,
+};
+use ethrex_scan_primitives::{Address, ContractInfo, H256, format_eth, format_utc};
 use ethrex_scan_storage::ExplorerStore;
+use ethrex_scan_verifier::{EnsResolver, SourcifyClient, detect_proxy};
 use layout::HtmlPage;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -22,6 +30,8 @@ pub struct WebState {
     pub store: Arc<dyn ExplorerStore>,
     pub client: Arc<EthrexClient>,
     pub beacon: Option<Arc<EthlambdaClient>>,
+    pub sourcify: Arc<SourcifyClient>,
+    pub ens: Arc<EnsResolver>,
 }
 
 pub fn router(state: WebState) -> Router {
@@ -32,6 +42,7 @@ pub fn router(state: WebState) -> Router {
         .route("/blocks", get(blocks_list))
         .route("/block/{id}", get(block_detail))
         .route("/txs", get(txs_list))
+        .route("/txsInternal", get(internal_txs_list))
         .route("/tx/{hash}", get(tx_detail))
         .route("/address/{addr}", get(address_detail))
         .route("/export/address/{addr}", get(export_address_csv))
@@ -47,11 +58,62 @@ pub fn router(state: WebState) -> Router {
         .with_state(state)
 }
 
+async fn resolve_contract_with_proxy(
+    state: &WebState,
+    chain_id: u64,
+    addr: Address,
+    bytecode: &[u8],
+) -> (Option<ContractInfo>, Option<ContractInfo>) {
+    let mut contract = state.store.get_contract(addr).await.ok().flatten();
+    if contract.is_none()
+        && let Some(sf) = state.sourcify.fetch_verified_contract(chain_id, addr).await
+    {
+        contract = Some(sf);
+    }
+
+    let proxy = detect_proxy(&state.client, addr, bytecode).await;
+    if let Some(p) = &proxy
+        && let Some(c) = contract.as_mut()
+    {
+        c.proxy_type = Some(p.proxy_type.clone());
+        c.proxy_implementation = Some(p.implementation);
+    }
+    if let Some(c) = &contract {
+        let _ = state.store.upsert_contract(c.clone()).await;
+    }
+
+    let impl_addr = contract
+        .as_ref()
+        .and_then(|c| c.proxy_implementation)
+        .or_else(|| proxy.as_ref().map(|p| p.implementation));
+
+    let proxy_impl_contract = if let Some(ia) = impl_addr {
+        let mut impl_c = state.store.get_contract(ia).await.ok().flatten();
+        if impl_c.is_none()
+            && let Some(sf) = state.sourcify.fetch_verified_contract(chain_id, ia).await
+        {
+            let _ = state.store.upsert_contract(sf.clone()).await;
+            impl_c = Some(sf);
+        }
+        impl_c
+    } else {
+        None
+    };
+
+    (contract, proxy_impl_contract)
+}
+
 async fn serve_css() -> impl IntoResponse {
     (
         [
-            (header::CONTENT_TYPE, HeaderValue::from_static("text/css; charset=utf-8")),
-            (header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600")),
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/css; charset=utf-8"),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=3600"),
+            ),
         ],
         style::STYLESHEET,
     )
@@ -60,8 +122,14 @@ async fn serve_css() -> impl IntoResponse {
 async fn serve_js() -> impl IntoResponse {
     (
         [
-            (header::CONTENT_TYPE, HeaderValue::from_static("application/javascript; charset=utf-8")),
-            (header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600")),
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/javascript; charset=utf-8"),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=3600"),
+            ),
         ],
         style::INLINE_JS,
     )
@@ -146,6 +214,16 @@ async fn txs_list(State(state): State<WebState>, Query(q): Query<PageParams>) ->
     pages::txs_page(&stats, &page, q.block)
 }
 
+async fn internal_txs_list(State(state): State<WebState>, Query(q): Query<PageParams>) -> HtmlPage {
+    let stats = state.store.get_stats().await.unwrap();
+    let page = state
+        .store
+        .list_internal_txs(None, None, q.p.unwrap_or(1), 25)
+        .await
+        .unwrap();
+    pages::internal_txs_page(&stats, &page)
+}
+
 async fn tx_detail(
     State(state): State<WebState>,
     Path(hash_str): Path<String>,
@@ -155,23 +233,80 @@ async fn tx_detail(
     let Ok(hash) = hash_str.parse::<H256>() else {
         return (StatusCode::NOT_FOUND, pages::not_found_page(&stats, &hash_str)).into_response();
     };
-    let tx = fetch_tx_on_demand(&state.client, state.store.as_ref(), hash)
+    let tx_opt = fetch_tx_on_demand(&state.client, state.store.as_ref(), hash)
         .await
         .ok()
         .flatten();
-    let Some(tx) = tx else {
+    let Some(mut tx) = tx_opt else {
         return (StatusCode::NOT_FOUND, pages::not_found_page(&stats, &hash_str)).into_response();
     };
+
+    // Enrich unknown 4-byte method & event names live via OpenChain
+    enrich_tx_signatures(&mut tx).await;
+    for log in &mut tx.logs {
+        if log.decoded_name.is_none()
+            && let Some(t0) = log.topics.first()
+            && let Some(sig) = lookup_event_signature(&t0.to_hex()).await
+        {
+            log.decoded_name = Some(sig);
+        }
+    }
+
+    // Decode calldata using verified Sourcify ABI first, falling back to OpenChain signature
+    let mut decoded_input = None;
+    if tx.input.len() >= 4 {
+        if let Some(to_addr) = tx.to
+            && let Some(c) = state.store.get_contract(to_addr).await.ok().flatten()
+        {
+            decoded_input = decode_calldata_with_abi(&tx.input, &c.abi_json);
+        }
+        if decoded_input.is_none()
+            && let Some(sel) = tx.method_selector
+            && let Some(sig) = lookup_function_signature(sel).await
+        {
+            decoded_input = decode_calldata_with_signature(&tx.input, &sig);
+        }
+    }
+
     let tab = q.tab.as_deref().unwrap_or("overview");
-    let (trace, trace_err) = if tab == "traces" {
+    let mut internal_txs = state
+        .store
+        .list_internal_txs(Some(hash), None, 1, 100)
+        .await
+        .map(|p| p.items)
+        .unwrap_or_default();
+
+    let (trace, trace_err) = if tab == "traces" || (tab == "internaltx" && internal_txs.is_empty()) {
         match state.client.debug_trace_transaction(hash).await {
-            Ok(t) => (Some(t), None),
-            Err(e) => (None, Some(format!("ethrex debug_traceTransaction error: {e}"))),
+            Ok(t) => {
+                if internal_txs.is_empty() {
+                    let flat = flatten_call_trace(&t, tx.block_number, tx.hash, tx.timestamp);
+                    if !flat.is_empty() {
+                        let _ = state.store.insert_internal_txs(flat.clone()).await;
+                        internal_txs = flat;
+                    }
+                }
+                (Some(t), None)
+            }
+            Err(e) => (
+                None,
+                Some(format!("ethrex debug_traceTransaction unavailable: {e}")),
+            ),
         }
     } else {
         (None, None)
     };
-    pages::tx_detail_page(&stats, &tx, tab, trace.as_ref(), trace_err.as_deref()).into_response()
+
+    pages::tx_detail_page(
+        &stats,
+        &tx,
+        tab,
+        decoded_input.as_ref(),
+        &internal_txs,
+        trace.as_ref(),
+        trace_err.as_deref(),
+    )
+    .into_response()
 }
 
 async fn address_detail(
@@ -183,21 +318,32 @@ async fn address_detail(
     let Ok(addr) = addr_str.parse::<Address>() else {
         return (StatusCode::NOT_FOUND, pages::not_found_page(&stats, &addr_str)).into_response();
     };
-    let (balance_res, nonce_res, code_res) = tokio::join!(
+    let (balance_res, nonce_res, code_res, ens_name) = tokio::join!(
         state.client.get_balance(addr),
         state.client.get_transaction_count(addr),
         state.client.get_code(addr),
+        state.ens.reverse_resolve(&state.client, addr),
     );
     let balance = balance_res.unwrap_or(0);
     let nonce = nonce_res.unwrap_or(0);
     let code = code_res.unwrap_or_default();
     let is_contract = !code.is_empty();
 
-    let contract = state.store.get_contract(addr).await.ok().flatten();
+    let (contract, proxy_impl_contract) = if is_contract {
+        resolve_contract_with_proxy(&state, stats.chain_id, addr, &code).await
+    } else {
+        (None, None)
+    };
+
     let page_num = q.p.unwrap_or(1);
     let txs = state
         .store
         .list_txs(None, Some(addr), page_num, 25)
+        .await
+        .unwrap();
+    let internal_txs = state
+        .store
+        .list_internal_txs(None, Some(addr), page_num, 25)
         .await
         .unwrap();
     let transfers = state
@@ -210,12 +356,15 @@ async fn address_detail(
     pages::address_page(
         &stats,
         addr,
+        ens_name.as_deref(),
         balance,
         nonce,
         is_contract,
         code.len(),
         contract.as_ref(),
+        proxy_impl_contract.as_ref(),
         &txs,
+        &internal_txs,
         &transfers,
         tab,
     )
@@ -236,7 +385,8 @@ async fn export_address_csv(
         .await
         .map(|p| p.items)
         .unwrap_or_default();
-    let mut csv = String::from("Txhash,Blockno,DateTime_UTC,From,To,Value_ETH,TxnFee_ETH,Method,Status\n");
+    let mut csv =
+        String::from("Txhash,Blockno,DateTime_UTC,From,To,Value_ETH,TxnFee_ETH,Method,Status\n");
     for t in txs {
         csv.push_str(&format!(
             "{},{},{},{},{},{},{},{},{}\n",
@@ -253,7 +403,10 @@ async fn export_address_csv(
     }
     (
         [
-            (header::CONTENT_TYPE, HeaderValue::from_static("text/csv; charset=utf-8")),
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/csv; charset=utf-8"),
+            ),
             (
                 header::CONTENT_DISPOSITION,
                 HeaderValue::from_str(&format!("attachment; filename=\"{}.csv\"", addr.to_checksum()))
@@ -275,13 +428,35 @@ async fn token_detail(
         return (StatusCode::NOT_FOUND, pages::not_found_page(&stats, &addr_str)).into_response();
     };
     let holder = q.a.as_deref().and_then(|s| s.parse::<Address>().ok());
-    let info = state.store.get_token_info(addr).await.ok().flatten();
+    let info = enrich_token_metadata(&state.client, state.store.as_ref(), addr).await;
+    let holder_balance = if let Some(h) = holder {
+        fetch_erc20_balance(&state.client, addr, h).await
+    } else {
+        None
+    };
     let transfers = state
         .store
         .list_token_transfers(Some(addr), holder, q.p.unwrap_or(1), 25)
         .await
         .unwrap();
-    pages::token_page(&stats, addr, info.as_ref(), holder, &transfers).into_response()
+    let holders = state
+        .store
+        .list_token_holders(addr, 50)
+        .await
+        .unwrap_or_default();
+    let tab = q.tab.as_deref().unwrap_or("transfers");
+
+    pages::token_page(
+        &stats,
+        addr,
+        info.as_ref(),
+        holder,
+        holder_balance.as_deref(),
+        &transfers,
+        &holders,
+        tab,
+    )
+    .into_response()
 }
 
 async fn tokens_list(State(state): State<WebState>) -> HtmlPage {
@@ -335,7 +510,10 @@ struct SearchParams {
     q: Option<String>,
 }
 
-async fn search_redirect(State(state): State<WebState>, Query(params): Query<SearchParams>) -> Response {
+async fn search_redirect(
+    State(state): State<WebState>,
+    Query(params): Query<SearchParams>,
+) -> Response {
     let raw = params.q.unwrap_or_default();
     let q = raw.trim();
     if q.is_empty() {
@@ -348,10 +526,23 @@ async fn search_redirect(State(state): State<WebState>, Query(params): Query<Sea
         return Redirect::to(&format!("/address/{}", addr.to_checksum())).into_response();
     }
     if let Ok(hash) = q.parse::<H256>() {
-        if state.store.get_block_by_hash(hash).await.ok().flatten().is_some() {
+        if state
+            .store
+            .get_block_by_hash(hash)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+        {
             return Redirect::to(&format!("/block/{}", hash.to_hex())).into_response();
         }
         return Redirect::to(&format!("/tx/{}", hash.to_hex())).into_response();
+    }
+    // Live on-chain ENS resolution (e.g. vitalik.eth)
+    if q.ends_with(".eth")
+        && let Some(addr) = state.ens.resolve_name(&state.client, q).await
+    {
+        return Redirect::to(&format!("/address/{}", addr.to_checksum())).into_response();
     }
     let upper = q.to_uppercase();
     let known = [

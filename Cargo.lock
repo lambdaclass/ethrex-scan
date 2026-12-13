@@ -421,6 +421,7 @@ dependencies = [
  "ethrex-scan-indexer",
  "ethrex-scan-primitives",
  "ethrex-scan-storage",
+ "ethrex-scan-verifier",
  "ethrex-scan-web",
  "tokio",
  "tower-http",
@@ -434,9 +435,11 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "ethrex-scan-client",
+ "ethrex-scan-decoder",
  "ethrex-scan-indexer",
  "ethrex-scan-primitives",
  "ethrex-scan-storage",
+ "ethrex-scan-verifier",
  "futures",
  "hex",
  "serde",
@@ -465,6 +468,11 @@ version = "0.1.0"
 dependencies = [
  "ethrex-scan-primitives",
  "hex",
+ "parking_lot",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tiny-keccak",
 ]
 
 [[package]]
@@ -477,6 +485,10 @@ dependencies = [
  "ethrex-scan-primitives",
  "ethrex-scan-storage",
  "futures",
+ "hex",
+ "reqwest",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
 ]
@@ -508,6 +520,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "ethrex-scan-verifier"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ethrex-scan-client",
+ "ethrex-scan-decoder",
+ "ethrex-scan-primitives",
+ "hex",
+ "parking_lot",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tiny-keccak",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "ethrex-scan-web"
 version = "0.1.0"
 dependencies = [
@@ -517,9 +547,11 @@ dependencies = [
  "ethrex-scan-indexer",
  "ethrex-scan-primitives",
  "ethrex-scan-storage",
+ "ethrex-scan-verifier",
  "hex",
  "maud",
  "serde",
+ "serde_json",
  "tokio",
 ]
 
