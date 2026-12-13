@@ -1,5 +1,7 @@
 use ethrex_scan_client::EthrexClient;
 use ethrex_scan_primitives::Address;
+use serde_json::Value;
+use std::collections::HashSet;
 
 /// EIP-1967 standard implementation slot:
 /// bytes32(uint256(keccak256('eip1967.proxy.implementation')) - 1)
@@ -20,9 +22,18 @@ const SLOT_OZ_LEGACY_IMPL: &str =
 pub struct ProxyDetection {
     pub proxy_type: String,
     pub implementation: Address,
+    /// Additional facet addresses for EIP-2535 Diamond proxies.
+    pub facets: Vec<Address>,
 }
 
-/// Detects standard EVM proxy patterns (EIP-1167, EIP-1967, Beacon, OZ Legacy).
+/// Detects standard EVM proxy patterns:
+/// - EIP-1167 Minimal Proxy Clones (zero RPC)
+/// - EIP-1967 Transparent / UUPS Proxies
+/// - EIP-1967 Beacon Proxies
+/// - OpenZeppelin Legacy Proxies (e.g. USDC)
+/// - Gnosis Safe Proxies (`masterCopy()`)
+/// - EIP-2535 Diamond Proxies (`facetAddresses()`)
+/// - Generic `implementation()` getter proxies
 pub async fn detect_proxy(
     client: &EthrexClient,
     address: Address,
@@ -33,6 +44,7 @@ pub async fn detect_proxy(
         return Some(ProxyDetection {
             proxy_type: "EIP-1167 Minimal Proxy".to_string(),
             implementation: impl_addr,
+            facets: Vec::new(),
         });
     }
 
@@ -43,6 +55,7 @@ pub async fn detect_proxy(
             return Some(ProxyDetection {
                 proxy_type: "EIP-1967 Proxy".to_string(),
                 implementation: addr,
+                facets: Vec::new(),
             });
         }
     }
@@ -59,6 +72,7 @@ pub async fn detect_proxy(
             return Some(ProxyDetection {
                 proxy_type: "EIP-1967 Beacon Proxy".to_string(),
                 implementation: impl_addr,
+                facets: Vec::new(),
             });
         }
     }
@@ -70,8 +84,51 @@ pub async fn detect_proxy(
             return Some(ProxyDetection {
                 proxy_type: "OpenZeppelin Legacy Proxy".to_string(),
                 implementation: addr,
+                facets: Vec::new(),
             });
         }
+    }
+
+    // 5. Gnosis Safe Proxy (`masterCopy()` -> 0xa619486e)
+    if let Ok(ret) = client.eth_call(address, &[0xa6, 0x19, 0x48, 0x6e]).await
+        && ret.len() >= 32
+        && ret[..12].iter().all(|&b| b == 0)
+        && let Ok(master) = Address::from_slice(&ret[12..32])
+        && !master.is_zero()
+        && master != address
+    {
+        return Some(ProxyDetection {
+            proxy_type: "Safe Proxy (masterCopy)".to_string(),
+            implementation: master,
+            facets: Vec::new(),
+        });
+    }
+
+    // 6. EIP-2535 Diamond Proxy (`facetAddresses()` -> 0x52ef6b2c)
+    if let Ok(ret) = client.eth_call(address, &[0x52, 0xef, 0x6b, 0x2c]).await {
+        let facets = decode_abi_address_array(&ret);
+        if let Some(&first) = facets.first() {
+            return Some(ProxyDetection {
+                proxy_type: format!("EIP-2535 Diamond ({} facets)", facets.len()),
+                implementation: first,
+                facets,
+            });
+        }
+    }
+
+    // 7. Generic `implementation()` getter (0x5c60da1b)
+    if let Ok(ret) = client.eth_call(address, &[0x5c, 0x60, 0xda, 0x1b]).await
+        && ret.len() == 32
+        && ret[..12].iter().all(|&b| b == 0)
+        && let Ok(impl_addr) = Address::from_slice(&ret[12..32])
+        && !impl_addr.is_zero()
+        && impl_addr != address
+    {
+        return Some(ProxyDetection {
+            proxy_type: "Custom Proxy".to_string(),
+            implementation: impl_addr,
+            facets: Vec::new(),
+        });
     }
 
     None
@@ -89,6 +146,57 @@ fn parse_eip1167(code: &[u8]) -> Option<Address> {
     None
 }
 
+/// Decodes ABI-encoded `address[]` returned by EIP-2535 `facetAddresses()`.
+pub fn decode_abi_address_array(data: &[u8]) -> Vec<Address> {
+    if data.len() < 64 {
+        return Vec::new();
+    }
+    let mut offset_bytes = [0u8; 8];
+    offset_bytes.copy_from_slice(&data[24..32]);
+    let offset = u64::from_be_bytes(offset_bytes) as usize;
+    if offset + 32 > data.len() {
+        return Vec::new();
+    }
+    let mut len_bytes = [0u8; 8];
+    len_bytes.copy_from_slice(&data[offset + 24..offset + 32]);
+    let len = (u64::from_be_bytes(len_bytes) as usize).min(64);
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let start = offset + 32 + i * 32;
+        if start + 32 > data.len() {
+            break;
+        }
+        if data[start..start + 12].iter().all(|&b| b == 0)
+            && let Ok(addr) = Address::from_slice(&data[start + 12..start + 32])
+            && !addr.is_zero()
+        {
+            out.push(addr);
+        }
+    }
+    out
+}
+
+/// Merges multiple JSON ABI arrays (e.g. EIP-2535 Diamond facets) into a single deduplicated ABI JSON.
+pub fn merge_abi_jsons(abis: &[String]) -> String {
+    let mut merged = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in abis {
+        if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw) {
+            for item in items {
+                let key = format!(
+                    "{}:{}",
+                    item.get("type").and_then(|v| v.as_str()).unwrap_or(""),
+                    item.get("name").and_then(|v| v.as_str()).unwrap_or("")
+                );
+                if key == ":" || seen.insert(key) {
+                    merged.push(item);
+                }
+            }
+        }
+    }
+    serde_json::to_string(&merged).unwrap_or_else(|_| "[]".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,5 +212,30 @@ mod tests {
             impl_addr.to_checksum(),
             "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
         );
+    }
+
+    #[test]
+    fn decodes_eip2535_diamond_facet_addresses_and_merges_abis() {
+        let mut encoded = vec![0u8; 32 * 4];
+        encoded[31] = 32; // offset
+        encoded[63] = 2; // length = 2
+        let a1: Address = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
+            .parse()
+            .unwrap();
+        let a2: Address = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
+            .parse()
+            .unwrap();
+        encoded[64 + 12..96].copy_from_slice(&a1.0);
+        encoded[96 + 12..128].copy_from_slice(&a2.0);
+
+        let facets = decode_abi_address_array(&encoded);
+        assert_eq!(facets, vec![a1, a2]);
+
+        let merged = merge_abi_jsons(&[
+            r#"[{"type":"function","name":"facetA","inputs":[],"outputs":[]}]"#.to_string(),
+            r#"[{"type":"function","name":"facetA","inputs":[],"outputs":[]},{"type":"function","name":"facetB","inputs":[],"outputs":[]}]"#.to_string(),
+        ]);
+        let arr: Vec<Value> = serde_json::from_str(&merged).unwrap();
+        assert_eq!(arr.len(), 2);
     }
 }

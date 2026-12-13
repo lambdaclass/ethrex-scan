@@ -291,6 +291,18 @@ impl ExplorerStore for HybridStore {
         Ok(None)
     }
 
+    async fn find_contract_by_code_hash(&self, code_hash: H256) -> Result<Option<ContractInfo>> {
+        if let Some(c) = self.hot.find_contract_by_code_hash(code_hash).await? {
+            return Ok(Some(c));
+        }
+        if let Some(pg) = &self.postgres
+            && let Ok(Some(c)) = pg.find_contract_by_code_hash(code_hash).await
+        {
+            return Ok(Some(c));
+        }
+        Ok(None)
+    }
+
     async fn upsert_contract(&self, info: ContractInfo) -> Result<()> {
         if let Some(pg) = &self.postgres
             && let Err(e) = pg.upsert_contract(&info).await

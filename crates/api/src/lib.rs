@@ -14,7 +14,10 @@ use ethrex_scan_primitives::{
     Address, ContractInfo, H256, LiveEvent, TokenStandard, WEI_PER_GWEI, parse_hex_u128,
 };
 use ethrex_scan_storage::ExplorerStore;
-use ethrex_scan_verifier::{SourcifyClient, VerificationJob, VerificationStatus, detect_proxy};
+use ethrex_scan_verifier::{
+    SolcVerifyRequest, SourcifyClient, VerificationJob, VerificationStatus,
+    compute_normalized_code_hash, detect_proxy, verify_with_solc,
+};
 use futures::stream::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -127,24 +130,44 @@ async fn resolve_verified_contract(state: &ApiState, addr: Address) -> Option<Co
     if let Ok(Some(c)) = state.store.get_contract(addr).await {
         return Some(c);
     }
+    let code = state.client.get_code(addr).await.unwrap_or_default();
+    let code_hash = if !code.is_empty() {
+        Some(compute_normalized_code_hash(&code))
+    } else {
+        None
+    };
+
     let chain_id = state
         .store
         .get_stats()
         .await
         .map(|s| s.chain_id)
         .unwrap_or(1);
-    let mut info = state
-        .sourcify
-        .fetch_verified_contract(chain_id, addr)
-        .await?;
-    if let Ok(code) = state.client.get_code(addr).await
-        && let Some(proxy) = detect_proxy(&state.client, addr, &code).await
-    {
-        info.proxy_type = Some(proxy.proxy_type);
-        info.proxy_implementation = Some(proxy.implementation);
+
+    if let Some(mut info) = state.sourcify.fetch_verified_contract(chain_id, addr).await {
+        info.code_hash = code_hash;
+        if let Some(proxy) = detect_proxy(&state.client, addr, &code).await {
+            info.proxy_type = Some(proxy.proxy_type);
+            info.proxy_implementation = Some(proxy.implementation);
+        }
+        let _ = state.store.upsert_contract(info.clone()).await;
+        return Some(info);
     }
-    let _ = state.store.upsert_contract(info.clone()).await;
-    Some(info)
+
+    // Similar Contracts matching via normalized bytecode hash
+    if let Some(ch) = code_hash
+        && let Ok(Some(mut similar)) = state.store.find_contract_by_code_hash(ch).await
+    {
+        similar.address = addr;
+        similar.match_type = "similar_match".to_string();
+        if let Some(proxy) = detect_proxy(&state.client, addr, &code).await {
+            similar.proxy_type = Some(proxy.proxy_type);
+            similar.proxy_implementation = Some(proxy.implementation);
+        }
+        return Some(similar);
+    }
+
+    None
 }
 
 async fn etherscan_compat_post(
@@ -175,11 +198,23 @@ async fn etherscan_compat_post(
             .get("contractname")
             .cloned()
             .unwrap_or_else(|| "VerifiedContract".to_string());
+        let code_format = form
+            .get("codeformat")
+            .cloned()
+            .unwrap_or_else(|| "solidity-single-file".to_string());
         let compiler_version = form
             .get("compilerversion")
             .cloned()
             .unwrap_or_else(|| "solc".to_string());
-        let abi_json = form.get("abi").cloned().unwrap_or_else(|| "[]".to_string());
+        let optimizer_enabled = form
+            .get("optimizationUsed")
+            .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let optimizer_runs = form.get("runs").and_then(|s| s.parse().ok()).unwrap_or(200);
+        let evm_version = form
+            .get("evmversion")
+            .cloned()
+            .filter(|s| !s.trim().is_empty());
 
         let guid = format!("ethrex-verify-{}", addr.to_hex_lower());
         let code = state.client.get_code(addr).await.unwrap_or_default();
@@ -192,37 +227,80 @@ async fn etherscan_compat_post(
             return err_resp("Unable to locate ContractCode at address");
         }
 
-        // First check if Sourcify already verified this contract; otherwise store submitted source
         let chain_id = state
             .store
             .get_stats()
             .await
             .map(|s| s.chain_id)
             .unwrap_or(1);
-        let contract_info =
-            if let Some(sf) = state.sourcify.fetch_verified_contract(chain_id, addr).await {
-                sf
-            } else {
-                ContractInfo {
-                    address: addr,
-                    name: contract_name,
-                    compiler_version,
-                    evm_version: form.get("evmversion").cloned(),
-                    optimizer_enabled: form
-                        .get("optimizationUsed")
-                        .map(|s| s == "1")
-                        .unwrap_or(false),
-                    optimizer_runs: form.get("runs").and_then(|s| s.parse().ok()).unwrap_or(200),
-                    abi_json,
-                    source_code,
-                    source_files: Vec::new(),
-                    match_type: "submitted".to_string(),
-                    verified: true,
-                    proxy_type: None,
-                    proxy_implementation: None,
-                }
+
+        // 1. Run real local solc compilation & bytecode verification when sourceCode is supplied
+        let mut contract_info = if !source_code.trim().is_empty() {
+            let req = SolcVerifyRequest {
+                address: addr,
+                source_code: source_code.clone(),
+                contract_name: contract_name.clone(),
+                code_format,
+                compiler_version: compiler_version.clone(),
+                optimizer_enabled,
+                optimizer_runs,
+                evm_version: evm_version.clone(),
             };
-        let _ = state.store.upsert_contract(contract_info).await;
+            match verify_with_solc(&req, &code).await {
+                Ok(verified) => Some(verified),
+                Err(err) => {
+                    let msg = err.to_string();
+                    // If solc binary is missing on host, fall back to Sourcify v2 before failing
+                    if msg.contains("local solc binary") {
+                        if let Some(mut sf) =
+                            state.sourcify.fetch_verified_contract(chain_id, addr).await
+                        {
+                            sf.code_hash = Some(compute_normalized_code_hash(&code));
+                            Some(sf)
+                        } else {
+                            state.sourcify.record_job(VerificationJob {
+                                guid: guid.clone(),
+                                address: addr,
+                                status: VerificationStatus::Fail(msg.clone()),
+                            });
+                            return err_resp(&msg);
+                        }
+                    } else {
+                        state.sourcify.record_job(VerificationJob {
+                            guid: guid.clone(),
+                            address: addr,
+                            status: VerificationStatus::Fail(msg.clone()),
+                        });
+                        return err_resp(&msg);
+                    }
+                }
+            }
+        } else {
+            state
+                .sourcify
+                .fetch_verified_contract(chain_id, addr)
+                .await
+                .map(|mut sf| {
+                    sf.code_hash = Some(compute_normalized_code_hash(&code));
+                    sf
+                })
+        };
+
+        let Some(mut info) = contract_info.take() else {
+            let msg = "Missing sourceCode and contract not found in Sourcify v2";
+            state.sourcify.record_job(VerificationJob {
+                guid: guid.clone(),
+                address: addr,
+                status: VerificationStatus::Fail(msg.into()),
+            });
+            return err_resp(msg);
+        };
+
+        if let Some(proxy) = detect_proxy(&state.client, addr, &code).await {
+            info.proxy_type = Some(proxy.proxy_type);
+            info.proxy_implementation = Some(proxy.implementation);
+        }
+        let _ = state.store.upsert_contract(info).await;
         state.sourcify.record_job(VerificationJob {
             guid: guid.clone(),
             address: addr,

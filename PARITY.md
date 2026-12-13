@@ -20,9 +20,9 @@ Status legend:
 
 ### 2. Smart Contract Verification & Full Contract Tab
 - [x] **Sourcify v2 / Verifier Alliance** live verification & multi-file source/ABI sync (hundreds of thousands of verified Mainnet contracts on Day 1)
-- [~] `POST /v2/api?module=contract&action=verifysourcecode` & `checkverifystatus` (Sourcify + submission store; sandboxed local `solc`/`vyper` container compilation next)
-- [x] Automatic **Proxy Detection**: EIP-1967 (implementation & beacon), EIP-1167 minimal clones, OpenZeppelin Legacy (USDC)
-- [x] Multi-file source code viewer, compiler settings, match badge, proxy implementation banner, and full ABI JSON
+- [x] `POST /v2/api?module=contract&action=verifysourcecode` & `checkverifystatus` (real local `solc --standard-json` compilation, CBOR metadata stripping, immutable masking, exact/partial bytecode matching + Sourcify v2 fallback)
+- [x] Automatic **Proxy Detection**: EIP-1167 minimal clones, EIP-1967 (implementation & beacon), OpenZeppelin Legacy (USDC), Gnosis Safe (`masterCopy()`), EIP-2535 Diamond (`facetAddresses()` + multi-facet ABI merging), and generic `implementation()`
+- [x] Multi-file **syntax-highlighted** source code viewer with line numbers, compiler settings, match badge (`exact_match`, `partial_match`, `similar_match`), **Similar Contracts** `code_hash` auto-matching, proxy implementation banner, and full ABI JSON
 - [x] Interactive **`Read Contract`** & **`Read as Proxy`** (`eth_call` form UI against `ethrex`)
 - [x] Interactive **`Write Contract`** & **`Write as Proxy`** (browser wallet connect: Rabby, MetaMask)
 

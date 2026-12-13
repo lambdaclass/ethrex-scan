@@ -82,6 +82,9 @@ pub trait ExplorerStore: Send + Sync {
     async fn list_tokens(&self, limit: usize) -> Result<Vec<TokenInfo>>;
 
     async fn get_contract(&self, address: Address) -> Result<Option<ContractInfo>>;
+    async fn find_contract_by_code_hash(&self, _code_hash: H256) -> Result<Option<ContractInfo>> {
+        Ok(None)
+    }
     async fn upsert_contract(&self, info: ContractInfo) -> Result<()>;
     async fn list_verified_contracts(&self, limit: usize) -> Result<Vec<ContractInfo>>;
 

@@ -151,6 +151,7 @@ impl SourcifyClient {
 
         Some(ContractInfo {
             address,
+            code_hash: None,
             name,
             compiler_version,
             evm_version,
@@ -234,6 +235,7 @@ impl SourcifyClient {
 
         Some(ContractInfo {
             address,
+            code_hash: None,
             name,
             compiler_version,
             evm_version,

@@ -241,12 +241,29 @@ impl PostgresStore {
 
     pub async fn get_contract(&self, address: Address) -> Result<Option<ContractInfo>> {
         let row = sqlx::query(
-            "SELECT address, match_type, contract_name, compiler_version, evm_version,
+            "SELECT address, code_hash, match_type, contract_name, compiler_version, evm_version,
                     optimizer_enabled, optimizer_runs, abi::text AS abi_text, source_code,
                     source_files::text AS source_files_text, proxy_type, implementation_addr
              FROM verified_contracts WHERE address = $1",
         )
         .bind(address.0.as_slice())
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.map(row_to_contract))
+    }
+
+    pub async fn find_contract_by_code_hash(
+        &self,
+        code_hash: H256,
+    ) -> Result<Option<ContractInfo>> {
+        let row = sqlx::query(
+            "SELECT address, code_hash, match_type, contract_name, compiler_version, evm_version,
+                    optimizer_enabled, optimizer_runs, abi::text AS abi_text, source_code,
+                    source_files::text AS source_files_text, proxy_type, implementation_addr
+             FROM verified_contracts WHERE code_hash = $1 LIMIT 1",
+        )
+        .bind(code_hash.0.as_slice())
         .fetch_optional(&self.pool)
         .await?;
 
@@ -259,14 +276,20 @@ impl PostgresStore {
         let files_val =
             serde_json::to_value(&info.source_files).unwrap_or_else(|_| serde_json::json!([]));
         let impl_bytes: Option<&[u8]> = info.proxy_implementation.as_ref().map(|a| a.0.as_slice());
+        let code_hash_bytes: &[u8] = info
+            .code_hash
+            .as_ref()
+            .map(|h| h.0.as_slice())
+            .unwrap_or(&[]);
 
         sqlx::query(
             "INSERT INTO verified_contracts (
-                address, match_type, contract_name, compiler_version, evm_version,
+                address, code_hash, match_type, contract_name, compiler_version, evm_version,
                 optimizer_enabled, optimizer_runs, abi, source_code, source_files,
                 proxy_type, implementation_addr, verified_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())
              ON CONFLICT (address) DO UPDATE SET
+                code_hash = CASE WHEN octet_length(EXCLUDED.code_hash) = 32 THEN EXCLUDED.code_hash ELSE verified_contracts.code_hash END,
                 match_type = EXCLUDED.match_type,
                 contract_name = EXCLUDED.contract_name,
                 compiler_version = EXCLUDED.compiler_version,
@@ -281,6 +304,7 @@ impl PostgresStore {
                 verified_at = NOW()",
         )
         .bind(info.address.0.as_slice())
+        .bind(code_hash_bytes)
         .bind(&info.match_type)
         .bind(&info.name)
         .bind(&info.compiler_version)
@@ -299,7 +323,7 @@ impl PostgresStore {
 
     pub async fn list_verified_contracts(&self, limit: usize) -> Result<Vec<ContractInfo>> {
         let rows = sqlx::query(
-            "SELECT address, match_type, contract_name, compiler_version, evm_version,
+            "SELECT address, code_hash, match_type, contract_name, compiler_version, evm_version,
                     optimizer_enabled, optimizer_runs, abi::text AS abi_text, source_code,
                     source_files::text AS source_files_text, proxy_type, implementation_addr
              FROM verified_contracts ORDER BY verified_at DESC LIMIT $1",
@@ -377,6 +401,8 @@ fn row_to_label(r: sqlx::postgres::PgRow) -> AddressLabelRecord {
 fn row_to_contract(r: sqlx::postgres::PgRow) -> ContractInfo {
     let addr_bytes: Vec<u8> = r.get("address");
     let address = Address::from_slice(&addr_bytes).unwrap_or(Address::ZERO);
+    let ch_bytes: Vec<u8> = r.get("code_hash");
+    let code_hash = H256::from_slice(&ch_bytes).ok();
     let impl_bytes: Option<Vec<u8>> = r.get("implementation_addr");
     let proxy_implementation = impl_bytes.and_then(|b| Address::from_slice(&b).ok());
     let files_text: String = r.get("source_files_text");
@@ -385,6 +411,7 @@ fn row_to_contract(r: sqlx::postgres::PgRow) -> ContractInfo {
 
     ContractInfo {
         address,
+        code_hash,
         name: r.get("contract_name"),
         compiler_version: r.get("compiler_version"),
         evm_version: r.get("evm_version"),

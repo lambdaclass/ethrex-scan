@@ -1094,6 +1094,31 @@ table.data-table tr:hover td { background: var(--bg-hover); }
   font-size: 0.76rem;
 }
 
+/* Solidity Syntax Highlighting (Warm Editorial Light + Dark) */
+.code-box-syn { padding: 8px 0; white-space: pre; }
+.code-lines { display: table; width: 100%; font-family: var(--font-mono); font-size: 0.78rem; line-height: 1.55; }
+.code-line { display: table-row; }
+.code-line:hover { background: var(--accent-soft); }
+.code-line .ln {
+  display: table-cell;
+  width: 44px;
+  padding: 0 12px 0 8px;
+  text-align: right;
+  color: var(--text-muted);
+  user-select: none;
+  border-right: 1px solid var(--border-color);
+}
+.code-line .lc { display: table-cell; padding: 0 12px; }
+.syn-kw { color: #b91c1c; font-weight: 600; }
+.syn-ty { color: #0f766e; font-weight: 600; }
+.syn-str { color: #b45309; }
+.syn-num { color: #7c3aed; }
+.syn-cm { color: var(--text-muted); font-style: italic; }
+[data-theme="dark"] .syn-kw { color: #fb923c; }
+[data-theme="dark"] .syn-ty { color: #34d399; }
+[data-theme="dark"] .syn-str { color: #fcd34d; }
+[data-theme="dark"] .syn-num { color: #c4b5fd; }
+
 @media (max-width: 1080px) {
   .bento-strip { grid-template-columns: 1fr 1fr; }
 }
@@ -1339,6 +1364,39 @@ pub const INLINE_JS: &str = r##"
       if (out) out.innerHTML = html;
     } catch(err) {
       if (out) out.innerHTML = '<div class="warning-banner">Simulation request failed: ' + err + '</div>';
+    }
+    return false;
+  };
+
+  window.submitVerifyContract = async function(form) {
+    var out = document.getElementById('verify-output');
+    if (out) out.innerHTML = '<p class="muted small">Compiling with solc and verifying bytecode against ethrex...</p>';
+    try {
+      var body = new URLSearchParams();
+      body.set('module', 'contract');
+      body.set('action', 'verifysourcecode');
+      body.set('contractaddress', form.contractaddress.value.trim());
+      body.set('contractname', form.contractname.value.trim());
+      body.set('codeformat', form.codeformat.value);
+      body.set('optimizationUsed', form.optimizationUsed.value);
+      body.set('runs', form.runs.value || '200');
+      body.set('evmversion', form.evmversion.value.trim());
+      body.set('sourceCode', form.sourceCode.value);
+      var res = await fetch('/v2/api', {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: body.toString()
+      });
+      var d = await res.json();
+      if (d.status === '1') {
+        var addr = form.contractaddress.value.trim();
+        out.innerHTML = '<div class="action-banner"><strong>✓ Verified!</strong> GUID: <code>' + d.result +
+          '</code> — <a href="/address/' + addr + '?tab=code">View Verified Contract →</a></div>';
+      } else {
+        out.innerHTML = '<div class="warning-banner">Verification failed: ' + d.result + '</div>';
+      }
+    } catch(err) {
+      out.innerHTML = '<div class="warning-banner">Request error: ' + err + '</div>';
     }
     return false;
   };

@@ -1,3 +1,4 @@
+pub mod highlight;
 pub mod layout;
 pub mod pages;
 pub mod style;
@@ -21,7 +22,9 @@ use ethrex_scan_indexer::{
 };
 use ethrex_scan_primitives::{Address, ContractInfo, H256, format_eth, format_utc};
 use ethrex_scan_storage::ExplorerStore;
-use ethrex_scan_verifier::{EnsResolver, SourcifyClient, detect_proxy};
+use ethrex_scan_verifier::{
+    EnsResolver, SourcifyClient, compute_normalized_code_hash, detect_proxy, merge_abi_jsons,
+};
 use layout::HtmlPage;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -68,11 +71,28 @@ async fn resolve_contract_with_proxy(
     addr: Address,
     bytecode: &[u8],
 ) -> (Option<ContractInfo>, Option<ContractInfo>) {
+    let code_hash = if !bytecode.is_empty() {
+        Some(compute_normalized_code_hash(bytecode))
+    } else {
+        None
+    };
+
+    let mut is_similar = false;
     let mut contract = state.store.get_contract(addr).await.ok().flatten();
     if contract.is_none()
-        && let Some(sf) = state.sourcify.fetch_verified_contract(chain_id, addr).await
+        && let Some(mut sf) = state.sourcify.fetch_verified_contract(chain_id, addr).await
     {
+        sf.code_hash = code_hash;
         contract = Some(sf);
+    }
+    if contract.is_none()
+        && let Some(ch) = code_hash
+        && let Ok(Some(mut sim)) = state.store.find_contract_by_code_hash(ch).await
+    {
+        sim.address = addr;
+        sim.match_type = "similar_match".to_string();
+        is_similar = true;
+        contract = Some(sim);
     }
 
     let proxy = detect_proxy(&state.client, addr, bytecode).await;
@@ -82,7 +102,7 @@ async fn resolve_contract_with_proxy(
         c.proxy_type = Some(p.proxy_type.clone());
         c.proxy_implementation = Some(p.implementation);
     }
-    if let Some(c) = &contract {
+    if !is_similar && let Some(c) = &contract {
         let _ = state.store.upsert_contract(c.clone()).await;
     }
 
@@ -91,7 +111,36 @@ async fn resolve_contract_with_proxy(
         .and_then(|c| c.proxy_implementation)
         .or_else(|| proxy.as_ref().map(|p| p.implementation));
 
-    let proxy_impl_contract = if let Some(ia) = impl_addr {
+    // EIP-2535 Diamond multi-facet ABI merging
+    let proxy_impl_contract = if let Some(p) = &proxy
+        && p.facets.len() > 1
+    {
+        let mut facet_abis = Vec::new();
+        let mut primary_facet: Option<ContractInfo> = None;
+        for &facet in p.facets.iter().take(12) {
+            let mut fc = state.store.get_contract(facet).await.ok().flatten();
+            if fc.is_none()
+                && let Some(sf) = state
+                    .sourcify
+                    .fetch_verified_contract(chain_id, facet)
+                    .await
+            {
+                let _ = state.store.upsert_contract(sf.clone()).await;
+                fc = Some(sf);
+            }
+            if let Some(info) = fc {
+                facet_abis.push(info.abi_json.clone());
+                if primary_facet.is_none() {
+                    primary_facet = Some(info);
+                }
+            }
+        }
+        primary_facet.map(|mut pf| {
+            pf.abi_json = merge_abi_jsons(&facet_abis);
+            pf.name = format!("Diamond ({} verified facets)", facet_abis.len());
+            pf
+        })
+    } else if let Some(ia) = impl_addr {
         let mut impl_c = state.store.get_contract(ia).await.ok().flatten();
         if impl_c.is_none()
             && let Some(sf) = state.sourcify.fetch_verified_contract(chain_id, ia).await

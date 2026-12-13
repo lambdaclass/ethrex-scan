@@ -102,6 +102,7 @@
             pkg-config
             postgresql
             clickhouse
+            solc
             curl
             jq
           ];

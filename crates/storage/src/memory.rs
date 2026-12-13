@@ -490,6 +490,15 @@ impl ExplorerStore for MemoryStore {
         Ok(self.inner.read().contracts.get(&address).cloned())
     }
 
+    async fn find_contract_by_code_hash(&self, code_hash: H256) -> Result<Option<ContractInfo>> {
+        let guard = self.inner.read();
+        Ok(guard
+            .contracts
+            .values()
+            .find(|c| c.verified && c.code_hash == Some(code_hash))
+            .cloned())
+    }
+
     async fn upsert_contract(&self, info: ContractInfo) -> Result<()> {
         self.inner.write().contracts.insert(info.address, info);
         Ok(())

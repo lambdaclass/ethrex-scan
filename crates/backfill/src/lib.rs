@@ -3,7 +3,7 @@ use ethrex_scan_client::EthrexClient;
 use ethrex_scan_indexer::{flatten_call_trace, normalize_block};
 use ethrex_scan_primitives::{Address, AddressLabelRecord, ContractInfo, ContractSourceFile};
 use ethrex_scan_storage::ExplorerStore;
-use ethrex_scan_verifier::{SourcifyClient, detect_proxy};
+use ethrex_scan_verifier::{SourcifyClient, compute_normalized_code_hash, detect_proxy};
 use futures::stream::{self, StreamExt};
 use serde::Deserialize;
 use std::path::Path;
@@ -254,6 +254,7 @@ pub fn parse_contract_jsonl_line(line: &str) -> Result<ContractInfo> {
 
     Ok(ContractInfo {
         address,
+        code_hash: None,
         name: rec.name,
         compiler_version: rec.compiler_version,
         evm_version: rec.evm_version,
@@ -337,6 +338,9 @@ pub async fn import_contracts_from_sourcify(
                     return;
                 };
                 let bytecode = client.get_code(addr).await.unwrap_or_default();
+                if !bytecode.is_empty() {
+                    info.code_hash = Some(compute_normalized_code_hash(&bytecode));
+                }
                 if let Some(proxy) = detect_proxy(&client, addr, &bytecode).await {
                     info.proxy_type = Some(proxy.proxy_type);
                     info.proxy_implementation = Some(proxy.implementation);

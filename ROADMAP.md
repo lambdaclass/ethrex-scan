@@ -69,11 +69,11 @@ We measure competitiveness objectively—not by guesswork:
 
 ### Milestone 3 — Sandboxed Compiler Verification & Bytecode Intelligence (Weeks 5–8)
 *Goal: 100% drop-in `forge verify-contract` and Hardhat verification without external dependencies.*
-- [ ] **Isolated Compiler Sandbox (`deploy/verifier-sandbox`)**: Rootless, network-disabled, CPU/RAM-capped `solc` & `vyper` execution workers supporting `standard-json-input`, multi-file, and flattened Solidity/Vyper
-- [ ] **Exact + Partial Bytecode Matching**: CBOR metadata stripping + immutable reference masking + **Cross-Chain Bytecode DB** for automatic **Similar Contracts** verification (factory clones verified instantly!)
-- [ ] **Extended Proxy Standards**: Diamond Proxies (**EIP-2535** multi-facet ABI merging!), Gnosis Safe master copies, and custom `implementation()` getters
-- [ ] **Syntax-Highlighted Source Viewer & Storage Layout Inspector**: Server-side Rust syntax highlighting (`syntect` / `tree-sitter`) with line numbers, file tree, and decoded constructor arguments
-- [ ] **Real Tooling CI Gate**: Automated `forge verify-contract`, `cast etherscan-source`, and Hardhat verification tests running against our local `ethrex` testnet on every PR
+- [x] **Local `solc --standard-json` Compiler Verifier (`crates/verifier/src/compiler.rs`)**: Supports `solidity-standard-json-input` (including Etherscan `{{...}}` wrapping) and `solidity-single-file`, strict 15s timeout, no filesystem imports, interactive `/verifyContract` UI + Etherscan V2 `verifysourcecode` API
+- [x] **Exact + Partial Bytecode Matching & Similar Contracts**: CBOR metadata stripping (`ipfs`/`bzzr`/`solc`) + Solidity `immutableReferences` masking + normalized Keccak-256 `code_hash` lookup in PostgreSQL so identical factory clones auto-verify as `similar_match`
+- [x] **Extended Proxy Standards**: EIP-1167, EIP-1967 Logic/Beacon, OpenZeppelin Legacy, **Gnosis Safe (`masterCopy()`)**, **EIP-2535 Diamond (`facetAddresses()` + multi-facet ABI merging)**, and custom `implementation()` getters
+- [x] **Syntax-Highlighted Source Viewer**: Zero-dependency server-side Rust Solidity syntax highlighter (`crates/web/src/highlight.rs`) with line numbers and Light/Dark editorial theme
+- [ ] **Multi-Version `solc`/`vyper` Container Pool & Foundry CI Gate**: Rootless container pool for historical `solc` `0.4.x–0.8.x` + Vyper + automated `forge verify-contract` GitHub Actions job
 
 ### Milestone 4 — Embedded `ethrex-levm` Debugger & Simulator (Weeks 9–12)
 *Goal: Deliver Tenderly/Phalcon-grade transaction comprehension for free inside Etherscan's familiar `/tx/{hash}` flow.*

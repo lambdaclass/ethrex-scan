@@ -325,6 +325,8 @@ pub struct ContractSourceFile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContractInfo {
     pub address: Address,
+    #[serde(default)]
+    pub code_hash: Option<H256>,
     pub name: String,
     pub compiler_version: String,
     pub evm_version: Option<String>,

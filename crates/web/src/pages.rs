@@ -1,3 +1,4 @@
+use crate::highlight::highlight_solidity;
 use crate::layout::{
     HtmlPage, address_avatar, help_q, icon_block, icon_bolt, icon_eth, icon_eye, icon_flame,
     icon_search, icon_tx, method_pill_class, page_shell, render_address_link,
@@ -1381,6 +1382,11 @@ fn render_contract_section(
                         " • Optimizer: " (if c.optimizer_enabled { format!("Yes ({} runs)", c.optimizer_runs) } else { "No".to_string() })
                     }
                 }
+                @if c.match_type == "similar_match" {
+                    div class="action-banner" style="margin-bottom:14px;" {
+                        "Similar Match: Runtime bytecode matches a verified contract with identical normalized code hash."
+                    }
+                }
                 @if let Some(impl_addr) = &c.proxy_implementation {
                     div class="action-banner" style="margin-bottom:14px;" {
                         "Detected " (c.proxy_type.as_deref().unwrap_or("Proxy")) " → Implementation: "
@@ -1395,11 +1401,11 @@ fn render_contract_section(
                                     "File " (idx + 1) " of " (c.source_files.len()) ": " (sf.path)
                                 }
                             }
-                            div class="code-box" style="max-height:420px;" { (sf.content) }
+                            div class="code-box code-box-syn" style="max-height:420px;" { (highlight_solidity(&sf.content)) }
                         }
                     }
                 } @else {
-                    div class="code-box" style="max-height:480px;" { (c.source_code) }
+                    div class="code-box code-box-syn" style="max-height:480px;" { (highlight_solidity(&c.source_code)) }
                 }
                 div style="margin-top:18px;" {
                     div class="stat-label" style="margin-bottom:6px;" { "Contract ABI (JSON)" }
@@ -2009,20 +2015,78 @@ pub fn verify_contract_page(stats: &ChainStats, prefill_addr: Option<&str>) -> H
     let body = html! {
         div class="container" {
             div class="page-header" {
-                h1 class="page-title" { "Verify & Publish Contract Source Code" }
+                div {
+                    h1 class="page-title" { "Verify & Publish Contract Source Code" }
+                    p class="muted small" {
+                        "Compiles Solidity locally via sandboxed " code { "solc --standard-json" }
+                        ", strips CBOR metadata, masks immutables, and verifies bytecode directly against ethrex."
+                    }
+                }
             }
-            div class="card card-body" style="max-width:760px;" {
-                p class="muted small" {
-                    "ethrex-scan supports Etherscan V2 compatible verification (`forge verify-contract`) and Sourcify v2 metadata imports."
+            div class="feed-grid" {
+                div class="card card-body" {
+                    form onsubmit="return submitVerifyContract(this)" {
+                        div style="margin-bottom:12px;" {
+                            div class="stat-label" { "Contract Address" }
+                            input name="contractaddress" type="text" class="fn-input" required
+                                value=(prefill_addr.unwrap_or("")) placeholder="0x...";
+                        }
+                        div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px;" {
+                            div {
+                                div class="stat-label" { "Contract Name" }
+                                input name="contractname" type="text" class="fn-input" required
+                                    placeholder="MyToken or src/MyToken.sol:MyToken";
+                            }
+                            div {
+                                div class="stat-label" { "Compiler Format" }
+                                select name="codeformat" class="fn-input" {
+                                    option value="solidity-single-file" { "Solidity (Single File)" }
+                                    option value="solidity-standard-json-input" { "Solidity (Standard JSON Input)" }
+                                }
+                            }
+                        }
+                        div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;margin-bottom:12px;" {
+                            div {
+                                div class="stat-label" { "Optimizer" }
+                                select name="optimizationUsed" class="fn-input" {
+                                    option value="0" { "Disabled" }
+                                    option value="1" { "Enabled" }
+                                }
+                            }
+                            div {
+                                div class="stat-label" { "Optimizer Runs" }
+                                input name="runs" type="number" class="fn-input" value="200";
+                            }
+                            div {
+                                div class="stat-label" { "EVM Version" }
+                                input name="evmversion" type="text" class="fn-input" placeholder="default (paris / shanghai / cancun)";
+                            }
+                        }
+                        div style="margin-bottom:12px;" {
+                            div class="stat-label" { "Solidity Source Code (or Standard JSON Input)" }
+                            textarea name="sourceCode" rows="12" class="fn-input" required
+                                placeholder="// SPDX-License-Identifier: MIT\npragma solidity ^0.8.28;\ncontract Counter { ... }"
+                                style="resize:vertical;font-family:var(--font-mono);font-size:0.78rem;" {}
+                        }
+                        button type="submit" class="fn-btn" { "Compile & Verify Bytecode →" }
+                    }
+                    div id="verify-output" style="margin-top:14px;" {}
                 }
-                div style="margin:14px 0;" {
-                    div class="stat-label" { "Contract Address" }
-                    input type="text" value=(prefill_addr.unwrap_or("")) placeholder="0x..."
-                        style="width:100%;padding:8px 10px;border:1px solid var(--border-strong);border-radius:8px;background:var(--bg-subtle);color:var(--text-primary);";
-                }
-                div class="stat-label" { "CLI Verification Example (Foundry)" }
-                div class="code-box" {
-                    "forge verify-contract \\\n  --verifier custom \\\n  --verifier-url http://localhost:3000/v2/api \\\n  " (prefill_addr.unwrap_or("0xYourContractAddress")) " src/Contract.sol:MyContract"
+
+                div class="card card-body" {
+                    div style="font-weight:700;margin-bottom:10px;" { "Foundry CLI Verification (Etherscan V2 Drop-In)" }
+                    p class="muted small" {
+                        "Use standard " code { "forge verify-contract" } " pointed directly at your ethrex-scan instance:"
+                    }
+                    div class="code-box" style="margin-bottom:14px;" {
+                        "forge verify-contract \\\n  --verifier custom \\\n  --verifier-url http://localhost:3000/v2/api \\\n  " (prefill_addr.unwrap_or("0xYourContractAddress")) " src/Contract.sol:MyContract"
+                    }
+                    div style="font-weight:700;margin-bottom:8px;" { "What gets checked automatically" }
+                    ul class="small muted" style="padding-left:18px;display:flex;flex-direction:column;gap:6px;" {
+                        li { strong { "Exact & Partial Bytecode Match:" } " Strips CBOR IPFS/Solc metadata and masks Solidity immutable references." }
+                        li { strong { "Similar Contracts:" } " Stores normalized Keccak-256 code_hash so identical factory clones auto-verify instantly." }
+                        li { strong { "Proxy Detection:" } " EIP-1167, EIP-1967, Beacon, OpenZeppelin Legacy, Safe masterCopy, and EIP-2535 Diamond facets." }
+                    }
                 }
             }
         }
