@@ -3,122 +3,197 @@
 [![CI](https://github.com/lambdaclass/ethrex-scan/actions/workflows/ci.yml/badge.svg)](https://github.com/lambdaclass/ethrex-scan/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-d9480f.svg)](LICENSE-MIT)
 
-**Ultra-fast, open-source Ethereum block explorer written end-to-end in Rust on a 100% LambdaClass execution ([ethrex](https://github.com/lambdaclass/ethrex)) + consensus ([ethlambda](https://github.com/lambdaclass/ethlambda)) stack.**
+**An ultra-fast, zero-ad, open-source Ethereum block explorer written end-to-end in Rust on LambdaClass's execution ([`ethrex`](https://github.com/lambdaclass/ethrex)) and consensus ([`ethlambda`](https://github.com/lambdaclass/ethlambda)) stack.**
 
-![ethrex-scan Ethereum Mainnet Explorer](assets/screenshot-home.png)
+Familiar Etherscan-compatible routes, dense tables, and drop-in V1/V2 APIs—paired with an original editorial UI, microsecond compile-time Rust SSR, live Sourcify v2 verification, automatic proxy detection, and built-in transaction debugging.
 
-Dual-licensed under **MIT** and **Apache-2.0**.
+![ethrex-scan live Ethereum Mainnet Explorer](assets/screenshot-home.png)
 
 ---
 
-## Why ethrex-scan?
+## Status: What Works Today vs. What's Next
 
-- **Zero-friction explorer flows, original editorial design, zero ads**: Identical high-density routes (`/block/N`, `/tx/0x...`, `/address/0x...`, `/token/0x...?a=0x...`, `/txsInternal`), `Age`/`UTC` & `Txn Fee`/`Gas Price` header toggles, eye-icon Tx quick preview popover, `IN`/`OUT`/`SELF` pills, `View Input As` switcher, `Hex`/`Dec` log toggles, live Sourcify v2 verified contracts, automatic proxy detection, interactive Read/Write Contract (and Read/Write as Proxy), pure on-chain ENS resolution, and decoded transaction actions.
-- **Fastest possible Rust web stack**: Compile-time checked HTML rendering (`maud` + `axum`) renders full SEO-ready pages in tens of microseconds with zero SPA spinner lag and `<6 KB` of progressive JS.
-- **100% LambdaClass EL + CL backend**: Connects to **`ethrex`** (HTTP JSON-RPC or Unix IPC for `eth_getBlockReceipts`, `debug_traceTransaction`, `eth_blobBaseFee`, `eth_getBalance`, `eth_getCode`, `eth_getStorageAt`) and **`ethlambda`** (Beacon API `:5052` for live slots, finalized/justified epochs, and consensus block headers).
-- **Hybrid ClickHouse + Hot Memory / PostgreSQL storage**: Sub-millisecond hot-head reads with columnar ClickHouse persistence for full Mainnet history.
-- **Drop-in Etherscan V1 / V2 API**: `/api` and `/v2/api` compatibility alongside modern `/api/v1/*` REST and `/events/live` SSE endpoints.
+| Category | Working Today | In Progress / Planned ([ROADMAP.md](ROADMAP.md)) |
+| :--- | :--- | :--- |
+| **Core Explorer** | Live blocks, transactions, logs, internal txns, `/search`, CSV export, Light & Dark modes, live SSE updates | Full ClickHouse read/write coverage for logs & internal traces, PostgreSQL metadata persistence |
+| **LambdaClass EL + CL** | Native `ethrex` (HTTP JSON-RPC + Unix IPC) & `ethlambda` Beacon API (`:5052`) finality/slot views | Direct `ethrex` DB / Cryo Parquet historical Mainnet backfill (`0 → tip`) |
+| **Smart Contracts** | Live Sourcify v2/v1 multi-file source + ABI, EIP-1167/1967/Beacon/OZ proxy detection, interactive **Read/Write Contract** & **Read/Write as Proxy** (Rabby/MetaMask) | Local Verifier Alliance v2 Parquet bulk sync, sandboxed `solc`/`vyper` compiler pool, Diamond (EIP-2535) proxies |
+| **Decoding & Debugging** | OpenChain 4-byte method/event lookup, decoded Input Data parameter table, Solidity `Error`/`Panic` revert decoding, **Net Balance Changes Matrix**, interactive **`/simulate`** | Embedded `ethrex-levm` call-tree & decoded storage state diffs, EIP-7702 & EIP-4844 blob explorer |
+| **Tokens & ENS** | ERC-20/721/1155 transfers, on-chain metadata enricher (`name`/`symbol`/`decimals`/`totalSupply`), **Top Holders**, `/token/{addr}?a={holder}` live `balanceOf()`, pure on-chain **ENS** (`vitalik.eth`) | Full-history USD token portfolios, NFT gallery, scam-airdrop filter, Token Approvals revoker |
+| **Etherscan V1/V2 API** | `/api` & `/v2/api` (`balance`, `balancemulti`, `txlist`, `txlistinternal`, `tokentx`, `tokennfttx`, `tokenbalance`, `getabi`, `getsourcecode`, `verifysourcecode`, `getLogs`, `gasoracle`, `ethprice`, `proxy` `eth_*`) | Multi-chain `chainid` routing, AI `agent_help` responses, MCP server, automated differential parity CI |
 
-See [ROADMAP.md](ROADMAP.md) for the full competitive strategy & milestone plan, and [PARITY.md](PARITY.md) for the live Etherscan feature-parity checklist.
+See [PARITY.md](PARITY.md) for the complete feature-by-feature checklist and [ROADMAP.md](ROADMAP.md) for milestones M0–M7 and Mainnet bare-metal sizing.
 
 ---
 
 ## Quick Start
 
-### 1. Run Directly with Cargo (Zero DB Setup)
+### Option 1: Try Live Ethereum Mainnet in 30 Seconds (Zero DB Setup)
 
-Point `ethrex-scan` at a running `ethrex` node (HTTP or Unix IPC socket) + `ethlambda` Beacon API:
+Point `ethrex-scan` at any Ethereum Mainnet JSON-RPC + Beacon API (or your local `ethrex` + `ethlambda` nodes):
 
 ```bash
 cargo run --release -- \
-  --ethrex-rpc http://127.0.0.1:8545 \
-  --ethlambda-beacon http://127.0.0.1:5052 \
-  --bind 0.0.0.0:3000
+  --ethrex-rpc https://ethereum-rpc.publicnode.com \
+  --ethlambda-beacon https://ethereum-beacon-api.publicnode.com \
+  --bind 127.0.0.1:3000
 ```
 
-Or using `ethrex` over local Unix IPC for lowest latency:
+Or with Nix:
 
 ```bash
-cargo run --release -- --ethrex-rpc /path/to/ethrex.ipc --ethlambda-beacon http://127.0.0.1:5052
+nix run .#mainnet
 ```
 
-Open [http://localhost:3000](http://localhost:3000).
+Open **http://localhost:3000** (try searching `vitalik.eth`, opening USDC's `Contract ✓ → Read as Proxy` tab, or visiting `/simulate`).
 
-### 2. Run with Nix Flakes
+---
 
-```bash
-# Enter dev shell with Rust, ClickHouse, and PostgreSQL tools
-nix develop
+### Option 2: Spin Up Your Own Private `ethrex` Testnet (Chain ID `31338`)
 
-# Or build & run directly
-nix run . -- --ethrex-rpc http://127.0.0.1:8545 --ethlambda-beacon http://127.0.0.1:5052
-```
-
-### 3. Run Your Own Private `ethrex` Testnet (Chain ID `31338`)
-
-Spin up a private local `ethrex --dev` testnet with pre-funded dev accounts (`10,000 ETH` each) and `ethrex-scan` pointed straight at it:
+Runs a local `ethrex --dev` node using [testnet/genesis.json](testnet/genesis.json) (Cancun/Prague/Osaka active at genesis, 5 pre-funded dev accounts with `10,000 ETH` each) wired directly to `ethrex-scan`:
 
 ```bash
-# Via Nix / local ethrex binary
+# Local binary / Nix
 ./testnet/run-testnet.sh
 # or:
 nix run .#testnet
 
-# Or 100% containerized with Docker Compose (ethrex + ClickHouse + Postgres + Valkey + ethrex-scan)
+# Or 100% containerized (ethrex + ClickHouse + PostgreSQL + Valkey + ethrex-scan)
 docker compose -f docker-compose.testnet.yml up -d
 ```
 
-Genesis config lives in [testnet/genesis.json](testnet/genesis.json).
+---
 
-### 4. Full Production Mainnet Stack with Docker Compose (`ethrex` + `ethlambda` + `ClickHouse` + `Postgres` + `Valkey`)
+### Option 3: Full Production Mainnet Stack (Docker Compose)
+
+Runs the complete LambdaClass execution + consensus + storage + explorer stack (`ethrex` + `ethlambda` + `ClickHouse` + `PostgreSQL` + `Valkey` + `ethrex-scan`):
 
 ```bash
 ETHREX_NETWORK=mainnet docker compose up -d
 ```
 
-For local development databases only:
+To connect a local `ethrex-scan` binary directly to a local `ethrex` Unix IPC socket for minimum latency:
 
 ```bash
-docker compose -f docker-compose.dev.yml up -d
-cargo run -- --ethrex-rpc http://127.0.0.1:8545 --clickhouse-url http://127.0.0.1:8123
+cargo run --release -- \
+  --ethrex-rpc /path/to/ethrex.ipc \
+  --ethlambda-beacon http://127.0.0.1:5052 \
+  --clickhouse-url http://127.0.0.1:8123
 ```
 
 ---
 
-## Workspace Architecture
+## Configuration
+
+Every CLI flag can also be passed via environment variable:
+
+| Flag | Environment Variable | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--bind` | `ETHREX_SCAN_BIND` | `0.0.0.0:3000` | HTTP listen address & port |
+| `--ethrex-rpc` | `ETHREX_RPC_URL` | `http://127.0.0.1:8545` | `ethrex` HTTP JSON-RPC URL or Unix IPC socket path |
+| `--ethlambda-beacon` | `ETHLAMBDA_BEACON_URL` | `http://127.0.0.1:5052` | `ethlambda` Beacon API URL (empty string disables) |
+| `--clickhouse-url` | `CLICKHOUSE_URL` | *(none)* | Optional ClickHouse HTTP URL (e.g. `http://127.0.0.1:8123`) |
+| `--clickhouse-db` | `CLICKHOUSE_DB` | `ethrex_scan` | ClickHouse database name |
+| `--backfill-blocks` | `INITIAL_BACKFILL_BLOCKS` | `20` | Recent blocks to index immediately on startup |
+| `--poll-interval-ms` | `POLL_INTERVAL_MS` | `1500` | Polling interval in milliseconds for new head blocks |
+
+---
+
+## Key Routes & API Examples
+
+### Explorer UI Routes (Etherscan-Compatible URLs)
+
+- `/` — Live dashboard, search (`/` or `⌘K`), bento telemetry, latest blocks & transactions
+- `/blocks` & `/block/{number}` — Blocks list, gas utilization, MEV/blob details, and `ethlambda` Consensus tab
+- `/txs`, `/txsInternal`, & `/tx/{hash}` — Overview, decoded Input Data, Logs (`Hex`/`Dec`), **Net Balance Changes Matrix**, Internal Txns, and Call Trace
+- `/address/{addr}` — Live balance, ENS badge, transactions, internal txns, token transfers, CSV export, and **`Contract ✓`** (`Code`, `Read`, `Write`, `Read as Proxy`, `Write as Proxy`)
+- `/token/{addr}` & `/token/{addr}?a={holder}` — Token metadata, transfers, top holders, and filtered live `balanceOf()`
+- `/simulate` — Interactive transaction simulator (`eth_call` + `eth_estimateGas` + `debug_traceCall`)
+- `/beacon`, `/gastracker`, `/unitconverter`, `/verifyContract`, `/apis`
+
+### Drop-In Etherscan V1 / V2 & REST API
+
+```bash
+# Live node & sync health
+curl http://localhost:3000/healthz
+
+# Etherscan V2 drop-in: fetch verified source & proxy implementation (USDC)
+curl "http://localhost:3000/v2/api?module=contract&action=getsourcecode&address=0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
+
+# Etherscan V2 drop-in: ERC-20 token balance
+curl "http://localhost:3000/v2/api?module=account&action=tokenbalance&contractaddress=0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48&address=0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
+
+# Live transaction simulation
+curl -X POST http://localhost:3000/api/v1/simulate \
+  -H 'content-type: application/json' \
+  -d '{"to":"0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2","data":"0x95d89b41","block_tag":"latest"}'
+```
+
+---
+
+## Architecture & Workspace Layout
+
+```mermaid
+flowchart LR
+    EL["ethrex (EL)"] --> IDX["crates/indexer"]
+    CL["ethlambda (CL)"] --> IDX
+    IDX --> STORE["crates/storage (Memory + ClickHouse)"]
+    STORE --> API["crates/api (Etherscan V2 + REST + SSE)"]
+    STORE --> WEB["crates/web (Maud SSR UI)"]
+    VER["crates/verifier (Sourcify v2 + Proxy + ENS)"] --> WEB
+    VER --> API
+    DBG["crates/debugger (Balance Matrix + Simulator)"] --> WEB
+    DBG --> API
+```
 
 ```text
 ethrex-scan/
-├── cmd/ethrex-scan/       # Main binary (Axum server + live indexer + CLI)
+├── cmd/ethrex-scan/            # Main server binary (Axum + live indexer + CLI)
 ├── crates/
-│   ├── primitives/        # EIP-55 Address, H256, Block, Tx, Logs, Formatters, Mainnet Labels
-│   ├── ethrex-client/     # Async HTTP + Unix IPC ethrex RPC client & ethlambda Beacon API client
-│   ├── storage/           # ExplorerStore trait + MemoryStore + ClickHouseStore (reads & writes)
-│   ├── decoder/           # ABI input/output/revert decoder, OpenChain 4byte lookup, ERC-20/721/1155 parser
-│   ├── verifier/          # Sourcify v2/v1 verifier, EIP-1167/1967/Beacon/OZ proxy detector, on-chain ENS
-│   ├── debugger/          # Net Balance Changes matrix + live ethrex Tx Simulator (/simulate)
-│   ├── indexer/           # Reorg-aware live tailer, token enricher, live ETH/USD price, on-demand RPC fetcher
-│   ├── api/               # Etherscan V1/V2 drop-in API + REST v1 + Contract Read/Encode + Live SSE
-│   └── web/               # Compile-time Rust SSR (Maud) Warm Editorial UI
-├── testnet/               # Private ethrex --dev testnet genesis (Chain ID 31338) & 1-command launcher
+│   ├── primitives/             # EIP-55 Address, H256, Block, Tx, Logs, Formatters, Labels
+│   ├── ethrex-client/          # Async HTTP + Unix IPC ethrex client & ethlambda Beacon API client
+│   ├── storage/                # ExplorerStore trait + MemoryStore + ClickHouseStore
+│   ├── decoder/                # ABI encode/decode, revert decoder, OpenChain 4byte, ERC-20/721/1155
+│   ├── verifier/               # Sourcify v2/v1 verifier, EIP-1167/1967/Beacon/OZ proxy detector, ENS
+│   ├── debugger/               # Net Balance Changes matrix + live ethrex Tx Simulator
+│   ├── indexer/                # Reorg-aware tailer, token metadata enricher, live ETH/USD price
+│   ├── api/                    # Etherscan V1/V2 API + REST v1 + Contract Read/Encode + SSE
+│   └── web/                    # Compile-time Rust SSR (Maud) UI + progressive JS
+├── testnet/                    # Private ethrex --dev genesis (Chain ID 31338) & launcher
 ├── migrations/
-│   ├── clickhouse/        # Partitioned ClickHouse ledger DDL
-│   └── postgres/          # Verified contracts, labels, and token registry DDL
-├── Dockerfile
-├── docker-compose.yml     # Full Mainnet stack (ethrex + ethlambda + ClickHouse + Postgres + Valkey)
-├── docker-compose.testnet.yml
-├── flake.nix              # Reproducible Nix build, devShell & testnet/mainnet apps
-├── ROADMAP.md             # Competitive research, SLAs, milestones (M0–M7) & infra blueprint
-└── PARITY.md              # Feature-by-feature Etherscan parity tracker
+│   ├── clickhouse/             # Partitioned ClickHouse ledger DDL
+│   └── postgres/               # Verified contracts, labels, and token registry DDL
+├── Dockerfile                  # Multi-stage Rust release image
+├── docker-compose.yml          # Full Mainnet stack (ethrex + ethlambda + ClickHouse + Postgres + Valkey)
+├── docker-compose.testnet.yml  # Containerized private ethrex testnet stack
+├── flake.nix                   # Reproducible Nix package, devShell, and apps
+├── ROADMAP.md                  # Competitive research, SLAs, milestones (M0–M7) & infra sizing
+└── PARITY.md                   # Feature-by-feature Etherscan parity tracker
+```
+
+---
+
+## Development & Testing
+
+```bash
+# Enter Nix dev shell (optional)
+nix develop
+
+# Run formatting, lints, and tests (exact CI checks)
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+nix flake check --no-build
 ```
 
 ---
 
 ## License
 
-Licensed under either of:
+Dual-licensed under either of:
 
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
-- MIT License ([LICENSE-MIT](LICENSE-MIT))
+- **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))
+- **MIT License** ([LICENSE-MIT](LICENSE-MIT))
 
 at your option.
