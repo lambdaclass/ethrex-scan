@@ -8,6 +8,7 @@ members = [
     "crates/verifier",
     "crates/debugger",
     "crates/indexer",
+    "crates/backfill",
     "crates/api",
     "crates/web",
     "cmd/ethrex-scan",
@@ -29,6 +30,7 @@ ethrex-scan-decoder = { path = "crates/decoder" }
 ethrex-scan-verifier = { path = "crates/verifier" }
 ethrex-scan-debugger = { path = "crates/debugger" }
 ethrex-scan-indexer = { path = "crates/indexer" }
+ethrex-scan-backfill = { path = "crates/backfill" }
 ethrex-scan-api = { path = "crates/api" }
 ethrex-scan-web = { path = "crates/web" }
 

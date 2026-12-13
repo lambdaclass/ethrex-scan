@@ -57,10 +57,30 @@ CREATE TABLE IF NOT EXISTS ethrex_scan.token_transfers (
     block_number  UInt64 CODEC(Delta, ZSTD(3)),
     tx_hash       String,
     log_index     UInt32,
-    timestamp     UInt64 CODEC(Delta, ZSTD(3))
+    timestamp     UInt64 CODEC(Delta, ZSTD(3)),
+    INDEX idx_tt_from from_address TYPE bloom_filter(0.01) GRANULARITY 4,
+    INDEX idx_tt_to   to_address   TYPE bloom_filter(0.01) GRANULARITY 4,
+    INDEX idx_tt_tx   tx_hash      TYPE bloom_filter(0.01) GRANULARITY 4
 ) ENGINE = ReplacingMergeTree()
 PARTITION BY intDiv(block_number, 1000000)
 ORDER BY (token_address, block_number, log_index);
+
+CREATE TABLE IF NOT EXISTS ethrex_scan.logs (
+    block_number  UInt64 CODEC(Delta, ZSTD(3)),
+    tx_index      UInt32,
+    log_index     UInt32,
+    tx_hash       String,
+    address       String,
+    topic0        String,
+    topics        Array(String),
+    data_hex      String,
+    decoded_name  LowCardinality(String),
+    INDEX idx_logs_addr   address TYPE bloom_filter(0.01) GRANULARITY 4,
+    INDEX idx_logs_topic0 topic0  TYPE bloom_filter(0.01) GRANULARITY 4,
+    INDEX idx_logs_tx     tx_hash TYPE bloom_filter(0.01) GRANULARITY 4
+) ENGINE = ReplacingMergeTree()
+PARTITION BY intDiv(block_number, 1000000)
+ORDER BY (address, topic0, block_number, log_index);
 
 CREATE TABLE IF NOT EXISTS ethrex_scan.internal_traces (
     block_number UInt64 CODEC(Delta, ZSTD(3)),
@@ -70,9 +90,14 @@ CREATE TABLE IF NOT EXISTS ethrex_scan.internal_traces (
     from_address String,
     to_address   String,
     value_wei    String,
+    gas          UInt64,
     gas_used     UInt64,
     is_error     UInt8,
-    timestamp    UInt64 CODEC(Delta, ZSTD(3))
+    error        String,
+    timestamp    UInt64 CODEC(Delta, ZSTD(3)),
+    INDEX idx_it_from from_address TYPE bloom_filter(0.01) GRANULARITY 4,
+    INDEX idx_it_to   to_address   TYPE bloom_filter(0.01) GRANULARITY 4,
+    INDEX idx_it_tx   tx_hash      TYPE bloom_filter(0.01) GRANULARITY 4
 ) ENGINE = ReplacingMergeTree()
 PARTITION BY intDiv(block_number, 1000000)
 ORDER BY (block_number, tx_hash, trace_id);

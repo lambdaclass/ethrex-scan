@@ -1,7 +1,8 @@
 use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use ethrex_scan_primitives::{
-    Address, ChainStats, DailyStat, format_gwei, format_price_usd, format_u64_commas, lookup_label,
+    Address, ChainStats, DailyStat, format_gwei, format_price_usd, format_u64_commas,
+    lookup_label_record,
 };
 use maud::{DOCTYPE, Markup, PreEscaped, html};
 
@@ -238,7 +239,9 @@ pub fn page_shell(
                                     a href="/txs" { span { "Transactions" } }
                                     a href="/txsInternal" { span { "Contract Internal Txns" } }
                                     a href="/blocks" { span { "View Blocks" } }
+                                    a href="/blocks_forked" { span { "Forked Blocks (Reorgs)" } }
                                     div class="dropdown-divider" {}
+                                    a href="/charts" { span { "Charts & Statistics" } }
                                     a href="/beacon" { span { "Beacon Consensus (ethlambda)" } }
                                     a href="/gastracker" { span { "Gas Tracker" } }
                                 }
@@ -349,14 +352,14 @@ pub fn render_address_link_subtle(addr: &Address, show_copy: bool) -> Markup {
 
 fn render_address_link_styled(addr: &Address, show_copy: bool, subtle_hex: bool) -> Markup {
     let full = addr.to_checksum();
-    let label = lookup_label(addr);
+    let label = lookup_label_record(addr);
 
     html! {
         span style="display:inline-flex;align-items:center;gap:4px;" {
             @if let Some(lbl) = label {
                 a href=(format!("/address/{full}")) title=(full)
                   class=(if lbl.is_warning { "pill pill-fail" } else { "entity-chip" }) {
-                    (lbl.name)
+                    (lbl.name_tag)
                 }
             } @else {
                 a href=(format!("/address/{full}")) title=(full)

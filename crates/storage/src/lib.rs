@@ -6,8 +6,9 @@ pub mod postgres;
 use anyhow::Result;
 use async_trait::async_trait;
 use ethrex_scan_primitives::{
-    Address, Block, ChainStats, ContractInfo, H256, InternalTx, LogEntry, TokenHolder, TokenInfo,
-    TokenTransfer, Transaction,
+    Address, AddressLabelRecord, Block, ChainStats, ContractInfo, ForkedBlock, H256, InternalTx,
+    LogEntry, TokenHolder, TokenInfo, TokenTransfer, Transaction, lookup_label_record,
+    register_labels,
 };
 
 #[derive(Debug, Clone)]
@@ -86,4 +87,27 @@ pub trait ExplorerStore: Send + Sync {
 
     async fn get_stats(&self) -> Result<ChainStats>;
     async fn update_stats(&self, stats: ChainStats) -> Result<()>;
+
+    /// Promotes canonical unfinalized blocks `<= finalized_block` once consensus finality advances.
+    async fn promote_finalized_up_to(&self, _finalized_block: u64) -> Result<u64> {
+        Ok(0)
+    }
+
+    /// Returns orphaned / reorged non-canonical blocks recorded during chain reorganizations.
+    async fn list_forked_blocks(&self, _limit: usize) -> Result<Vec<ForkedBlock>> {
+        Ok(Vec::new())
+    }
+
+    async fn get_address_label(&self, address: Address) -> Result<Option<AddressLabelRecord>> {
+        Ok(lookup_label_record(&address))
+    }
+
+    async fn upsert_address_label(&self, label: AddressLabelRecord) -> Result<()> {
+        register_labels([label]);
+        Ok(())
+    }
+
+    async fn list_address_labels(&self, _limit: usize) -> Result<Vec<AddressLabelRecord>> {
+        Ok(Vec::new())
+    }
 }

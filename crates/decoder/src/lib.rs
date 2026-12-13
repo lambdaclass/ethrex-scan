@@ -6,7 +6,7 @@ pub use openchain::{lookup_event_signature, lookup_function_signature};
 
 use ethrex_scan_primitives::{
     Address, H256, LogEntry, TokenStandard, TokenTransfer, format_eth, format_token_amount,
-    lookup_known_token, lookup_label,
+    lookup_known_token, lookup_label_record,
 };
 
 /// keccak256("Transfer(address,address,uint256)")
@@ -194,9 +194,9 @@ pub fn synthesize_action_summary(
     });
     if has_swap {
         let protocol = to
-            .and_then(|a| lookup_label(&a))
-            .map(|l| l.name)
-            .unwrap_or("DEX");
+            .and_then(|a| lookup_label_record(&a))
+            .map(|l| l.name_tag)
+            .unwrap_or_else(|| "DEX".to_string());
         if transfers.len() >= 2 {
             let first = &transfers[0];
             let last = &transfers[transfers.len() - 1];
@@ -211,9 +211,9 @@ pub fn synthesize_action_summary(
 
     if method_name == "Deposit" && value_wei > 0 {
         let target = to
-            .and_then(|a| lookup_label(&a))
-            .map(|l| l.name)
-            .unwrap_or("Contract");
+            .and_then(|a| lookup_label_record(&a))
+            .map(|l| l.name_tag)
+            .unwrap_or_else(|| "Contract".to_string());
         return Some(format!("Deposit {} ETH to {target}", format_eth(value_wei)));
     }
 
@@ -229,8 +229,8 @@ pub fn synthesize_action_summary(
     if transfers.len() == 1 {
         let t = &transfers[0];
         let (amt, sym) = describe_transfer_amount(t);
-        let dest = lookup_label(&t.to)
-            .map(|l| l.name.to_string())
+        let dest = lookup_label_record(&t.to)
+            .map(|l| l.name_tag)
             .unwrap_or_else(|| t.to.short());
         return Some(format!("Transfer {amt} {sym} to {dest}"));
     }

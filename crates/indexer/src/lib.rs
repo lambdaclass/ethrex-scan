@@ -188,6 +188,29 @@ impl Indexer {
                 stats.beacon_justified_epoch = bstatus.justified_epoch;
                 stats.beacon_sync_distance = bstatus.sync_distance;
                 stats.beacon_connected = bstatus.is_connected;
+
+                if bstatus.finalized_epoch > 0 && stats.head_block > 0 {
+                    let finalized_slot = bstatus.finalized_epoch.saturating_mul(32);
+                    let finalized_lag = bstatus.head_slot.saturating_sub(finalized_slot);
+                    let safe_slot = bstatus.justified_epoch.saturating_mul(32);
+                    let safe_lag = bstatus.head_slot.saturating_sub(safe_slot);
+
+                    stats.finalized_block = stats.head_block.saturating_sub(finalized_lag);
+                    stats.safe_block = stats.head_block.saturating_sub(safe_lag);
+
+                    if stats.finalized_block > 0
+                        && let Ok(promoted) = self
+                            .store
+                            .promote_finalized_up_to(stats.finalized_block)
+                            .await
+                        && promoted > 0
+                    {
+                        debug!(
+                            "Finality promotion: promoted {promoted} blocks <= #{} (epoch {})",
+                            stats.finalized_block, bstatus.finalized_epoch
+                        );
+                    }
+                }
             }
             // Compute recent TPS over latest blocks
             if let Ok(recent) = self.store.list_blocks(1, 10).await

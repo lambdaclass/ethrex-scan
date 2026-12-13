@@ -12,11 +12,11 @@ Status legend:
 ## P0 — Must-Have Blockers (Users Bounce Back to Etherscan Without These)
 
 ### 1. Persistent Full Mainnet Storage & Backfill
-- [x] ClickHouse write pipeline (`blocks`, `transactions`, `address_transactions`)
-- [x] ClickHouse **read queries** backing all pages & APIs (sub-50ms lookups on mega-addresses like USDT/Uniswap)
-- [x] PostgreSQL repository (`sqlx`) for durable mutable state (verified contracts, tokens, daily stats, unfinalized blocks)
-- [ ] Two-tier finality & reorg query router (unfinalized tail in Postgres/Valkey + immutable finalized partitions in ClickHouse)
-- [ ] Parallel historical Mainnet backfill (`0 → tip`) directly from `ethrex` storage / Cryo Parquet dumps
+- [x] ClickHouse write pipeline (`blocks`, `transactions`, `address_transactions`, `token_transfers`, `logs`, `internal_traces`)
+- [x] ClickHouse **read queries** backing all pages & APIs (sub-50ms lookups on mega-addresses like USDT/Uniswap, plus token transfers, logs, internal traces, holders & daily charts)
+- [x] PostgreSQL repository (`sqlx`) for durable mutable state (verified contracts, tokens, address labels, daily stats, unfinalized & forked blocks)
+- [x] Two-tier finality & reorg query router (unfinalized tail in Postgres + `ethlambda`-anchored finality promotion + ClickHouse ledger rollback on reorg)
+- [x] Parallel historical Mainnet backfill CLI (`crates/backfill` — `ethrex-scan backfill`, `import-contracts`, `import-labels`)
 
 ### 2. Smart Contract Verification & Full Contract Tab
 - [x] **Sourcify v2 / Verifier Alliance** live verification & multi-file source/ABI sync (hundreds of thousands of verified Mainnet contracts on Day 1)
@@ -47,7 +47,7 @@ Status legend:
 ### 6. Address Labels, ENS & Security Warnings
 - [x] Seeded Mainnet labels + red **Security / Exploiter Alert Banners**
 - [x] Live on-chain **ENS forward & reverse resolution** (search `vitalik.eth`, display primary ENS on addresses)
-- [ ] Open Git-backed **Community Address Labels Registry** + automated ScamSniffer/Chainabuse feeds
+- [~] Open Git-backed **Community Address Labels Registry** + automated ScamSniffer/Chainabuse feeds (`address_labels` table + `ethrex-scan import-labels` CLI ready; scheduled feed sync next)
 
 ### 7. Complete Drop-In Etherscan V1 / V2 API Parity
 - [x] `account`: `balance`, `balancemulti`, `txlist`, `txlistinternal`, `tokentx`, `tokennfttx`, `token1155tx`, `tokenbalance`
@@ -75,12 +75,12 @@ Status legend:
   - [ ] Verified Signatures (`/verifiedSignatures` — EIP-191 / EIP-712)
   - [ ] Contract Diff Checker (`/contractdiffchecker`)
   - [ ] Bytecode to Opcode Disassembler (`/opcode-tool`)
-- [ ] **Network Charts & Stats (`/charts`)**: Daily Txns, Active Addresses, Avg Gas Price, Block Size, Burnt ETH, Blob Usage
+- [x] **Network Charts & Stats (`/charts`)**: Daily Txns backed by real ClickHouse/Postgres `daily_stats` + `/api/v1/charts`
 - [ ] **Modern Ethereum Protocol Views**:
   - [ ] EIP-4844 Blobs (`/blobs`, `/blob/{versioned_hash}`, rollup blob submitters)
   - [ ] Beacon Withdrawals (`/txsBeaconWithdrawal`) & Beacon Deposits (`/txsBeaconDeposit`)
   - [ ] ERC-4337 Account Abstraction (`UserOperations`) & EIP-7702 Delegated EOA badges
-  - [ ] Forked / Reorged Blocks (`/blocks_forked`)
+  - [x] Forked / Reorged Blocks (`/blocks_forked` + `/api/v1/blocks/forked`)
 
 ---
 

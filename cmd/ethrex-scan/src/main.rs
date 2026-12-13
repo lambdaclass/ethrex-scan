@@ -1,29 +1,34 @@
 use anyhow::Result;
 use axum::Router;
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use ethrex_scan_api::ApiState;
+use ethrex_scan_backfill::{
+    BackfillOptions, TOP_MAINNET_CONTRACTS, import_contracts_from_jsonl,
+    import_contracts_from_sourcify, import_labels_from_file, run_backfill,
+};
 use ethrex_scan_client::{EthlambdaClient, EthrexClient};
 use ethrex_scan_indexer::{Indexer, IndexerConfig};
-use ethrex_scan_primitives::LiveEvent;
+use ethrex_scan_primitives::{Address, LiveEvent};
 use ethrex_scan_storage::{
     ExplorerStore, clickhouse::ClickHouseStore, hybrid::HybridStore, postgres::PostgresStore,
 };
 use ethrex_scan_verifier::{EnsResolver, SourcifyClient};
 use ethrex_scan_web::WebState;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "ethrex-scan",
-    about = "Ultra-fast open-source Ethereum block explorer powered by ethrex"
+    about = "Ultra-fast open-source Ethereum block explorer powered by ethrex + ethlambda"
 )]
 struct Args {
     /// Address and port to bind the HTTP server to
@@ -31,27 +36,38 @@ struct Args {
     bind: SocketAddr,
 
     /// ethrex execution client JSON-RPC HTTP URL or Unix IPC socket path
-    #[arg(long, env = "ETHREX_RPC_URL", default_value = "http://127.0.0.1:8545")]
+    #[arg(
+        long,
+        global = true,
+        env = "ETHREX_RPC_URL",
+        default_value = "http://127.0.0.1:8545"
+    )]
     ethrex_rpc: String,
 
     /// ethlambda consensus client Beacon API URL (e.g. http://127.0.0.1:5052)
     #[arg(
         long,
+        global = true,
         env = "ETHLAMBDA_BEACON_URL",
         default_value = "http://127.0.0.1:5052"
     )]
     ethlambda_beacon: String,
 
     /// Optional PostgreSQL URL (e.g. postgres://ethrex_scan:ethrex_scan_dev@127.0.0.1:5432/ethrex_scan)
-    #[arg(long, env = "DATABASE_URL")]
+    #[arg(long, global = true, env = "DATABASE_URL")]
     postgres_url: Option<String>,
 
     /// Optional ClickHouse HTTP URL (e.g. http://127.0.0.1:8123) for durable Mainnet storage
-    #[arg(long, env = "CLICKHOUSE_URL")]
+    #[arg(long, global = true, env = "CLICKHOUSE_URL")]
     clickhouse_url: Option<String>,
 
     /// ClickHouse database name
-    #[arg(long, env = "CLICKHOUSE_DB", default_value = "ethrex_scan")]
+    #[arg(
+        long,
+        global = true,
+        env = "CLICKHOUSE_DB",
+        default_value = "ethrex_scan"
+    )]
     clickhouse_db: String,
 
     /// Number of recent blocks to backfill immediately on startup
@@ -61,6 +77,94 @@ struct Args {
     /// Polling interval in milliseconds for new head blocks from ethrex
     #[arg(long, env = "POLL_INTERVAL_MS", default_value_t = 1500)]
     poll_interval_ms: u64,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Parallel historical block ingestion (`from_block..=to_block`) into ClickHouse & PostgreSQL
+    Backfill {
+        /// First block to index (defaults to `to_block - 100` when omitted)
+        #[arg(long)]
+        from_block: Option<u64>,
+        /// Last block to index (defaults to current ethrex head block)
+        #[arg(long)]
+        to_block: Option<u64>,
+        /// Number of concurrent block fetch/index workers
+        #[arg(long, default_value_t = 12)]
+        concurrency: usize,
+        /// Also call `debug_traceTransaction` to extract and persist internal transactions
+        #[arg(long, default_value_t = false)]
+        trace_internal: bool,
+    },
+    /// Bulk-import verified smart contracts into PostgreSQL from Verifier Alliance JSONL or Sourcify v2
+    ImportContracts {
+        /// Path to a Verifier Alliance / Sourcify JSONL export file
+        #[arg(long)]
+        jsonl: Option<PathBuf>,
+        /// Comma-separated contract addresses to fetch live from Sourcify v2 + proxy detection
+        #[arg(long)]
+        addresses: Option<String>,
+        /// Import the curated Top Ethereum Mainnet contracts (USDT, USDC, WETH, Uniswap, Aave, Lido, etc.)
+        #[arg(long, default_value_t = false)]
+        top_mainnet: bool,
+        /// EVM chain ID for Sourcify v2 lookups
+        #[arg(long, default_value_t = 1)]
+        chain_id: u64,
+        /// Concurrent Sourcify fetch workers
+        #[arg(long, default_value_t = 6)]
+        concurrency: usize,
+    },
+    /// Bulk-import community address labels & ScamSniffer security warnings (JSON or JSONL) into PostgreSQL
+    ImportLabels {
+        /// Path to JSON array or JSONL labels file
+        #[arg(long)]
+        file: PathBuf,
+    },
+}
+
+async fn build_store(args: &Args) -> Result<Arc<HybridStore>> {
+    let pg_store = if let Some(pg_url) = args
+        .postgres_url
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        info!("Connecting to PostgreSQL metadata store...");
+        Some(PostgresStore::connect(pg_url).await?)
+    } else {
+        None
+    };
+
+    let ch_store = if let Some(ch_url) = args
+        .clickhouse_url
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        info!("Enabling ClickHouse ledger backend ({ch_url})");
+        let ch = ClickHouseStore::new(
+            ch_url.to_string(),
+            args.clickhouse_db.clone(),
+            1,
+            "Ethereum Mainnet".to_string(),
+        );
+        if let Err(err) = ch.init_schema().await {
+            warn!("ClickHouse schema init warning (will retry on writes): {err}");
+        }
+        Some(ch)
+    } else {
+        None
+    };
+
+    let hybrid = Arc::new(HybridStore::new(
+        1,
+        "Ethereum Mainnet".to_string(),
+        pg_store,
+        ch_store,
+    ));
+    info!("Active storage backend: {}", hybrid.backend_summary());
+    Ok(hybrid)
 }
 
 #[tokio::main]
@@ -73,6 +177,13 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
     let client = Arc::new(EthrexClient::from_url_or_ipc(&args.ethrex_rpc));
+    let hybrid = build_store(&args).await?;
+    let store: Arc<dyn ExplorerStore> = hybrid.clone();
+
+    if let Some(cmd) = args.command {
+        return run_subcommand(cmd, client, store).await;
+    }
+
     let beacon = if args.ethlambda_beacon.trim().is_empty() {
         None
     } else {
@@ -80,34 +191,6 @@ async fn main() -> Result<()> {
             args.ethlambda_beacon.clone(),
         )))
     };
-
-    let pg_store = if let Some(pg_url) = args
-        .postgres_url
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        info!("Connecting to PostgreSQL metadata store...");
-        Some(PostgresStore::connect(pg_url).await?)
-    } else {
-        None
-    };
-
-    let ch_store = args
-        .clickhouse_url
-        .filter(|s| !s.trim().is_empty())
-        .map(|ch_url| {
-            info!("Enabling ClickHouse ledger backend ({ch_url})");
-            ClickHouseStore::new(
-                ch_url,
-                args.clickhouse_db,
-                1,
-                "Ethereum Mainnet".to_string(),
-            )
-        });
-
-    let hybrid = HybridStore::new(1, "Ethereum Mainnet".to_string(), pg_store, ch_store);
-    info!("Active storage backend: {}", hybrid.backend_summary());
-    let store: Arc<dyn ExplorerStore> = Arc::new(hybrid);
 
     let (live_tx, _) = broadcast::channel::<LiveEvent>(128);
 
@@ -157,6 +240,112 @@ async fn main() -> Result<()> {
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
+}
+
+async fn run_subcommand(
+    cmd: Command,
+    client: Arc<EthrexClient>,
+    store: Arc<dyn ExplorerStore>,
+) -> Result<()> {
+    match cmd {
+        Command::Backfill {
+            from_block,
+            to_block,
+            concurrency,
+            trace_internal,
+        } => {
+            let tip = match to_block {
+                Some(n) => n,
+                None => client.block_number().await?,
+            };
+            let start = from_block.unwrap_or_else(|| tip.saturating_sub(100));
+            let report = run_backfill(
+                client,
+                store,
+                BackfillOptions {
+                    from_block: start,
+                    to_block: tip,
+                    concurrency,
+                    trace_internal,
+                },
+            )
+            .await?;
+            println!(
+                "Backfill complete: {} blocks, {} txs, {} internal txs, {} errors in {:.2}s",
+                report.blocks_indexed,
+                report.txs_indexed,
+                report.internal_txs_indexed,
+                report.errors,
+                report.elapsed_secs
+            );
+            Ok(())
+        }
+        Command::ImportContracts {
+            jsonl,
+            addresses,
+            top_mainnet,
+            chain_id,
+            concurrency,
+        } => {
+            let mut total_imported = 0u64;
+            let mut total_proxies = 0u64;
+            let mut total_failed = 0u64;
+
+            if let Some(path) = jsonl {
+                let rep = import_contracts_from_jsonl(&path, &*store).await?;
+                total_imported += rep.imported;
+                total_failed += rep.skipped_or_failed;
+            }
+
+            let mut addrs: Vec<Address> = Vec::new();
+            if top_mainnet {
+                for s in TOP_MAINNET_CONTRACTS {
+                    if let Ok(a) = s.parse::<Address>() {
+                        addrs.push(a);
+                    }
+                }
+            }
+            if let Some(list) = addresses {
+                for part in list.split(',') {
+                    let trimmed = part.trim();
+                    if let Ok(a) = trimmed.parse::<Address>()
+                        && !addrs.contains(&a)
+                    {
+                        addrs.push(a);
+                    }
+                }
+            }
+
+            if !addrs.is_empty() {
+                let sourcify = Arc::new(SourcifyClient::new());
+                let rep = import_contracts_from_sourcify(
+                    client,
+                    sourcify,
+                    store,
+                    chain_id,
+                    addrs,
+                    concurrency,
+                )
+                .await?;
+                total_imported += rep.imported;
+                total_proxies += rep.proxies_resolved;
+                total_failed += rep.skipped_or_failed;
+            }
+
+            println!(
+                "Contract import complete: {total_imported} imported, {total_proxies} proxies resolved, {total_failed} skipped/failed"
+            );
+            Ok(())
+        }
+        Command::ImportLabels { file } => {
+            let rep = import_labels_from_file(&file, &*store).await?;
+            println!(
+                "Label import complete: {} imported, {} skipped",
+                rep.imported, rep.skipped
+            );
+            Ok(())
+        }
+    }
 }
 
 async fn shutdown_signal() {

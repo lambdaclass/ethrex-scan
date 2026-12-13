@@ -1,7 +1,7 @@
-use crate::types::{Address, TokenInfo, TokenStandard};
+use crate::types::{Address, AddressLabelRecord, TokenInfo, TokenStandard};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AddressLabel {
@@ -11,7 +11,37 @@ pub struct AddressLabel {
 }
 
 static LABELS: OnceLock<HashMap<Address, AddressLabel>> = OnceLock::new();
+static DYNAMIC_LABELS: OnceLock<RwLock<HashMap<Address, AddressLabelRecord>>> = OnceLock::new();
 static KNOWN_TOKENS: OnceLock<HashMap<Address, TokenInfo>> = OnceLock::new();
+
+fn dynamic_labels() -> &'static RwLock<HashMap<Address, AddressLabelRecord>> {
+    DYNAMIC_LABELS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Registers dynamic community or PostgreSQL-backed address labels into the in-process hot cache.
+pub fn register_labels(records: impl IntoIterator<Item = AddressLabelRecord>) {
+    if let Ok(mut guard) = dynamic_labels().write() {
+        for rec in records {
+            guard.insert(rec.address, rec);
+        }
+    }
+}
+
+/// Looks up an address label from dynamic Postgres/community labels first, falling back to curated defaults.
+pub fn lookup_label_record(addr: &Address) -> Option<AddressLabelRecord> {
+    if let Ok(guard) = dynamic_labels().read()
+        && let Some(rec) = guard.get(addr)
+    {
+        return Some(rec.clone());
+    }
+    lookup_label(addr).map(|l| AddressLabelRecord {
+        address: *addr,
+        name_tag: l.name.to_string(),
+        category: l.category.to_string(),
+        is_warning: l.is_warning,
+        source: "builtin".to_string(),
+    })
+}
 
 pub fn lookup_label(addr: &Address) -> Option<&'static AddressLabel> {
     LABELS
@@ -262,6 +292,15 @@ pub fn lookup_label(addr: &Address) -> Option<&'static AddressLabel> {
             map
         })
         .get(addr)
+}
+
+pub fn all_default_labels() -> Vec<(Address, &'static AddressLabel)> {
+    // Ensure static map is initialized
+    let _ = lookup_label(&Address::ZERO);
+    LABELS
+        .get()
+        .map(|m| m.iter().map(|(k, v)| (*k, v)).collect())
+        .unwrap_or_default()
 }
 
 pub fn lookup_known_token(addr: &Address) -> Option<&'static TokenInfo> {

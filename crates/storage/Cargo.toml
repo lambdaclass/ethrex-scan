@@ -9,6 +9,7 @@ anyhow.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 ethrex-scan-primitives.workspace = true
+hex.workspace = true
 parking_lot.workspace = true
 reqwest.workspace = true
 serde.workspace = true

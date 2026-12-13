@@ -9,6 +9,7 @@ anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
 ethrex-scan-api.workspace = true
+ethrex-scan-backfill.workspace = true
 ethrex-scan-client.workspace = true
 ethrex-scan-indexer.workspace = true
 ethrex-scan-primitives.workspace = true

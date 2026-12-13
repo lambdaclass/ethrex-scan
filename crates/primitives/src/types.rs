@@ -384,6 +384,24 @@ pub struct DailyStat {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddressLabelRecord {
+    pub address: Address,
+    pub name_tag: String,
+    pub category: String,
+    pub is_warning: bool,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForkedBlock {
+    pub block_number: u64,
+    pub block_hash: H256,
+    pub parent_hash: H256,
+    pub timestamp: u64,
+    pub tx_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChainStats {
     pub chain_id: u64,
     pub network_name: String,

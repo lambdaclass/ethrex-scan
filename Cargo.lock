@@ -566,6 +566,7 @@ dependencies = [
  "axum",
  "clap",
  "ethrex-scan-api",
+ "ethrex-scan-backfill",
  "ethrex-scan-client",
  "ethrex-scan-indexer",
  "ethrex-scan-primitives",
@@ -596,6 +597,23 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-stream",
+]
+
+[[package]]
+name = "ethrex-scan-backfill"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ethrex-scan-client",
+ "ethrex-scan-indexer",
+ "ethrex-scan-primitives",
+ "ethrex-scan-storage",
+ "ethrex-scan-verifier",
+ "futures",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -676,6 +694,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "ethrex-scan-primitives",
+ "hex",
  "parking_lot",
  "reqwest",
  "serde",

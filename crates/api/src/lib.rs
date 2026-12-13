@@ -45,7 +45,9 @@ pub fn router(state: ApiState) -> Router {
             get(etherscan_compat_get).post(etherscan_compat_post),
         )
         .route("/api/v1/stats", get(api_stats))
+        .route("/api/v1/charts", get(api_charts))
         .route("/api/v1/blocks", get(api_blocks))
+        .route("/api/v1/blocks/forked", get(api_forked_blocks))
         .route("/api/v1/blocks/{number}", get(api_block_detail))
         .route("/api/v1/txs", get(api_txs))
         .route("/api/v1/txs/{hash}", get(api_tx_detail))
@@ -819,6 +821,26 @@ async fn api_address_summary(
         "nonce": nonce,
         "is_contract": is_contract,
         "indexed_tx_count": txs.as_ref().map(|t| t.total).unwrap_or(0),
+    }))
+}
+
+async fn api_charts(State(state): State<ApiState>) -> Json<Value> {
+    let stats = state.store.get_stats().await.ok();
+    Json(json!({
+        "storage": state.store.backend_name(),
+        "daily_tx_history": stats.as_ref().map(|s| &s.daily_tx_history),
+        "head_block": stats.as_ref().map(|s| s.head_block).unwrap_or(0),
+        "indexed_blocks": stats.as_ref().map(|s| s.indexed_blocks).unwrap_or(0),
+        "indexed_txs": stats.as_ref().map(|s| s.indexed_txs).unwrap_or(0),
+        "tps": stats.as_ref().map(|s| s.tps).unwrap_or(0.0),
+    }))
+}
+
+async fn api_forked_blocks(State(state): State<ApiState>) -> Json<Value> {
+    let blocks = state.store.list_forked_blocks(50).await.unwrap_or_default();
+    Json(json!({
+        "count": blocks.len(),
+        "items": blocks,
     }))
 }
 

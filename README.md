@@ -110,12 +110,27 @@ Every CLI flag can also be passed via environment variable:
 ### Explorer UI Routes (Etherscan-Compatible URLs)
 
 - `/` — Live dashboard, search (`/` or `⌘K`), bento telemetry, latest blocks & transactions
-- `/blocks` & `/block/{number}` — Blocks list, gas utilization, MEV/blob details, and `ethlambda` Consensus tab
+- `/blocks`, `/blocks_forked`, & `/block/{number}` — Blocks list, reorged/forked blocks, gas utilization, MEV/blob details, and `ethlambda` Consensus tab
+- `/charts` — Network charts & daily transaction history backed by ClickHouse / PostgreSQL
 - `/txs`, `/txsInternal`, & `/tx/{hash}` — Overview, decoded Input Data, Logs (`Hex`/`Dec`), **Net Balance Changes Matrix**, Internal Txns, and Call Trace
 - `/address/{addr}` — Live balance, ENS badge, transactions, internal txns, token transfers, CSV export, and **`Contract ✓`** (`Code`, `Read`, `Write`, `Read as Proxy`, `Write as Proxy`)
 - `/token/{addr}` & `/token/{addr}?a={holder}` — Token metadata, transfers, top holders, and filtered live `balanceOf()`
 - `/simulate` — Interactive transaction simulator (`eth_call` + `eth_estimateGas` + `debug_traceCall`)
 - `/beacon`, `/gastracker`, `/unitconverter`, `/verifyContract`, `/apis`
+
+### Data Backfill & Bulk Import CLI
+
+```bash
+# Parallel historical block ingestion into ClickHouse + PostgreSQL
+ethrex-scan backfill --from-block 22000000 --to-block 22001000 --concurrency 16
+
+# Warm local PostgreSQL cache with Top Mainnet verified contracts (+ proxy implementations)
+ethrex-scan import-contracts --top-mainnet --postgres-url "$DATABASE_URL"
+
+# Bulk-import Verifier Alliance / Sourcify JSONL exports or community labels
+ethrex-scan import-contracts --jsonl ./contracts.jsonl --postgres-url "$DATABASE_URL"
+ethrex-scan import-labels --file ./labels.json --postgres-url "$DATABASE_URL"
+```
 
 ### Drop-In Etherscan V1 / V2 & REST API
 
@@ -143,7 +158,7 @@ curl -X POST http://localhost:3000/api/v1/simulate \
 flowchart LR
     EL["ethrex (EL)"] --> IDX["crates/indexer"]
     CL["ethlambda (CL)"] --> IDX
-    IDX --> STORE["crates/storage (Memory + ClickHouse)"]
+    IDX --> STORE["crates/storage (Memory + Postgres + ClickHouse)"]
     STORE --> API["crates/api (Etherscan V2 + REST + SSE)"]
     STORE --> WEB["crates/web (Maud SSR UI)"]
     VER["crates/verifier (Sourcify v2 + Proxy + ENS)"] --> WEB
@@ -158,11 +173,12 @@ ethrex-scan/
 ├── crates/
 │   ├── primitives/             # EIP-55 Address, H256, Block, Tx, Logs, Formatters, Labels
 │   ├── ethrex-client/          # Async HTTP + Unix IPC ethrex client & ethlambda Beacon API client
-│   ├── storage/                # ExplorerStore trait + MemoryStore + ClickHouseStore
+│   ├── storage/                # ExplorerStore trait + MemoryStore + PostgresStore + ClickHouseStore + HybridStore
 │   ├── decoder/                # ABI encode/decode, revert decoder, OpenChain 4byte, ERC-20/721/1155
 │   ├── verifier/               # Sourcify v2/v1 verifier, EIP-1167/1967/Beacon/OZ proxy detector, ENS
 │   ├── debugger/               # Net Balance Changes matrix + live ethrex Tx Simulator
-│   ├── indexer/                # Reorg-aware tailer, token metadata enricher, live ETH/USD price
+│   ├── indexer/                # Reorg-aware tailer, finality promoter, token metadata enricher, live ETH/USD price
+│   ├── backfill/               # Parallel historical range backfiller + Verifier Alliance/Sourcify & label importers
 │   ├── api/                    # Etherscan V1/V2 API + REST v1 + Contract Read/Encode + SSE
 │   └── web/                    # Compile-time Rust SSR (Maud) UI + progressive JS
 ├── testnet/                    # Private ethrex --dev genesis (Chain ID 31338) & launcher

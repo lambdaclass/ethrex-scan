@@ -41,6 +41,7 @@ pub fn router(state: WebState) -> Router {
         .route("/assets/app.css", get(serve_css))
         .route("/assets/app.js", get(serve_js))
         .route("/blocks", get(blocks_list))
+        .route("/blocks_forked", get(forked_blocks_list))
         .route("/block/{id}", get(block_detail))
         .route("/txs", get(txs_list))
         .route("/txsInternal", get(internal_txs_list))
@@ -51,6 +52,7 @@ pub fn router(state: WebState) -> Router {
         .route("/tokens", get(tokens_list))
         .route("/tokentxns", get(tokentxns_list))
         .route("/beacon", get(beacon_status))
+        .route("/charts", get(charts_page))
         .route("/simulate", get(simulate_view))
         .route("/unitconverter", get(unit_converter))
         .route("/gastracker", get(gas_tracker))
@@ -559,6 +561,18 @@ async fn apis_docs(State(state): State<WebState>) -> HtmlPage {
 #[derive(Deserialize)]
 struct SearchParams {
     q: Option<String>,
+}
+
+async fn charts_page(State(state): State<WebState>) -> HtmlPage {
+    let stats = state.store.get_stats().await.unwrap();
+    let backend = state.store.backend_name();
+    pages::charts_page(&stats, &backend)
+}
+
+async fn forked_blocks_list(State(state): State<WebState>) -> HtmlPage {
+    let stats = state.store.get_stats().await.unwrap();
+    let forked = state.store.list_forked_blocks(50).await.unwrap_or_default();
+    pages::forked_blocks_page(&stats, &forked)
 }
 
 async fn search_redirect(

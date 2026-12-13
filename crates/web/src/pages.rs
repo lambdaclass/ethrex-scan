@@ -9,10 +9,10 @@ use ethrex_scan_decoder::{
     AbiFunction, DecodedCalldata, parse_abi_functions, split_calldata_words,
 };
 use ethrex_scan_primitives::{
-    Address, Block, CallTrace, ChainStats, ContractInfo, InternalTx, TokenHolder, TokenInfo,
-    TokenTransfer, Transaction, WEI_PER_GWEI, format_age, format_eth, format_eth_short,
+    Address, Block, CallTrace, ChainStats, ContractInfo, ForkedBlock, InternalTx, TokenHolder,
+    TokenInfo, TokenTransfer, Transaction, WEI_PER_GWEI, format_age, format_eth, format_eth_short,
     format_gwei, format_price_usd, format_token_amount, format_u64_commas, format_usd, format_utc,
-    format_utc_long, lookup_known_token, lookup_label,
+    format_utc_long, lookup_known_token, lookup_label_record,
 };
 use ethrex_scan_storage::PageResult;
 use maud::{Markup, PreEscaped, html};
@@ -1130,7 +1130,7 @@ pub fn address_page(
     active_tab: &str,
 ) -> HtmlPage {
     let checksum = address.to_checksum();
-    let label = lookup_label(&address);
+    let label = lookup_label_record(&address);
     let is_code_section = matches!(
         active_tab,
         "code" | "read" | "write" | "readProxy" | "writeProxy"
@@ -1162,9 +1162,9 @@ pub fn address_page(
                         @if let Some(ens) = ens_name {
                             span class="pill pill-success" { "ENS: " (ens) }
                         }
-                        @if let Some(lbl) = label {
+                        @if let Some(lbl) = &label {
                             span class=(if lbl.is_warning { "pill pill-fail" } else { "label-tag" }) {
-                                (lbl.name)
+                                (lbl.name_tag)
                             }
                             span class="pill xsmall" { (lbl.category) }
                         }
@@ -1178,9 +1178,9 @@ pub fn address_page(
                 }
             }
 
-            @if let Some(lbl) = label && lbl.is_warning {
+            @if let Some(lbl) = &label && lbl.is_warning {
                 div class="warning-banner" {
-                    "Security Alert: This address is flagged as \"" (lbl.name) "\" (" (lbl.category) "). Exercise extreme caution."
+                    "Security Alert: This address is flagged as \"" (lbl.name_tag) "\" (" (lbl.category) "). Exercise extreme caution."
                 }
             }
 
@@ -1219,8 +1219,8 @@ pub fn address_page(
                         @if let Some(ens) = ens_name {
                             span class="pill pill-success" { (ens) }
                         }
-                        @if let Some(lbl) = label {
-                            span class="label-tag" { (lbl.name) }
+                        @if let Some(lbl) = &label {
+                            span class="label-tag" { (lbl.name_tag) }
                         } @else if ens_name.is_none() {
                             span class="muted small" { "Not labeled yet" }
                         }
@@ -2137,6 +2137,138 @@ pub fn simulate_page(stats: &ChainStats, prefill_tx: Option<&Transaction>) -> Ht
         }
     };
     page_shell("Transaction Simulator", stats, "apis", true, body)
+}
+
+pub fn charts_page(stats: &ChainStats, storage_backend: &str) -> HtmlPage {
+    let total_chart_txs: u64 = stats.daily_tx_history.iter().map(|d| d.tx_count).sum();
+    let max_day: u64 = stats
+        .daily_tx_history
+        .iter()
+        .map(|d| d.tx_count)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+
+    let body = html! {
+        div class="container" {
+            div class="page-header" {
+                div {
+                    h1 class="page-title" { "Network Charts & Statistics" }
+                    p class="muted small" {
+                        "Live daily transaction history and chain telemetry backed by "
+                        code { (storage_backend) }
+                        "."
+                    }
+                }
+                a href="/api/v1/charts" class="icon-btn" { "JSON API →" }
+            }
+
+            div class="summary-grid-3" {
+                div class="card card-body" {
+                    div class="stat-label" { "Indexed Blocks" }
+                    div class="stat-value mono" { (format_u64_commas(stats.indexed_blocks)) }
+                }
+                div class="card card-body" {
+                    div class="stat-label" { "Indexed Transactions" }
+                    div class="stat-value mono" { (format_u64_commas(stats.indexed_txs)) }
+                }
+                div class="card card-body" {
+                    div class="stat-label" { "Live Throughput / Base Fee" }
+                    div class="stat-value mono" {
+                        (format!("{:.1} TPS", stats.tps))
+                        " · "
+                        (format_gwei(stats.base_fee_wei)) " Gwei"
+                    }
+                }
+            }
+
+            div class="card" style="margin-top:16px;" {
+                div class="card-header" {
+                    span { "Daily Transaction History (" (stats.daily_tx_history.len()) " Days)" }
+                    span class="xsmall muted mono" { "Total: " (format_u64_commas(total_chart_txs)) " txns" }
+                }
+                div class="card-body" {
+                    @if stats.daily_tx_history.is_empty() {
+                        p class="muted small" {
+                            "No historical daily buckets yet. Run with PostgreSQL or ClickHouse (or `ethrex-scan backfill`) to populate multi-day network charts."
+                        }
+                    } @else {
+                        div style="display:flex;flex-direction:column;gap:8px;" {
+                            @for d in &stats.daily_tx_history {
+                                @let pct = ((d.tx_count as f64 / max_day as f64) * 100.0).clamp(2.0, 100.0);
+                                div style="display:grid;grid-template-columns:110px 1fr 110px;align-items:center;gap:12px;" {
+                                    span class="mono small muted" { (d.date) }
+                                    div style="height:18px;background:var(--bg-subtle);border-radius:4px;overflow:hidden;border:1px solid var(--border);" {
+                                        div style=(format!("height:100%;width:{pct:.1}%;background:var(--accent);")) {}
+                                    }
+                                    span class="mono small" style="text-align:right;font-weight:600;" {
+                                        (format_u64_commas(d.tx_count))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    page_shell("Charts & Statistics", stats, "blocks", true, body)
+}
+
+pub fn forked_blocks_page(stats: &ChainStats, forked: &[ForkedBlock]) -> HtmlPage {
+    let body = html! {
+        div class="container" {
+            div class="page-header" {
+                div {
+                    h1 class="page-title" { "Forked Blocks (Reorgs)" }
+                    p class="muted small" {
+                        "Non-canonical blocks detected during execution chain reorganizations before ethlambda finality."
+                    }
+                }
+                a href="/api/v1/blocks/forked" class="icon-btn" { "JSON API →" }
+            }
+
+            div class="card" {
+                div class="card-header" {
+                    span { "Recorded Non-Canonical Blocks (" (forked.len()) ")" }
+                    span class="xsmall muted" { "Finalized Height: #" (format_u64_commas(stats.finalized_block)) }
+                }
+                div class="table-wrap" {
+                    table class="data-table" {
+                        thead {
+                            tr {
+                                th { "Block" }
+                                th { "Age" }
+                                th { "Txns" }
+                                th { "Orphaned Block Hash" }
+                                th { "Parent Hash" }
+                            }
+                        }
+                        tbody {
+                            @if forked.is_empty() {
+                                tr {
+                                    td colspan="5" style="text-align:center;padding:28px;" class="muted" {
+                                        "No reorged/forked blocks observed yet. Canonical chain is clean."
+                                    }
+                                }
+                            } @else {
+                                @for fb in forked {
+                                    tr {
+                                        td class="mono" { "#" (format_u64_commas(fb.block_number)) }
+                                        td class="muted small" title=(format_utc(fb.timestamp)) { (format_age(fb.timestamp)) }
+                                        td class="mono" { (fb.tx_count) }
+                                        td class="mono small" { (fb.block_hash.short()) }
+                                        td class="mono small muted" { (fb.parent_hash.short()) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    page_shell("Forked Blocks", stats, "blocks", true, body)
 }
 
 pub fn not_found_page(stats: &ChainStats, query: &str) -> HtmlPage {
