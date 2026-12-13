@@ -8,11 +8,13 @@ Dual-licensed under **MIT** and **Apache-2.0**.
 
 ## Why ethrex-scan?
 
-- **Exact Etherscan UI/UX muscle memory, zero ads**: Identical scannable layout, header dropdowns, icon-prefixed overview card, eye-icon Tx quick preview popover, URL routes (`/block/N`, `/tx/0x...`, `/address/0x...`, `/token/0x...?a=0x...`), `Age`/`UTC` & `Txn Fee`/`Gas Price` header toggles, `IN`/`OUT`/`SELF` pills, `View Input As` switcher, `Hex`/`Dec` log toggles, inline token transfers, and decoded transaction actions.
-- **Fastest possible Rust web stack**: Compile-time checked HTML rendering (`maud` + `axum`) renders full SEO-ready pages in tens of microseconds with zero SPA spinner lag and `<3 KB` of progressive JS.
-- **100% LambdaClass EL + CL backend**: Connects to **`ethrex`** (HTTP JSON-RPC or Unix IPC for `eth_getBlockReceipts`, `debug_traceTransaction`, `eth_blobBaseFee`, `eth_getBalance`, `eth_getCode`) and **`ethlambda`** (Beacon API `:5052` for live slots, finalized/justified epochs, and consensus block headers).
+- **Zero-friction explorer flows, original editorial design, zero ads**: Identical high-density routes (`/block/N`, `/tx/0x...`, `/address/0x...`, `/token/0x...?a=0x...`, `/txsInternal`), `Age`/`UTC` & `Txn Fee`/`Gas Price` header toggles, eye-icon Tx quick preview popover, `IN`/`OUT`/`SELF` pills, `View Input As` switcher, `Hex`/`Dec` log toggles, live Sourcify v2 verified contracts, automatic proxy detection, interactive Read/Write Contract (and Read/Write as Proxy), pure on-chain ENS resolution, and decoded transaction actions.
+- **Fastest possible Rust web stack**: Compile-time checked HTML rendering (`maud` + `axum`) renders full SEO-ready pages in tens of microseconds with zero SPA spinner lag and `<6 KB` of progressive JS.
+- **100% LambdaClass EL + CL backend**: Connects to **`ethrex`** (HTTP JSON-RPC or Unix IPC for `eth_getBlockReceipts`, `debug_traceTransaction`, `eth_blobBaseFee`, `eth_getBalance`, `eth_getCode`, `eth_getStorageAt`) and **`ethlambda`** (Beacon API `:5052` for live slots, finalized/justified epochs, and consensus block headers).
 - **Hybrid ClickHouse + Hot Memory / PostgreSQL storage**: Sub-millisecond hot-head reads with columnar ClickHouse persistence for full Mainnet history.
 - **Drop-in Etherscan V1 / V2 API**: `/api` and `/v2/api` compatibility alongside modern `/api/v1/*` REST and `/events/live` SSE endpoints.
+
+See [ROADMAP.md](ROADMAP.md) for the full competitive strategy & milestone plan, and [PARITY.md](PARITY.md) for the live Etherscan feature-parity checklist.
 
 ---
 
@@ -85,18 +87,23 @@ ethrex-scan/
 ├── cmd/ethrex-scan/       # Main binary (Axum server + live indexer + CLI)
 ├── crates/
 │   ├── primitives/        # EIP-55 Address, H256, Block, Tx, Logs, Formatters, Mainnet Labels
-│   ├── ethrex-client/     # Async HTTP + Unix IPC JSON-RPC client for ethrex
-│   ├── storage/           # ExplorerStore trait + MemoryStore + ClickHouseStore
-│   ├── decoder/           # 4byte method decoder, ERC-20/721/1155 transfer parser, Tx Actions
-│   ├── indexer/           # Reorg-aware live tailer + on-demand historical ethrex fetcher
-│   ├── api/               # Etherscan V1/V2 drop-in API + REST v1 + Live SSE
-│   └── web/               # Compile-time Rust SSR (Maud) Etherscan-parity UI
+│   ├── ethrex-client/     # Async HTTP + Unix IPC ethrex RPC client & ethlambda Beacon API client
+│   ├── storage/           # ExplorerStore trait + MemoryStore + ClickHouseStore (reads & writes)
+│   ├── decoder/           # ABI input/output/revert decoder, OpenChain 4byte lookup, ERC-20/721/1155 parser
+│   ├── verifier/          # Sourcify v2/v1 verifier, EIP-1167/1967/Beacon/OZ proxy detector, on-chain ENS
+│   ├── indexer/           # Reorg-aware live tailer, token enricher, live ETH/USD price, on-demand RPC fetcher
+│   ├── api/               # Etherscan V1/V2 drop-in API + REST v1 + Contract Read/Encode + Live SSE
+│   └── web/               # Compile-time Rust SSR (Maud) Warm Editorial UI
+├── testnet/               # Private ethrex --dev testnet genesis (Chain ID 31338) & 1-command launcher
 ├── migrations/
 │   ├── clickhouse/        # Partitioned ClickHouse ledger DDL
 │   └── postgres/          # Verified contracts, labels, and token registry DDL
 ├── Dockerfile
-├── docker-compose.yml     # Full Mainnet stack (ethrex + lighthouse + ClickHouse + Postgres)
-└── flake.nix              # Reproducible Nix build & devShell
+├── docker-compose.yml     # Full Mainnet stack (ethrex + ethlambda + ClickHouse + Postgres + Valkey)
+├── docker-compose.testnet.yml
+├── flake.nix              # Reproducible Nix build, devShell & testnet/mainnet apps
+├── ROADMAP.md             # Competitive research, SLAs, milestones (M0–M7) & infra blueprint
+└── PARITY.md              # Feature-by-feature Etherscan parity tracker
 ```
 
 ---

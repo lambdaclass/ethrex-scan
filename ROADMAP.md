@@ -1,0 +1,136 @@
+# ethrex-scan Roadmap
+
+**Mission:** Build the fastest, most transparent, open-source Ethereum block explorer—combining **Etherscan's zero-friction flows and completeness**, **Otterscan's raw speed**, **Tenderly/Phalcon's transaction debugging**, and a **100% LambdaClass Rust stack (`ethrex` EL + `ethlambda` CL)** with zero ads and zero paywall hostility.
+
+---
+
+## 1. Competitive Landscape & Strategic Edge (2026)
+
+| Competitor | What They Win On | Structural Weaknesses | How `ethrex-scan` Wins |
+| :--- | :--- | :--- | :--- |
+| **Etherscan** | Complete Mainnet history, API v2 (`chainid` across 60+ chains + `agent_help`), EIP-7702 & Blob views, massive address labels, ubiquitous muscle memory | Closed-source, ad-heavy legacy UI, restrictive paid API tiers, shallow internal tx/debugging UX, proprietary verification silo | **Same zero-friction flows** in a crisp ad-free editorial UI; 100% open source; generous Etherscan V2 API; embedded `ethrex-levm` debugging; open Git-backed labels |
+| **Blockscout** | Open-source, rollup/L2 default, evolving toward Rust microservices (`blockscout-rs`: `smart-contract-verifier`, `eth-bytecode-db`, `bens`, `stats`, `user-ops-indexer`) | Heavy Elixir + PostgreSQL core bloats to 25–45 TB on Mainnet; SPA spinner latency on mega-addresses; operational complexity across 10+ microservices; noisy scam tokens | **100% Rust end-to-end** (zero Elixir/JS split, microsecond compile-time SSR); **ClickHouse** columnar ledger (~8x smaller, <50ms mega-address queries); strict spam filtering |
+| **Otterscan** | Instant local node speed, zero ads, clean call traces, Sourcify-native | No public Etherscan V2 API, no token holder rankings/analytics, requires local archive RPC | Matches Otterscan's instant feel & zero ads while delivering full indexed history, holders, analytics, and V2 API |
+| **Tenderly / Phalcon** | Best-in-class decoded call trees, net balance changes, storage state diffs, tx simulation | Closed-source, expensive ($500+/mo), not a public block explorer | Embeds **`ethrex-levm`** directly in the explorer for free, open-source call trees, state diffs, and 1-click tx simulation |
+| **Routescan** | Familiar explorer flows across multichain/subnets | Closed managed backend, not self-hostable | Parameterized `chain_id` architecture supporting Ethereum Mainnet, `ethrex` L2s, and self-hosted appchains |
+
+---
+
+## 2. Target Engineering SLAs & Benchmarks
+
+We measure competitiveness objectively—not by guesswork:
+
+| Metric | Target SLA | Verification Method |
+| :--- | :--- | :--- |
+| **SSR Page Render (p95)** | `< 50 ms` (Blocks, Txs, Home) | `oha` / `wrk` benchmark suite |
+| **Mega-Address Load (USDT / Uniswap Router)** | `< 80 ms` (p95) | ClickHouse partitioned `address_transactions` benchmark |
+| **Live Chain-Tip Indexing Lag** | `< 500 ms` from `ethrex` head | End-to-end slot timestamp delta telemetry |
+| **Full Mainnet Storage Footprint** | `< 6 TB` (ClickHouse ZSTD + PG metadata) | Production Mainnet backfill audit |
+| **Etherscan V2 API Parity** | `100%` field match on 50 golden Mainnet fixtures | Automated differential CI harness |
+| **Foundry / Hardhat Compatibility** | `forge verify-contract` & `cast` pass unmodified | Live E2E CI test against local `ethrex` testnet |
+| **Page Weight (JS Payload)** | `< 10 KB` gzipped (zero SPA bloat) | CI bundle size check |
+
+---
+
+## 3. Phased Milestones
+
+### Milestone 0 — Core Foundation & LambdaClass Stack ✅ *Done*
+- [x] Cargo workspace (`primitives`, `ethrex-client`, `storage`, `decoder`, `indexer`, `api`, `web`, `cmd/ethrex-scan`) dual-licensed `MIT OR Apache-2.0`
+- [x] Native **`ethrex`** HTTP JSON-RPC & Unix IPC client + **`ethlambda`** Beacon API client (`:5052`)
+- [x] Reorg-aware live block & receipt indexer with on-demand historical RPC fallback
+- [x] Zero-ad compile-time Rust SSR UI (`maud` + `axum`) with Warm Editorial Paper + Burnt Orange visual identity (Light & Dark modes) preserving Etherscan flows and micro-UX (`Age`/`UTC`, `Txn Fee`/`Gas Price`, eye preview popover, `IN`/`OUT`/`SELF` pills, `/` & `⌘K` search)
+- [x] Docker Compose stacks (Full Mainnet `ethrex` + `ethlambda` + ClickHouse + Postgres + Valkey; Private Testnet; Local Dev) + Nix Flake (`nix develop`, `nix run .#testnet`, `nix run .#mainnet`)
+- [x] Private `ethrex --dev` testnet (`testnet/genesis.json`, Chain ID `31338`, pre-funded dev accounts)
+
+### Milestone 1 — P0 Dealbreakers v1 ✅ *Done*
+- [x] **Sourcify v2 + v1 Live Verification** (`crates/verifier`) fetching multi-file sources, compiler metadata, and ABIs automatically
+- [x] **Automatic Proxy Detection**: EIP-1167 minimal clones, EIP-1967 logic & beacon slots, OpenZeppelin Legacy (verified live on USDC `FiatTokenProxy`)
+- [x] **Interactive Contract Tab**: `Code | Read Contract | Write Contract | Read as Proxy | Write as Proxy` with live `eth_call` backend and browser wallet connect (Rabby / MetaMask)
+- [x] **Pure On-Chain ENS Forward & Reverse Resolution** (search `vitalik.eth`, display `.eth` badges via `eth_call`, zero external API keys)
+- [x] **Full ABI Input Data Table & Revert Decoder** (`Error(string)`, `Panic(uint256)`, custom errors) + live **OpenChain 4-byte** function/event lookup
+- [x] **On-Chain ERC-20 Token Enricher** (`name`, `symbol`, `decimals`, `totalSupply`), **Top Holders** tab, and live `balanceOf()` on `/token/{addr}?a={holder}`
+- [x] **Internal Transactions Views** (`/txsInternal`, `/tx/{hash}?tab=internaltx`, `/address/{addr}?tab=internaltx`)
+- [x] **ClickHouse Read Queries** (`SELECT ... FORMAT JSONEachRow`) + live ETH/USD spot price feed
+- [x] **Expanded Etherscan V1/V2 API** (`balance`, `balancemulti`, `txlist`, `txlistinternal`, `tokentx`, `tokennfttx`, `token1155tx`, `tokenbalance`, `getabi`, `getsourcecode`, `verifysourcecode`, `checkverifystatus`, `getstatus`, `gettxreceiptstatus`, `getblockreward`, `getblockcountdown`, `getLogs`, `gasoracle`, `ethprice`, full `proxy` `eth_*`)
+
+---
+
+### Milestone 2 — Production Storage, Historical Backfill & Verifier Alliance Sync (Weeks 1–4)
+*Goal: Eliminate cold-start gaps and handle full 22M+ block Ethereum Mainnet history durably.*
+- [ ] **PostgreSQL Repository (`sqlx`)**: Persist `verified_contracts`, `tokens`, `address_labels`, `verification_jobs`, `api_keys`, and `unfinalized_blocks`
+- [ ] **Two-Tier Finality & Reorg Router**: Store unfinalized window (`head - 64` slots, anchored to `ethlambda` finalized checkpoints) in Postgres/Valkey; flush finalized batches immutably into ClickHouse with zero mutation penalties
+- [ ] **Direct `ethrex` High-Speed Historical Backfill Engine (`crates/backfill`)**:
+  - Parallel bulk importer reading directly from `ethrex` DB / Cryo Parquet exports into ClickHouse at 100k–500k+ rows/sec
+  - Dedicated `address_token_transfers`, `logs`, and `internal_traces` ClickHouse tables with bloom/minmax skipping indexes
+- [ ] **Verifier Alliance v2 Parquet Bulk Sync**:
+  - Scheduled importer syncing `s3://verifier-alliance-parquet-export/v2/` (`export.verifieralliance.org`) directly into local PostgreSQL + object storage (S3/R2/MinIO) so hundreds of thousands of Mainnet contracts resolve locally in <5ms with zero external Sourcify dependency
+- [ ] **ClickHouse Materialized Views**: Real-time 14-day & all-time charts (daily txs, gas prices, burnt ETH, active addresses, top gas guzzlers)
+
+### Milestone 3 — Sandboxed Compiler Verification & Bytecode Intelligence (Weeks 5–8)
+*Goal: 100% drop-in `forge verify-contract` and Hardhat verification without external dependencies.*
+- [ ] **Isolated Compiler Sandbox (`deploy/verifier-sandbox`)**: Rootless, network-disabled, CPU/RAM-capped `solc` & `vyper` execution workers supporting `standard-json-input`, multi-file, and flattened Solidity/Vyper
+- [ ] **Exact + Partial Bytecode Matching**: CBOR metadata stripping + immutable reference masking + **Cross-Chain Bytecode DB** for automatic **Similar Contracts** verification (factory clones verified instantly!)
+- [ ] **Extended Proxy Standards**: Diamond Proxies (**EIP-2535** multi-facet ABI merging!), Gnosis Safe master copies, and custom `implementation()` getters
+- [ ] **Syntax-Highlighted Source Viewer & Storage Layout Inspector**: Server-side Rust syntax highlighting (`syntect` / `tree-sitter`) with line numbers, file tree, and decoded constructor arguments
+- [ ] **Real Tooling CI Gate**: Automated `forge verify-contract`, `cast etherscan-source`, and Hardhat verification tests running against our local `ethrex` testnet on every PR
+
+### Milestone 4 — Embedded `ethrex-levm` Debugger & Simulator (Weeks 9–12)
+*Goal: Deliver Tenderly/Phalcon-grade transaction comprehension for free inside Etherscan's familiar `/tx/{hash}` flow.*
+- [ ] **Direct `ethrex-levm` Inspector Integration (`crates/debugger`)**:
+  - Execute transactions against `ethrex` historical state to produce rich execution traces without storing 50 TB of raw opcodes
+  - Cache hot debug traces in Valkey / S3
+- [ ] **Interactive Call Tree Tab**: Nested `CALL`/`DELEGATECALL`/`STATICCALL`/`CREATE2` tree with decoded function names, arguments, return values, gas per frame, and exact failing frame / Solidity line highlighting
+- [ ] **Net Balance Changes Matrix**: Single consolidated table showing net ETH + ERC-20 + NFT deltas per address (instead of mentally summing 40 Transfer logs)
+- [ ] **Decoded Storage State Diffs**: Map modified storage slots back to Solidity state variable names (`oldValue → newValue`) using verified contract storage layouts
+- [ ] **1-Click Replay & Simulate Tool (`/simulate`)**: Modify `from`, `to`, `value`, `calldata`, or `blockNumber` and simulate execution via `ethrex-levm` in milliseconds
+
+### Milestone 5 — Modern Ethereum Protocol & DeFi Intelligence (Months 4–5)
+*Goal: Best-in-class support for 2025/2026 Ethereum upgrades (Pectra, Fusaka, Amsterdam, Blobs, AA).*
+- [ ] **Pectra / EIP-7702 First-Class Views**:
+  - Type `0x04` Set-Code transaction decoding & Authorization List viewer (`[chain_id, address, nonce, signer]`)
+  - Delegated EOA indicator & target contract link on `/address/{addr}`
+- [ ] **EIP-4844 / PeerDAS Blob Explorer**:
+  - `/blobs` & `/blob/{versioned_hash}` pages backed by `ethlambda` KZG commitments + `ethrex` blob gas metrics
+  - L2 Rollup blob submitter leaderboard (Base, Arbitrum, Optimism, Scroll, Linea, zkSync, ethrex L2s)
+- [ ] **ERC-4337 Account Abstraction**: Dedicated `UserOperations` indexer, EntryPoint decoding, bundler & paymaster attribution
+- [ ] **Rich DeFi `Transaction Action` Engine**: Rule-based Rust decoders for Uniswap V2/V3/V4, Curve, Balancer, 1inch, CoW Swap, Aave V2/V3, Compound, Lido, EigenLayer, Seaport/Blur, L2 bridges, ENS, and Safe multisigs
+- [ ] **Live Mempool (`/txsPending`)**: Stream pending transactions from `ethrex` txpool with dropped/replaced/speed-up tx tracking
+- [ ] **MEV & Builder Analytics**: Block builder profitability, proposer fee breakdown, sandwich/arbitrage tagging, and forked/reorged blocks (`/blocks_forked`)
+
+### Milestone 6 — Open Labels, Security, Portfolios & Power Tools (Months 5–6)
+*Goal: Break Etherscan's proprietary label moat and cover every daily power-user utility.*
+- [ ] **Open Community Labels Registry (`labels/`)**: Git-backed PR workflow + DefiLlama protocol registries + automated exchange-cluster & builder heuristics
+- [ ] **Live Phishing & Risk Engine**: Ingest ScamSniffer, Chainabuse, and Forta feeds for instant red warning banners & scam-token flagging
+- [ ] **Accurate Multi-Token Portfolios & Spam Filter**:
+  - Indexed ERC-20 / ERC-721 / ERC-1155 balances + live & historical USD prices (click-to-toggle tx-time vs current USD value)
+  - Liquidity & heuristic spam filter hiding fake airdrops by default
+  - NFT Inventory tab + `/nft/{addr}/{tokenId}` metadata & media viewer
+- [ ] **Essential Power Tools**:
+  - **Token Approvals Checker & Revoker (`/tokenapprovalchecker`)**
+  - **Advanced Filter (`/advanced-filter`)** (multi-criteria filter + bulk CSV export)
+  - **Top Accounts (`/accounts`)**, **Address Analytics**, & **Network Charts (`/charts`)**
+  - **Broadcast Raw Tx (`/pushTx`)**, **Verified Signatures (`/verifiedSignatures`)**, **Contract Diff Checker (`/contractdiffchecker`)**, & **Bytecode-to-Opcode Disassembler (`/opcode-tool`)**
+
+### Milestone 7 — Multi-Chain, AI Agents, Differential Parity CI & Distribution (Month 7+)
+*Goal: Scale adoption across Ethereum Mainnet, L2s, developers, and AI agents.*
+- [ ] **Unified Multi-Chain (`chainid`) Engine**: Single deployment indexing Ethereum Mainnet, Sepolia, Hoodi, `ethrex` L2 rollups, and arbitrary EVM chains under unified `/v2/api?chainid=...`
+- [ ] **AI-Agent-Native Explorer**:
+  - Structured `agent_help` hints in API responses (matching & exceeding Etherscan V2)
+  - Built-in **MCP Server** exposing verified source code, decoded transactions, traces, and state diffs directly to coding agents
+- [ ] **Optional Privacy-First Accounts**: Private name tags, address watchlists (webhook / Telegram / email alerts), and free/generous API key portal
+- [ ] **Automated Differential Parity CI Suite**: Field-by-field comparison against 50 golden Mainnet "boss-fight" fixtures + latency benchmarks
+- [ ] **1-Click Browser Extension**: Open-source Chrome/Firefox extension redirecting `etherscan.io/*` → `ethrex-scan`
+
+---
+
+## 4. Production Mainnet Infrastructure Blueprint (Bare-Metal NVMe)
+
+Hosting full Mainnet on cloud hyperscalers (AWS/GCP EBS + RDS) costs `$5,000–$15,000/mo`. Bare-metal NVMe (Hetzner / Latitude / OVH) cuts this by **~8x**:
+
+| Node | Role | Target Spec | Est. Cost / Mo |
+| :--- | :--- | :--- | :--- |
+| **Node 1** | **`ethrex` (EL) + `ethlambda` (CL)** | 16–24 cores, 128 GB RAM, 2× 3.84 TB NVMe | ~$180–$280 |
+| **Node 2** | **ClickHouse + PostgreSQL + Valkey** | 24–32 cores, 128–256 GB RAM, 4× 3.84 TB NVMe | ~$300–$500 |
+| **Node 3** | **`ethrex-scan` (Web + API) + Verifier Sandbox** | 16 cores, 64 GB RAM, 1 TB NVMe | ~$100–$180 |
+| **Edge** | **Cloudflare R2 + CDN + WAF** | Source bundles, cached traces, DDoS protection | ~$20–$60 |
+| **Total** | **Full Ethereum Mainnet Archive + Explorer** | **22M+ blocks + traces + verified contracts** | **~$600–$1,020/mo** |
