@@ -33,7 +33,11 @@ struct Args {
     ethrex_rpc: String,
 
     /// ethlambda consensus client Beacon API URL (e.g. http://127.0.0.1:5052)
-    #[arg(long, env = "ETHLAMBDA_BEACON_URL", default_value = "http://127.0.0.1:5052")]
+    #[arg(
+        long,
+        env = "ETHLAMBDA_BEACON_URL",
+        default_value = "http://127.0.0.1:5052"
+    )]
     ethlambda_beacon: String,
 
     /// Optional ClickHouse HTTP URL (e.g. http://127.0.0.1:8123) for durable Mainnet storage
@@ -66,7 +70,9 @@ async fn main() -> Result<()> {
     let beacon = if args.ethlambda_beacon.trim().is_empty() {
         None
     } else {
-        Some(Arc::new(EthlambdaClient::new(args.ethlambda_beacon.clone())))
+        Some(Arc::new(EthlambdaClient::new(
+            args.ethlambda_beacon.clone(),
+        )))
     };
 
     let store: Arc<dyn ExplorerStore> = if let Some(ch_url) = args.clickhouse_url {
@@ -78,7 +84,9 @@ async fn main() -> Result<()> {
             "Ethereum Mainnet".to_string(),
         ))
     } else {
-        info!("Using fast in-memory indexed store (pass --clickhouse-url for persistent ClickHouse)");
+        info!(
+            "Using fast in-memory indexed store (pass --clickhouse-url for persistent ClickHouse)"
+        );
         Arc::new(MemoryStore::new(1, "Ethereum Mainnet".to_string()))
     };
 

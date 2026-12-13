@@ -288,7 +288,10 @@ impl EthrexClient {
             .await
     }
 
-    pub async fn get_block_receipts(&self, number: u64) -> Result<Option<Vec<RpcReceipt>>, RpcError> {
+    pub async fn get_block_receipts(
+        &self,
+        number: u64,
+    ) -> Result<Option<Vec<RpcReceipt>>, RpcError> {
         let tag = format!("0x{number:x}");
         self.call("eth_getBlockReceipts", json!([tag])).await
     }
@@ -383,5 +386,28 @@ impl EthrexClient {
             )
             .await?;
         Ok(CallTrace::from(raw))
+    }
+
+    pub async fn debug_trace_call(
+        &self,
+        call_obj: Value,
+        block_tag: &str,
+    ) -> Result<CallTrace, RpcError> {
+        let raw: RawCallTrace = self
+            .call(
+                "debug_traceCall",
+                json!([call_obj, block_tag, { "tracer": "callTracer" }]),
+            )
+            .await?;
+        Ok(CallTrace::from(raw))
+    }
+
+    pub async fn eth_call_obj(
+        &self,
+        call_obj: Value,
+        block_tag: &str,
+    ) -> Result<Vec<u8>, RpcError> {
+        let hex: String = self.call("eth_call", json!([call_obj, block_tag])).await?;
+        Ok(decode_hex_bytes(&hex))
     }
 }

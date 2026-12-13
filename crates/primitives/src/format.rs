@@ -66,7 +66,11 @@ pub fn format_gwei(wei: u128) -> String {
 pub fn format_price_usd(price: f64) -> String {
     let whole = price.trunc().abs() as u64;
     let cents = ((price.fract().abs()) * 100.0).round() as u64;
-    let (whole, cents) = if cents >= 100 { (whole + 1, 0) } else { (whole, cents) };
+    let (whole, cents) = if cents >= 100 {
+        (whole + 1, 0)
+    } else {
+        (whole, cents)
+    };
     format!("${}.{:02}", format_u64_commas(whole), cents)
 }
 
@@ -124,7 +128,11 @@ pub fn format_token_amount(hex_val: &str, decimals: u8) -> String {
             carry /= 10;
         }
     }
-    let dec: String = dec_digits.into_iter().rev().map(|d| (b'0' + d) as char).collect();
+    let dec: String = dec_digits
+        .into_iter()
+        .rev()
+        .map(|d| (b'0' + d) as char)
+        .collect();
     let d = decimals as usize;
     if d == 0 {
         return insert_commas(&dec);
@@ -203,12 +211,18 @@ pub fn format_utc_long(timestamp: u64) -> String {
 }
 
 pub fn parse_hex_u64(s: &str) -> u64 {
-    let stripped = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    let stripped = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
     u64::from_str_radix(stripped, 16).unwrap_or(0)
 }
 
 pub fn parse_hex_u128(s: &str) -> u128 {
-    let stripped = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    let stripped = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
     u128::from_str_radix(stripped, 16).unwrap_or(0)
 }
 

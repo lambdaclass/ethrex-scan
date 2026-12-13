@@ -4,6 +4,7 @@ use crate::layout::{
     render_address_link_subtle, render_copy_btn, render_pager, render_sparkline_svg,
 };
 use ethrex_scan_client::ConsensusBlockInfo;
+use ethrex_scan_debugger::AccountBalanceChange;
 use ethrex_scan_decoder::{
     AbiFunction, DecodedCalldata, parse_abi_functions, split_calldata_words,
 };
@@ -502,7 +503,13 @@ pub fn block_detail_page(
         }
     };
 
-    page_shell(&format!("Block #{}", block.number), stats, "blocks", true, body)
+    page_shell(
+        &format!("Block #{}", block.number),
+        stats,
+        "blocks",
+        true,
+        body,
+    )
 }
 
 pub fn tx_table(txs: &[Transaction], perspective_addr: Option<Address>) -> Markup {
@@ -643,11 +650,13 @@ pub fn txs_page(
     page_shell("Transactions", stats, "txs", true, body)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn tx_detail_page(
     stats: &ChainStats,
     tx: &Transaction,
     active_tab: &str,
     decoded_input: Option<&DecodedCalldata>,
+    balance_changes: &[AccountBalanceChange],
     internal_txs: &[InternalTx],
     trace: Option<&CallTrace>,
     trace_err: Option<&str>,
@@ -658,13 +667,23 @@ pub fn tx_detail_page(
     let raw_hex = format!("0x{}", hex::encode(&tx.input));
     let utf8_view: String = String::from_utf8_lossy(&tx.input)
         .chars()
-        .map(|c| if c.is_ascii_graphic() || c == ' ' || c == '\n' { c } else { '.' })
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' || c == '\n' {
+                c
+            } else {
+                '.'
+            }
+        })
         .collect();
 
     let body = html! {
         div class="container" {
             div class="page-header" {
                 h1 class="page-title" { "Transaction Details" }
+                a href=(format!("/simulate?tx={}", tx.hash)) class="icon-btn" {
+                    (icon_bolt())
+                    span { "Simulate / Replay Tx →" }
+                }
             }
 
             div class="tabs" {
@@ -767,32 +786,57 @@ pub fn tx_detail_page(
                 }
             } @else if active_tab == "state" {
                 div class="card" {
-                    div class="card-header" { span { "State & Net Balance Changes" } }
-                    div class="card-body" {
-                        div class="kv-row" {
-                            div class="kv-label" { "Sender ETH Delta:" }
-                            div class="kv-val" {
-                                (render_address_link(&tx.from, false)) " "
-                                span class="pill pill-fail" {
-                                    "−" (format_eth(tx.value_wei.saturating_add(fee_wei))) " ETH"
-                                }
-                                " (Value + Gas Fee)"
-                            }
-                        }
-                        @if let Some(to) = &tx.to && tx.value_wei > 0 {
-                            div class="kv-row" {
-                                div class="kv-label" { "Recipient ETH Delta:" }
-                                div class="kv-val" {
-                                    (render_address_link(to, false)) " "
-                                    span class="pill pill-success" { "+" (format_eth(tx.value_wei)) " ETH" }
+                    div class="card-header" {
+                        span { "Net Balance Changes Matrix (" (balance_changes.len()) " accounts)" }
+                        span class="xsmall muted" { "Consolidated ETH + ERC-20 + NFT deltas" }
+                    }
+                    div class="table-wrap" {
+                        table class="data-table" {
+                            thead {
+                                tr {
+                                    th { "Account" }
+                                    th { "Role" }
+                                    th { "Net Asset Changes" }
                                 }
                             }
-                        }
-                        @if !tx.token_transfers.is_empty() {
-                            div class="kv-sep" {}
-                            h3 class="small muted" { "Token Balance Flows (" (tx.token_transfers.len()) ")" }
-                            @for tt in &tx.token_transfers {
-                                (render_inline_transfer(tt))
+                            tbody {
+                                @if balance_changes.is_empty() {
+                                    tr {
+                                        td colspan="3" class="muted" style="text-align:center;padding:24px;" {
+                                            "No net balance changes recorded."
+                                        }
+                                    }
+                                }
+                                @for chg in balance_changes {
+                                    tr {
+                                        td { (render_address_link(&chg.address, true)) }
+                                        td {
+                                            @if let Some(role) = &chg.role_hint {
+                                                span class="pill" { (role) }
+                                            } @else {
+                                                span class="muted xsmall" { "Participant" }
+                                            }
+                                        }
+                                        td style="white-space:normal;" {
+                                            div style="display:flex;flex-wrap:wrap;gap:6px;" {
+                                                @for d in &chg.deltas {
+                                                    @let cls = if d.is_positive { "pill pill-success" } else { "pill pill-fail" };
+                                                    @let sign = if d.is_positive { "+" } else { "−" };
+                                                    span class=(cls) {
+                                                        (sign) (d.formatted_amount) " "
+                                                        @if let Some(taddr) = &d.token_address {
+                                                            a href=(format!("/token/{}", taddr.to_checksum())) style="color:inherit;text-decoration:underline;" {
+                                                                (d.symbol)
+                                                            }
+                                                        } @else {
+                                                            (d.symbol)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1014,7 +1058,13 @@ pub fn tx_detail_page(
         }
     };
 
-    page_shell(&format!("Transaction {}", tx.hash.short()), stats, "txs", true, body)
+    page_shell(
+        &format!("Transaction {}", tx.hash.short()),
+        stats,
+        "txs",
+        true,
+        body,
+    )
 }
 
 fn render_inline_transfer(tt: &TokenTransfer) -> Markup {
@@ -1267,7 +1317,13 @@ pub fn address_page(
         }
     };
 
-    page_shell(&format!("Address {}", address.short()), stats, "txs", true, body)
+    page_shell(
+        &format!("Address {}", address.short()),
+        stats,
+        "txs",
+        true,
+        body,
+    )
 }
 
 fn render_contract_section(
@@ -1705,7 +1761,13 @@ pub fn token_page(
         }
     };
 
-    page_shell(&format!("{name} ({symbol}) Token Tracker"), stats, "tokens", true, body)
+    page_shell(
+        &format!("{name} ({symbol}) Token Tracker"),
+        stats,
+        "tokens",
+        true,
+        body,
+    )
 }
 
 pub fn tokens_list_page(stats: &ChainStats, tokens: &[TokenInfo]) -> HtmlPage {
@@ -2002,6 +2064,79 @@ pub fn apis_page(stats: &ChainStats) -> HtmlPage {
         }
     };
     page_shell("Developer APIs", stats, "apis", true, body)
+}
+
+pub fn simulate_page(stats: &ChainStats, prefill_tx: Option<&Transaction>) -> HtmlPage {
+    let from = prefill_tx
+        .map(|t| t.from.to_checksum())
+        .unwrap_or_else(|| "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045".to_string());
+    let to = prefill_tx
+        .and_then(|t| t.to.map(|a| a.to_checksum()))
+        .unwrap_or_else(|| "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2".to_string());
+    let value_wei = prefill_tx
+        .map(|t| t.value_wei.to_string())
+        .unwrap_or_else(|| "0".to_string());
+    let data_hex = prefill_tx
+        .map(|t| format!("0x{}", hex::encode(&t.input)))
+        .unwrap_or_else(|| "0x95d89b41".to_string()); // symbol()
+    let block_tag = prefill_tx
+        .map(|t| t.block_number.saturating_sub(1).to_string())
+        .unwrap_or_else(|| "latest".to_string());
+
+    let body = html! {
+        div class="container" {
+            div class="page-header" {
+                h1 class="page-title" {
+                    (icon_bolt())
+                    "Transaction Simulator & Debugger"
+                }
+                span class="pill pill-success" { "Live ethrex eth_call + estimateGas + debug_traceCall" }
+            }
+
+            div class="feed-grid" style="margin-top:0;" {
+                div class="card card-body" {
+                    form id="sim-form" onsubmit="return runSimulation(this)" {
+                        div style="margin-bottom:12px;" {
+                            div class="stat-label" { "From (Caller Address)" }
+                            input name="from" type="text" class="fn-input" value=(from);
+                        }
+                        div style="margin-bottom:12px;" {
+                            div class="stat-label" { "To (Target Contract / Address)" }
+                            input name="to" type="text" class="fn-input" value=(to) required;
+                        }
+                        div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px;" {
+                            div {
+                                div class="stat-label" { "Value (Wei)" }
+                                input name="value_wei" type="text" class="fn-input" value=(value_wei);
+                            }
+                            div {
+                                div class="stat-label" { "Block Number or Tag" }
+                                input name="block_tag" type="text" class="fn-input" value=(block_tag);
+                            }
+                        }
+                        div style="margin-bottom:12px;" {
+                            div class="stat-label" { "Calldata (Hex)" }
+                            textarea name="data" rows="4" class="fn-input" style="resize:vertical;" { (data_hex) }
+                        }
+                        button type="submit" class="fn-btn" { "Run Simulation →" }
+                    }
+                }
+
+                div class="card" {
+                    div class="card-header" {
+                        span { "Simulation Result" }
+                        span id="sim-latency" class="xsmall muted mono" { "Ready" }
+                    }
+                    div class="card-body" id="sim-output" {
+                        p class="muted small" {
+                            "Click \"Run Simulation\" to execute against ethrex and inspect return data, gas usage, revert reasons, and execution call traces."
+                        }
+                    }
+                }
+            }
+        }
+    };
+    page_shell("Transaction Simulator", stats, "apis", true, body)
 }
 
 pub fn not_found_page(stats: &ChainStats, query: &str) -> HtmlPage {

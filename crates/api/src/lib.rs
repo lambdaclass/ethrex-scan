@@ -5,6 +5,7 @@ use axum::{
     routing::{get, post},
 };
 use ethrex_scan_client::EthrexClient;
+use ethrex_scan_debugger::{SimulationRequest, simulate_transaction};
 use ethrex_scan_decoder::{
     decode_abi_values, decode_revert_reason, encode_function_call, parse_abi_functions,
 };
@@ -13,9 +14,7 @@ use ethrex_scan_primitives::{
     Address, ContractInfo, H256, LiveEvent, TokenStandard, WEI_PER_GWEI, parse_hex_u128,
 };
 use ethrex_scan_storage::ExplorerStore;
-use ethrex_scan_verifier::{
-    SourcifyClient, VerificationJob, VerificationStatus, detect_proxy,
-};
+use ethrex_scan_verifier::{SourcifyClient, VerificationJob, VerificationStatus, detect_proxy};
 use futures::stream::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -37,7 +36,10 @@ pub struct ApiState {
 pub fn router(state: ApiState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
-        .route("/api", get(etherscan_compat_get).post(etherscan_compat_post))
+        .route(
+            "/api",
+            get(etherscan_compat_get).post(etherscan_compat_post),
+        )
         .route(
             "/v2/api",
             get(etherscan_compat_get).post(etherscan_compat_post),
@@ -54,6 +56,7 @@ pub fn router(state: ApiState) -> Router {
             "/api/v1/contract/{address}/encode",
             post(api_contract_encode),
         )
+        .route("/api/v1/simulate", post(api_simulate))
         .route("/events/live", get(live_sse))
         .with_state(state)
 }
@@ -117,10 +120,7 @@ fn err_resp(msg: &str) -> Json<EtherscanResp> {
     })
 }
 
-async fn resolve_verified_contract(
-    state: &ApiState,
-    addr: Address,
-) -> Option<ContractInfo> {
+async fn resolve_verified_contract(state: &ApiState, addr: Address) -> Option<ContractInfo> {
     if let Ok(Some(c)) = state.store.get_contract(addr).await {
         return Some(c);
     }
@@ -130,7 +130,10 @@ async fn resolve_verified_contract(
         .await
         .map(|s| s.chain_id)
         .unwrap_or(1);
-    let mut info = state.sourcify.fetch_verified_contract(chain_id, addr).await?;
+    let mut info = state
+        .sourcify
+        .fetch_verified_contract(chain_id, addr)
+        .await?;
     if let Ok(code) = state.client.get_code(addr).await
         && let Some(proxy) = detect_proxy(&state.client, addr, &code).await
     {
@@ -187,29 +190,35 @@ async fn etherscan_compat_post(
         }
 
         // First check if Sourcify already verified this contract; otherwise store submitted source
-        let chain_id = state.store.get_stats().await.map(|s| s.chain_id).unwrap_or(1);
-        let contract_info = if let Some(sf) = state.sourcify.fetch_verified_contract(chain_id, addr).await {
-            sf
-        } else {
-            ContractInfo {
-                address: addr,
-                name: contract_name,
-                compiler_version,
-                evm_version: form.get("evmversion").cloned(),
-                optimizer_enabled: form.get("optimizationUsed").map(|s| s == "1").unwrap_or(false),
-                optimizer_runs: form
-                    .get("runs")
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(200),
-                abi_json,
-                source_code,
-                source_files: Vec::new(),
-                match_type: "submitted".to_string(),
-                verified: true,
-                proxy_type: None,
-                proxy_implementation: None,
-            }
-        };
+        let chain_id = state
+            .store
+            .get_stats()
+            .await
+            .map(|s| s.chain_id)
+            .unwrap_or(1);
+        let contract_info =
+            if let Some(sf) = state.sourcify.fetch_verified_contract(chain_id, addr).await {
+                sf
+            } else {
+                ContractInfo {
+                    address: addr,
+                    name: contract_name,
+                    compiler_version,
+                    evm_version: form.get("evmversion").cloned(),
+                    optimizer_enabled: form
+                        .get("optimizationUsed")
+                        .map(|s| s == "1")
+                        .unwrap_or(false),
+                    optimizer_runs: form.get("runs").and_then(|s| s.parse().ok()).unwrap_or(200),
+                    abi_json,
+                    source_code,
+                    source_files: Vec::new(),
+                    match_type: "submitted".to_string(),
+                    verified: true,
+                    proxy_type: None,
+                    proxy_implementation: None,
+                }
+            };
         let _ = state.store.upsert_contract(contract_info).await;
         state.sourcify.record_job(VerificationJob {
             guid: guid.clone(),
@@ -263,7 +272,8 @@ async fn etherscan_compat_get(
             let (Some(c_str), Some(a_str)) = (q.contractaddress, q.address) else {
                 return err_resp("Missing contractaddress or address");
             };
-            let (Ok(token), Ok(holder)) = (c_str.parse::<Address>(), a_str.parse::<Address>()) else {
+            let (Ok(token), Ok(holder)) = (c_str.parse::<Address>(), a_str.parse::<Address>())
+            else {
                 return err_resp("Invalid address format");
             };
             match fetch_erc20_balance(&state.client, token, holder).await {
@@ -370,7 +380,12 @@ async fn etherscan_compat_get(
             let Some(target) = q.blockno else {
                 return err_resp("Missing blockno parameter");
             };
-            let current = state.store.get_stats().await.map(|s| s.head_block).unwrap_or(0);
+            let current = state
+                .store
+                .get_stats()
+                .await
+                .map(|s| s.head_block)
+                .unwrap_or(0);
             let remaining = target.saturating_sub(current);
             ok_resp(json!({
                 "CurrentBlock": current.to_string(),
@@ -469,23 +484,21 @@ async fn etherscan_compat_get(
                 filter.insert("address".into(), json!(a));
             }
             if let Some(fb) = q.from_block {
-                let tag = fb
-                    .parse::<u64>()
-                    .map(|n| format!("0x{n:x}"))
-                    .unwrap_or(fb);
+                let tag = fb.parse::<u64>().map(|n| format!("0x{n:x}")).unwrap_or(fb);
                 filter.insert("fromBlock".into(), json!(tag));
             }
             if let Some(tb) = q.to_block {
-                let tag = tb
-                    .parse::<u64>()
-                    .map(|n| format!("0x{n:x}"))
-                    .unwrap_or(tb);
+                let tag = tb.parse::<u64>().map(|n| format!("0x{n:x}")).unwrap_or(tb);
                 filter.insert("toBlock".into(), json!(tag));
             }
             if let Some(t0) = q.topic0 {
                 filter.insert("topics".into(), json!([t0]));
             }
-            match state.client.call_raw("eth_getLogs", json!([Value::Object(filter)])).await {
+            match state
+                .client
+                .call_raw("eth_getLogs", json!([Value::Object(filter)]))
+                .await
+            {
                 Ok(v) => ok_resp(v),
                 Err(e) => err_resp(&e.to_string()),
             }
@@ -513,10 +526,12 @@ async fn etherscan_compat_get(
                 "ethusd": format!("{usd:.2}"),
             }))
         }
-        ("proxy", "eth_blocknumber") => match state.client.call_raw("eth_blockNumber", json!([])).await {
-            Ok(v) => ok_resp(v),
-            Err(e) => err_resp(&e.to_string()),
-        },
+        ("proxy", "eth_blocknumber") => {
+            match state.client.call_raw("eth_blockNumber", json!([])).await {
+                Ok(v) => ok_resp(v),
+                Err(e) => err_resp(&e.to_string()),
+            }
+        }
         ("proxy", "eth_getblockbynumber") => {
             let tag = q.tag.unwrap_or_else(|| "latest".to_string());
             match state
@@ -637,7 +652,9 @@ async fn api_contract_read(
     };
     let funcs = parse_abi_functions(&contract.abi_json);
     let Some(func) = funcs.into_iter().find(|f| f.signature == body.signature) else {
-        return Json(json!({ "ok": false, "error": format!("Function '{}' not found in ABI", body.signature) }));
+        return Json(
+            json!({ "ok": false, "error": format!("Function '{}' not found in ABI", body.signature) }),
+        );
     };
     let calldata = match encode_function_call(&func, &body.args) {
         Ok(d) => d,
@@ -694,6 +711,14 @@ async fn api_contract_encode(
     }
 }
 
+async fn api_simulate(
+    State(state): State<ApiState>,
+    Json(req): Json<SimulationRequest>,
+) -> Json<Value> {
+    let result = simulate_transaction(&state.client, &req).await;
+    Json(json!(result))
+}
+
 #[derive(Deserialize)]
 struct PageQuery {
     page: Option<usize>,
@@ -725,10 +750,7 @@ async fn api_blocks(State(state): State<ApiState>, Query(q): Query<PageQuery>) -
     }
 }
 
-async fn api_block_detail(
-    State(state): State<ApiState>,
-    Path(number): Path<u64>,
-) -> Json<Value> {
+async fn api_block_detail(State(state): State<ApiState>, Path(number): Path<u64>) -> Json<Value> {
     match fetch_block_on_demand(&state.client, state.store.as_ref(), number).await {
         Ok(Some(b)) => Json(json!(b)),
         Ok(None) => Json(json!({ "error": "block not found" })),

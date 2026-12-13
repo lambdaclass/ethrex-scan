@@ -72,7 +72,10 @@ impl FromStr for Address {
     type Err = PrimitiveError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let stripped = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+        let stripped = s
+            .strip_prefix("0x")
+            .or_else(|| s.strip_prefix("0X"))
+            .unwrap_or(s);
         let bytes = hex::decode(stripped).map_err(|e| PrimitiveError::InvalidHex(e.to_string()))?;
         Self::from_slice(&bytes)
     }
@@ -141,7 +144,10 @@ impl FromStr for H256 {
     type Err = PrimitiveError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let stripped = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+        let stripped = s
+            .strip_prefix("0x")
+            .or_else(|| s.strip_prefix("0X"))
+            .unwrap_or(s);
         let bytes = hex::decode(stripped).map_err(|e| PrimitiveError::InvalidHex(e.to_string()))?;
         Self::from_slice(&bytes)
     }
@@ -416,7 +422,9 @@ mod tests {
 
     #[test]
     fn eip55_checksum_matches_standard() {
-        let addr: Address = "0xdac17f958d2ee523a2206206994597c13d831ec7".parse().unwrap();
+        let addr: Address = "0xdac17f958d2ee523a2206206994597c13d831ec7"
+            .parse()
+            .unwrap();
         assert_eq!(
             addr.to_checksum(),
             "0xdAC17F958D2ee523a2206206994597C13D831ec7"
@@ -425,10 +433,9 @@ mod tests {
 
     #[test]
     fn h256_to_address_extracts_low_20_bytes() {
-        let topic: H256 =
-            "0x000000000000000000000000a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
-                .parse()
-                .unwrap();
+        let topic: H256 = "0x000000000000000000000000a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+            .parse()
+            .unwrap();
         assert_eq!(
             topic.as_address().to_checksum(),
             "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"

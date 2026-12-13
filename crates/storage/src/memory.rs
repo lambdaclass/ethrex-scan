@@ -134,7 +134,11 @@ impl ExplorerStore for MemoryStore {
             block_hashes.push(tx_hash);
             guard.tx_order.push(tx_hash);
 
-            guard.txs_by_address.entry(tx.from).or_default().push(tx_hash);
+            guard
+                .txs_by_address
+                .entry(tx.from)
+                .or_default()
+                .push(tx_hash);
             if let Some(to) = tx.to
                 && to != tx.from
             {
@@ -273,11 +277,7 @@ impl ExplorerStore for MemoryStore {
     ) -> Result<PageResult<Transaction>> {
         let guard = self.inner.read();
         let hashes: Vec<H256> = if let Some(bnum) = block_filter {
-            guard
-                .txs_by_block
-                .get(&bnum)
-                .cloned()
-                .unwrap_or_default()
+            guard.txs_by_block.get(&bnum).cloned().unwrap_or_default()
         } else if let Some(addr) = address_filter {
             guard
                 .txs_by_address
@@ -364,7 +364,11 @@ impl ExplorerStore for MemoryStore {
             if let Some(to_addr) = to
                 && to_addr != from
             {
-                guard.internal_by_address.entry(to_addr).or_default().push(idx);
+                guard
+                    .internal_by_address
+                    .entry(to_addr)
+                    .or_default()
+                    .push(idx);
             }
         }
         Ok(())

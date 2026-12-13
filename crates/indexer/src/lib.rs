@@ -88,7 +88,8 @@ impl Indexer {
             match self.client.block_number().await {
                 Ok(head) => {
                     if last_indexed.is_none() {
-                        let start = head.saturating_sub(self.config.initial_backfill_blocks.saturating_sub(1));
+                        let start = head
+                            .saturating_sub(self.config.initial_backfill_blocks.saturating_sub(1));
                         info!("Bootstrapping recent blocks {start}..={head} from ethrex");
                         for num in start..=head {
                             match self.index_block(num, true).await {
@@ -530,8 +531,8 @@ pub fn normalize_block(
                 (gas_limit_tx, gas_price, true, None, Vec::new())
             };
 
-        total_fees_wei =
-            total_fees_wei.saturating_add((gas_used_tx as u128).saturating_mul(effective_gas_price));
+        total_fees_wei = total_fees_wei
+            .saturating_add((gas_used_tx as u128).saturating_mul(effective_gas_price));
 
         let token_transfers = extract_token_transfers(&logs, timestamp);
         let action_summary =

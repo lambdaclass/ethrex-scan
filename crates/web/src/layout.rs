@@ -108,10 +108,15 @@ pub fn help_q(tooltip: &str) -> Markup {
 pub fn method_pill_class(method: &str) -> &'static str {
     match method {
         "Transfer" | "Transfer From" | "Safe Transfer From" => "pill pill-info pill-method",
-        "Swap" | "Execute" | "Multicall" | "Exact Input Single" | "Exact Input" | "Unoswap"
-        | "Swap Exact Tokens" | "Swap Exact ETH" | "Swap Tokens For ETH" => {
-            "pill pill-violet pill-method"
-        }
+        "Swap"
+        | "Execute"
+        | "Multicall"
+        | "Exact Input Single"
+        | "Exact Input"
+        | "Unoswap"
+        | "Swap Exact Tokens"
+        | "Swap Exact ETH"
+        | "Swap Tokens For ETH" => "pill pill-violet pill-method",
         "Approve" | "Permit" | "Set Approval For All" => "pill pill-out pill-method",
         "Contract Creation" | "Deposit" | "Supply" => "pill pill-success pill-method",
         _ => "pill pill-method",
@@ -137,8 +142,16 @@ pub fn page_shell(
     body: Markup,
 ) -> HtmlPage {
     let gas_gwei = format_gwei(stats.base_fee_wei);
-    let price_sign = if stats.eth_change_24h_pct >= 0.0 { "+" } else { "" };
-    let price_class = if stats.eth_change_24h_pct >= 0.0 { "up" } else { "down" };
+    let price_sign = if stats.eth_change_24h_pct >= 0.0 {
+        "+"
+    } else {
+        ""
+    };
+    let price_class = if stats.eth_change_24h_pct >= 0.0 {
+        "up"
+    } else {
+        "down"
+    };
 
     HtmlPage(html! {
         (DOCTYPE)
@@ -244,6 +257,7 @@ pub fn page_shell(
                                     "Developers" (icon_chevron_down())
                                 }
                                 div class="dropdown-menu" {
+                                    a href="/simulate" { span { "Tx Simulator & Debugger" } }
                                     a href="/apis" { span { "API Documentation (V1/V2)" } }
                                     a href="/verifyContract" { span { "Verify Contract" } }
                                     a href="/unitconverter" { span { "Unit Converter" } }
@@ -293,10 +307,10 @@ pub fn page_shell(
                             div {
                                 h4 class="footer-heading" { "Developers" }
                                 ul class="footer-list" {
+                                    li { a href="/simulate" { "Tx Simulator" } }
                                     li { a href="/apis" { "Etherscan V1/V2 API" } }
                                     li { a href="/verifyContract" { "Verify Contract" } }
                                     li { a href="/gastracker" { "Gas Tracker" } }
-                                    li { a href="/unitconverter" { "Unit Converter" } }
                                 }
                             }
                             div {
@@ -389,7 +403,12 @@ pub fn render_sparkline_svg(history: &[DailyStat]) -> Markup {
     }
     let max_lbl = format!("{:.1}M", max / 1_000_000.0);
     let min_lbl = format!("{:.1}M", min / 1_000_000.0);
-    let area_points = format!("{pad_l:.1},{:.1} {points}{:.1},{:.1}", h - pad_y, w - pad_r, h - pad_y);
+    let area_points = format!(
+        "{pad_l:.1},{:.1} {points}{:.1},{:.1}",
+        h - pad_y,
+        w - pad_r,
+        h - pad_y
+    );
 
     html! {
         svg viewBox="0 0 360 72" width="100%" height="72" style="display:block;" {

@@ -313,7 +313,8 @@ pub fn encode_function_call(func: &AbiFunction, raw_args: &[String]) -> Result<V
                 .strip_prefix("0x")
                 .or_else(|| trimmed.strip_prefix("0X"))
                 .unwrap_or(trimmed);
-            let bytes = hex::decode(s).map_err(|e| format!("invalid bytes for {}: {e}", param.name))?;
+            let bytes =
+                hex::decode(s).map_err(|e| format!("invalid bytes for {}: {e}", param.name))?;
             if bytes.len() > 32 {
                 return Err(format!("value too long for {ty}"));
             }
@@ -410,13 +411,19 @@ pub fn decode_abi_string_or_bytes32(data: &[u8]) -> Option<String> {
     if data.len() >= 64
         && let Some(bytes) = decode_dynamic_bytes(data, &data[..32])
     {
-        let s = String::from_utf8_lossy(&bytes).trim_matches('\0').trim().to_string();
+        let s = String::from_utf8_lossy(&bytes)
+            .trim_matches('\0')
+            .trim()
+            .to_string();
         if !s.is_empty() {
             return Some(s);
         }
     }
     if data.len() == 32 {
-        let s = String::from_utf8_lossy(data).trim_matches('\0').trim().to_string();
+        let s = String::from_utf8_lossy(data)
+            .trim_matches('\0')
+            .trim()
+            .to_string();
         if !s.is_empty() && s.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
             return Some(s);
         }

@@ -435,6 +435,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "ethrex-scan-client",
+ "ethrex-scan-debugger",
  "ethrex-scan-decoder",
  "ethrex-scan-indexer",
  "ethrex-scan-primitives",
@@ -460,6 +461,19 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "ethrex-scan-debugger"
+version = "0.1.0"
+dependencies = [
+ "ethrex-scan-client",
+ "ethrex-scan-decoder",
+ "ethrex-scan-primitives",
+ "hex",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -543,6 +557,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "ethrex-scan-client",
+ "ethrex-scan-debugger",
  "ethrex-scan-decoder",
  "ethrex-scan-indexer",
  "ethrex-scan-primitives",

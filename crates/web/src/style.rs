@@ -1303,5 +1303,44 @@ pub const INLINE_JS: &str = r##"
     }
     return false;
   };
+
+  window.runSimulation = async function(form) {
+    var out = document.getElementById('sim-output');
+    var lat = document.getElementById('sim-latency');
+    if (out) out.innerHTML = '<p class="muted small">Executing simulation against ethrex...</p>';
+    try {
+      var res = await fetch('/api/v1/simulate', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          from: form.from.value,
+          to: form.to.value,
+          value_wei: form.value_wei.value,
+          data: form.data.value,
+          block_tag: form.block_tag.value
+        })
+      });
+      var d = await res.json();
+      if (lat) lat.textContent = d.elapsed_ms + ' ms';
+      var badge = d.ok
+        ? '<span class="pill pill-success">✓ Success</span>'
+        : '<span class="pill pill-fail">✕ Reverted</span>';
+      var html = '<div style="display:flex;gap:8px;align-items:center;margin-bottom:12px;">' + badge +
+        (d.gas_estimate ? '<span class="pill">Gas Estimate: ' + d.gas_estimate.toLocaleString() + '</span>' : '') + '</div>';
+      if (d.decoded_revert) {
+        html += '<div class="warning-banner" style="margin-bottom:10px;">Revert: ' + d.decoded_revert + '</div>';
+      } else if (d.error) {
+        html += '<div class="warning-banner" style="margin-bottom:10px;">' + d.error + '</div>';
+      }
+      html += '<div class="stat-label" style="margin-bottom:4px;">Return Data</div><div class="code-box">' + d.return_data + '</div>';
+      if (d.trace) {
+        html += '<div class="stat-label" style="margin:12px 0 4px;">Call Trace</div><div class="code-box">' + JSON.stringify(d.trace, null, 2) + '</div>';
+      }
+      if (out) out.innerHTML = html;
+    } catch(err) {
+      if (out) out.innerHTML = '<div class="warning-banner">Simulation request failed: ' + err + '</div>';
+    }
+    return false;
+  };
 })();
 "##;

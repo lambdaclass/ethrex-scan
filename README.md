@@ -1,6 +1,11 @@
 # ethrex-scan
 
+[![CI](https://github.com/lambdaclass/ethrex-scan/actions/workflows/ci.yml/badge.svg)](https://github.com/lambdaclass/ethrex-scan/actions/workflows/ci.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-d9480f.svg)](LICENSE-MIT)
+
 **Ultra-fast, open-source Ethereum block explorer written end-to-end in Rust on a 100% LambdaClass execution ([ethrex](https://github.com/lambdaclass/ethrex)) + consensus ([ethlambda](https://github.com/lambdaclass/ethlambda)) stack.**
+
+![ethrex-scan Ethereum Mainnet Explorer](assets/screenshot-home.png)
 
 Dual-licensed under **MIT** and **Apache-2.0**.
 
@@ -91,6 +96,7 @@ ethrex-scan/
 │   ├── storage/           # ExplorerStore trait + MemoryStore + ClickHouseStore (reads & writes)
 │   ├── decoder/           # ABI input/output/revert decoder, OpenChain 4byte lookup, ERC-20/721/1155 parser
 │   ├── verifier/          # Sourcify v2/v1 verifier, EIP-1167/1967/Beacon/OZ proxy detector, on-chain ENS
+│   ├── debugger/          # Net Balance Changes matrix + live ethrex Tx Simulator (/simulate)
 │   ├── indexer/           # Reorg-aware live tailer, token enricher, live ETH/USD price, on-demand RPC fetcher
 │   ├── api/               # Etherscan V1/V2 drop-in API + REST v1 + Contract Read/Encode + Live SSE
 │   └── web/               # Compile-time Rust SSR (Maud) Warm Editorial UI

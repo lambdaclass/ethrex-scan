@@ -104,7 +104,10 @@ impl ClickHouseStore {
         Ok(())
     }
 
-    async fn select_json_each_row<T: for<'de> Deserialize<'de>>(&self, sql: &str) -> Result<Vec<T>> {
+    async fn select_json_each_row<T: for<'de> Deserialize<'de>>(
+        &self,
+        sql: &str,
+    ) -> Result<Vec<T>> {
         let query = format!("{sql} FORMAT JSONEachRow");
         let resp = self
             .http

@@ -81,12 +81,24 @@ pub fn decode_method_name(input: &[u8], to: Option<Address>) -> (Option<[u8; 4]>
 pub fn decode_event_name(topic0: &H256) -> Option<String> {
     let hex_str = topic0.to_hex();
     let name = match hex_str.as_str() {
-        TOPIC_TRANSFER => "Transfer (index_topic_1 address from, index_topic_2 address to, uint256 value)",
-        TOPIC_APPROVAL => "Approval (index_topic_1 address owner, index_topic_2 address spender, uint256 value)",
-        TOPIC_APPROVAL_FOR_ALL => "ApprovalForAll (index_topic_1 address owner, index_topic_2 address operator, bool approved)",
-        TOPIC_TRANSFER_SINGLE => "TransferSingle (index_topic_1 address operator, index_topic_2 address from, index_topic_3 address to, uint256 id, uint256 value)",
-        TOPIC_SWAP_V3 => "Swap (index_topic_1 address sender, index_topic_2 address recipient, int256 amount0, int256 amount1, uint160 sqrtPriceX96, uint128 liquidity, int24 tick)",
-        TOPIC_SWAP_V2 => "Swap (index_topic_1 address sender, uint256 amount0In, uint256 amount1In, uint256 amount0Out, uint256 amount1Out, index_topic_2 address to)",
+        TOPIC_TRANSFER => {
+            "Transfer (index_topic_1 address from, index_topic_2 address to, uint256 value)"
+        }
+        TOPIC_APPROVAL => {
+            "Approval (index_topic_1 address owner, index_topic_2 address spender, uint256 value)"
+        }
+        TOPIC_APPROVAL_FOR_ALL => {
+            "ApprovalForAll (index_topic_1 address owner, index_topic_2 address operator, bool approved)"
+        }
+        TOPIC_TRANSFER_SINGLE => {
+            "TransferSingle (index_topic_1 address operator, index_topic_2 address from, index_topic_3 address to, uint256 id, uint256 value)"
+        }
+        TOPIC_SWAP_V3 => {
+            "Swap (index_topic_1 address sender, index_topic_2 address recipient, int256 amount0, int256 amount1, uint160 sqrtPriceX96, uint128 liquidity, int24 tick)"
+        }
+        TOPIC_SWAP_V2 => {
+            "Swap (index_topic_1 address sender, uint256 amount0In, uint256 amount1In, uint256 amount0Out, uint256 amount1Out, index_topic_2 address to)"
+        }
         TOPIC_WETH_DEPOSIT => "Deposit (index_topic_1 address dst, uint256 wad)",
         TOPIC_WETH_WITHDRAWAL => "Withdrawal (index_topic_1 address src, uint256 wad)",
         _ => return None,
@@ -246,10 +258,7 @@ pub fn split_calldata_words(input: &[u8]) -> (Option<String>, Vec<String>) {
         return (None, Vec::new());
     }
     let selector = format!("0x{}", hex::encode(&input[..4]));
-    let words = input[4..]
-        .chunks(32)
-        .map(hex::encode)
-        .collect();
+    let words = input[4..].chunks(32).map(hex::encode).collect();
     (Some(selector), words)
 }
 
@@ -259,7 +268,9 @@ mod tests {
 
     #[test]
     fn decodes_erc20_transfer_selector() {
-        let data = hex::decode("a9059cbb0000000000000000000000000000000000000000000000000000000000000001").unwrap();
+        let data =
+            hex::decode("a9059cbb0000000000000000000000000000000000000000000000000000000000000001")
+                .unwrap();
         let (sel, name) = decode_method_name(&data, Some(Address::ZERO));
         assert_eq!(sel, Some([0xa9, 0x05, 0x9c, 0xbb]));
         assert_eq!(name, "Transfer");

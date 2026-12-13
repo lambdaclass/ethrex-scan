@@ -64,7 +64,11 @@ impl SourcifyClient {
         chain_id: u64,
         address: Address,
     ) -> Option<ContractInfo> {
-        if self.negative_cache.read().contains_key(&(chain_id, address)) {
+        if self
+            .negative_cache
+            .read()
+            .contains_key(&(chain_id, address))
+        {
             return None;
         }
         if let Some(info) = self.fetch_v2(chain_id, address).await {
@@ -73,7 +77,9 @@ impl SourcifyClient {
         if let Some(info) = self.fetch_v1(chain_id, address).await {
             return Some(info);
         }
-        self.negative_cache.write().insert((chain_id, address), true);
+        self.negative_cache
+            .write()
+            .insert((chain_id, address), true);
         None
     }
 
@@ -185,7 +191,8 @@ impl SourcifyClient {
             if file.name == "metadata.json" {
                 if let Ok(meta) = serde_json::from_str::<Value>(&file.content) {
                     if let Some(abi) = meta.pointer("/output/abi") {
-                        abi_json = serde_json::to_string_pretty(abi).unwrap_or_else(|_| "[]".into());
+                        abi_json =
+                            serde_json::to_string_pretty(abi).unwrap_or_else(|_| "[]".into());
                     }
                     if let Some(cv) = meta.pointer("/compiler/version").and_then(|v| v.as_str()) {
                         compiler_version = cv.to_string();

@@ -10,6 +10,7 @@ use axum::{
     routing::get,
 };
 use ethrex_scan_client::{EthlambdaClient, EthrexClient};
+use ethrex_scan_debugger::compute_balance_changes;
 use ethrex_scan_decoder::{
     decode_calldata_with_abi, decode_calldata_with_signature, lookup_event_signature,
     lookup_function_signature,
@@ -50,6 +51,7 @@ pub fn router(state: WebState) -> Router {
         .route("/tokens", get(tokens_list))
         .route("/tokentxns", get(tokentxns_list))
         .route("/beacon", get(beacon_status))
+        .route("/simulate", get(simulate_view))
         .route("/unitconverter", get(unit_converter))
         .route("/gastracker", get(gas_tracker))
         .route("/verifyContract", get(verify_contract))
@@ -162,11 +164,7 @@ struct PageParams {
 
 async fn blocks_list(State(state): State<WebState>, Query(q): Query<PageParams>) -> HtmlPage {
     let stats = state.store.get_stats().await.unwrap();
-    let page = state
-        .store
-        .list_blocks(q.p.unwrap_or(1), 25)
-        .await
-        .unwrap();
+    let page = state.store.list_blocks(q.p.unwrap_or(1), 25).await.unwrap();
     pages::blocks_page(&stats, &page)
 }
 
@@ -231,14 +229,22 @@ async fn tx_detail(
 ) -> Response {
     let stats = state.store.get_stats().await.unwrap();
     let Ok(hash) = hash_str.parse::<H256>() else {
-        return (StatusCode::NOT_FOUND, pages::not_found_page(&stats, &hash_str)).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            pages::not_found_page(&stats, &hash_str),
+        )
+            .into_response();
     };
     let tx_opt = fetch_tx_on_demand(&state.client, state.store.as_ref(), hash)
         .await
         .ok()
         .flatten();
     let Some(mut tx) = tx_opt else {
-        return (StatusCode::NOT_FOUND, pages::not_found_page(&stats, &hash_str)).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            pages::not_found_page(&stats, &hash_str),
+        )
+            .into_response();
     };
 
     // Enrich unknown 4-byte method & event names live via OpenChain
@@ -276,7 +282,8 @@ async fn tx_detail(
         .map(|p| p.items)
         .unwrap_or_default();
 
-    let (trace, trace_err) = if tab == "traces" || (tab == "internaltx" && internal_txs.is_empty()) {
+    let (trace, trace_err) = if tab == "traces" || (tab == "internaltx" && internal_txs.is_empty())
+    {
         match state.client.debug_trace_transaction(hash).await {
             Ok(t) => {
                 if internal_txs.is_empty() {
@@ -297,11 +304,24 @@ async fn tx_detail(
         (None, None)
     };
 
+    let block_meta = state
+        .store
+        .get_block_by_number(tx.block_number)
+        .await
+        .ok()
+        .flatten();
+    let balance_changes = compute_balance_changes(
+        &tx,
+        block_meta.as_ref().map(|b| b.miner),
+        block_meta.as_ref().and_then(|b| b.base_fee_per_gas),
+    );
+
     pages::tx_detail_page(
         &stats,
         &tx,
         tab,
         decoded_input.as_ref(),
+        &balance_changes,
         &internal_txs,
         trace.as_ref(),
         trace_err.as_deref(),
@@ -316,7 +336,11 @@ async fn address_detail(
 ) -> Response {
     let stats = state.store.get_stats().await.unwrap();
     let Ok(addr) = addr_str.parse::<Address>() else {
-        return (StatusCode::NOT_FOUND, pages::not_found_page(&stats, &addr_str)).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            pages::not_found_page(&stats, &addr_str),
+        )
+            .into_response();
     };
     let (balance_res, nonce_res, code_res, ens_name) = tokio::join!(
         state.client.get_balance(addr),
@@ -409,8 +433,11 @@ async fn export_address_csv(
             ),
             (
                 header::CONTENT_DISPOSITION,
-                HeaderValue::from_str(&format!("attachment; filename=\"{}.csv\"", addr.to_checksum()))
-                    .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+                HeaderValue::from_str(&format!(
+                    "attachment; filename=\"{}.csv\"",
+                    addr.to_checksum()
+                ))
+                .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
             ),
         ],
         csv,
@@ -425,7 +452,11 @@ async fn token_detail(
 ) -> Response {
     let stats = state.store.get_stats().await.unwrap();
     let Ok(addr) = addr_str.parse::<Address>() else {
-        return (StatusCode::NOT_FOUND, pages::not_found_page(&stats, &addr_str)).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            pages::not_found_page(&stats, &addr_str),
+        )
+            .into_response();
     };
     let holder = q.a.as_deref().and_then(|s| s.parse::<Address>().ok());
     let info = enrich_token_metadata(&state.client, state.store.as_ref(), addr).await;
@@ -483,6 +514,26 @@ async fn beacon_status(State(state): State<WebState>) -> HtmlPage {
         None
     };
     pages::beacon_page(&stats, head.as_ref())
+}
+
+#[derive(Deserialize)]
+struct SimQuery {
+    tx: Option<String>,
+}
+
+async fn simulate_view(State(state): State<WebState>, Query(q): Query<SimQuery>) -> HtmlPage {
+    let stats = state.store.get_stats().await.unwrap();
+    let prefill = if let Some(h_str) = q.tx
+        && let Ok(h) = h_str.parse::<H256>()
+    {
+        fetch_tx_on_demand(&state.client, state.store.as_ref(), h)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    pages::simulate_page(&stats, prefill.as_ref())
 }
 
 async fn unit_converter(State(state): State<WebState>) -> HtmlPage {
