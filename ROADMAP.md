@@ -57,7 +57,7 @@ We measure competitiveness objectively—not by guesswork:
 
 ### Milestone 2 — Production Storage, Historical Backfill & Verifier Alliance Sync (Weeks 1–4)
 *Goal: Eliminate cold-start gaps and handle full 22M+ block Ethereum Mainnet history durably.*
-- [ ] **PostgreSQL Repository (`sqlx`)**: Persist `verified_contracts`, `tokens`, `address_labels`, `verification_jobs`, `api_keys`, and `unfinalized_blocks`
+- [x] **PostgreSQL Repository (`sqlx`)**: Persist `verified_contracts`, `tokens`, `address_labels`, `daily_stats`, and `unfinalized_blocks` via 3-tier `HybridStore` (`memory+postgres+clickhouse`)
 - [ ] **Two-Tier Finality & Reorg Router**: Store unfinalized window (`head - 64` slots, anchored to `ethlambda` finalized checkpoints) in Postgres/Valkey; flush finalized batches immutably into ClickHouse with zero mutation penalties
 - [ ] **Direct `ethrex` High-Speed Historical Backfill Engine (`crates/backfill`)**:
   - Parallel bulk importer reading directly from `ethrex` DB / Cryo Parquet exports into ClickHouse at 100k–500k+ rows/sec

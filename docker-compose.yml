@@ -88,6 +88,11 @@ services:
     volumes:
       - postgres-data:/var/lib/postgresql/data
       - ./migrations/postgres:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ethrex_scan -d ethrex_scan"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
     restart: unless-stopped
 
   valkey:
@@ -108,16 +113,22 @@ services:
       ETHREX_SCAN_BIND: 0.0.0.0:3000
       ETHREX_RPC_URL: ${ETHREX_RPC_URL:-http://ethrex:8545}
       ETHLAMBDA_BEACON_URL: ${ETHLAMBDA_BEACON_URL:-http://ethlambda:5052}
+      DATABASE_URL: postgres://ethrex_scan:${POSTGRES_PASSWORD:-ethrex_scan_dev}@postgres:5432/ethrex_scan
       CLICKHOUSE_URL: http://clickhouse:8123
       CLICKHOUSE_DB: ethrex_scan
       INITIAL_BACKFILL_BLOCKS: ${INITIAL_BACKFILL_BLOCKS:-20}
       RUST_LOG: ${RUST_LOG:-info}
     depends_on:
-      - ethrex
-      - ethlambda
-      - clickhouse
-      - postgres
-      - valkey
+      ethrex:
+        condition: service_started
+      ethlambda:
+        condition: service_started
+      clickhouse:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+      valkey:
+        condition: service_started
     restart: unless-stopped
 
 volumes:

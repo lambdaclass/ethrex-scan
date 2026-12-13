@@ -1,5 +1,7 @@
 pub mod clickhouse;
+pub mod hybrid;
 pub mod memory;
+pub mod postgres;
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -28,6 +30,10 @@ impl<T> PageResult<T> {
 
 #[async_trait]
 pub trait ExplorerStore: Send + Sync {
+    fn backend_name(&self) -> String {
+        "memory".to_string()
+    }
+
     async fn insert_block_with_txs(&self, block: Block, txs: Vec<Transaction>) -> Result<()>;
     async fn rollback_from_block(&self, block_number: u64) -> Result<()>;
 

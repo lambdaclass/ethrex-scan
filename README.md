@@ -15,7 +15,7 @@ Familiar Etherscan-compatible routes, dense tables, and drop-in V1/V2 APIs—pai
 
 | Category | Working Today | In Progress / Planned ([ROADMAP.md](ROADMAP.md)) |
 | :--- | :--- | :--- |
-| **Core Explorer** | Live blocks, transactions, logs, internal txns, `/search`, CSV export, Light & Dark modes, live SSE updates | Full ClickHouse read/write coverage for logs & internal traces, PostgreSQL metadata persistence |
+| **Core Explorer** | Live blocks, transactions, logs, internal txns, `/search`, CSV export, Light & Dark modes, live SSE updates, **PostgreSQL metadata store (`sqlx`)** | Full ClickHouse read/write coverage for logs & internal traces |
 | **LambdaClass EL + CL** | Native `ethrex` (HTTP JSON-RPC + Unix IPC) & `ethlambda` Beacon API (`:5052`) finality/slot views | Direct `ethrex` DB / Cryo Parquet historical Mainnet backfill (`0 → tip`) |
 | **Smart Contracts** | Live Sourcify v2/v1 multi-file source + ABI, EIP-1167/1967/Beacon/OZ proxy detection, interactive **Read/Write Contract** & **Read/Write as Proxy** (Rabby/MetaMask) | Local Verifier Alliance v2 Parquet bulk sync, sandboxed `solc`/`vyper` compiler pool, Diamond (EIP-2535) proxies |
 | **Decoding & Debugging** | OpenChain 4-byte method/event lookup, decoded Input Data parameter table, Solidity `Error`/`Panic` revert decoding, **Net Balance Changes Matrix**, interactive **`/simulate`** | Embedded `ethrex-levm` call-tree & decoded storage state diffs, EIP-7702 & EIP-4844 blob explorer |
@@ -39,9 +39,13 @@ cargo run --release -- \
   --bind 127.0.0.1:3000
 ```
 
-Or with Nix:
+Or with Nix (including an optional zero-Docker local PostgreSQL database):
 
 ```bash
+# Terminal 1 (optional): start isolated local Nix PostgreSQL
+nix run .#postgres
+
+# Terminal 2: launch live Mainnet explorer (add --postgres-url to persist metadata)
 nix run .#mainnet
 ```
 
@@ -93,6 +97,7 @@ Every CLI flag can also be passed via environment variable:
 | `--bind` | `ETHREX_SCAN_BIND` | `0.0.0.0:3000` | HTTP listen address & port |
 | `--ethrex-rpc` | `ETHREX_RPC_URL` | `http://127.0.0.1:8545` | `ethrex` HTTP JSON-RPC URL or Unix IPC socket path |
 | `--ethlambda-beacon` | `ETHLAMBDA_BEACON_URL` | `http://127.0.0.1:5052` | `ethlambda` Beacon API URL (empty string disables) |
+| `--postgres-url` | `DATABASE_URL` | *(none)* | Optional PostgreSQL URL for durable contracts, tokens, daily stats & unfinalized blocks |
 | `--clickhouse-url` | `CLICKHOUSE_URL` | *(none)* | Optional ClickHouse HTTP URL (e.g. `http://127.0.0.1:8123`) |
 | `--clickhouse-db` | `CLICKHOUSE_DB` | `ethrex_scan` | ClickHouse database name |
 | `--backfill-blocks` | `INITIAL_BACKFILL_BLOCKS` | `20` | Recent blocks to index immediately on startup |

@@ -1,0 +1,286 @@
+use anyhow::Result;
+use chrono::{DateTime, Utc};
+use ethrex_scan_primitives::{
+    Address, Block, ContractInfo, ContractSourceFile, DailyStat, TokenInfo, TokenStandard,
+};
+use sqlx::postgres::PgPoolOptions;
+use sqlx::{PgPool, Row};
+use std::time::Duration;
+
+const INIT_SQL: &str = include_str!("../../../migrations/postgres/001_init.sql");
+
+/// Durable PostgreSQL metadata store for verified contracts, token metadata,
+/// address labels, daily stats, and unfinalized block tracking.
+#[derive(Clone)]
+pub struct PostgresStore {
+    pool: PgPool,
+}
+
+impl PostgresStore {
+    pub async fn connect(database_url: &str) -> Result<Self> {
+        let pool = PgPoolOptions::new()
+            .max_connections(16)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect(database_url)
+            .await?;
+        let store = Self { pool };
+        store.init_schema().await?;
+        Ok(store)
+    }
+
+    pub async fn init_schema(&self) -> Result<()> {
+        for stmt in INIT_SQL.split(';') {
+            let trimmed = stmt.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            sqlx::query(trimmed).execute(&self.pool).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn ping(&self) -> bool {
+        sqlx::query("SELECT 1").execute(&self.pool).await.is_ok()
+    }
+
+    pub async fn record_unfinalized_block(&self, block: &Block) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO unfinalized_blocks (block_number, block_hash, parent_hash, timestamp, tx_count, is_canonical)
+             VALUES ($1, $2, $3, $4, $5, TRUE)
+             ON CONFLICT (block_number) DO UPDATE SET
+               block_hash = EXCLUDED.block_hash,
+               parent_hash = EXCLUDED.parent_hash,
+               timestamp = EXCLUDED.timestamp,
+               tx_count = EXCLUDED.tx_count,
+               is_canonical = TRUE",
+        )
+        .bind(block.number as i64)
+        .bind(block.hash.0.as_slice())
+        .bind(block.parent_hash.0.as_slice())
+        .bind(block.timestamp as i64)
+        .bind(block.tx_count as i32)
+        .execute(&self.pool)
+        .await?;
+
+        // Keep only the latest ~128 unfinalized blocks in Postgres
+        let prune_below = block.number.saturating_sub(128) as i64;
+        if prune_below > 0 {
+            let _ = sqlx::query("DELETE FROM unfinalized_blocks WHERE block_number < $1")
+                .bind(prune_below)
+                .execute(&self.pool)
+                .await;
+        }
+
+        // Accumulate real daily tx count for charts
+        let date_str = DateTime::<Utc>::from_timestamp(block.timestamp as i64, 0)
+            .map(|dt| dt.format("%Y-%m-%d").to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        sqlx::query(
+            "INSERT INTO daily_stats (stat_date, tx_count, updated_at)
+             VALUES ($1, $2, NOW())
+             ON CONFLICT (stat_date) DO UPDATE SET
+               tx_count = daily_stats.tx_count + EXCLUDED.tx_count,
+               updated_at = NOW()",
+        )
+        .bind(date_str)
+        .bind(block.tx_count as i64)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
+    pub async fn rollback_unfinalized_from(&self, block_number: u64) -> Result<()> {
+        sqlx::query("UPDATE unfinalized_blocks SET is_canonical = FALSE WHERE block_number >= $1")
+            .bind(block_number as i64)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn list_daily_stats(&self, limit: i64) -> Result<Vec<DailyStat>> {
+        let rows = sqlx::query(
+            "SELECT stat_date, tx_count FROM daily_stats ORDER BY stat_date DESC LIMIT $1",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out: Vec<DailyStat> = rows
+            .into_iter()
+            .map(|r| DailyStat {
+                date: r.get::<String, _>("stat_date"),
+                tx_count: r.get::<i64, _>("tx_count").max(0) as u64,
+            })
+            .collect();
+        out.reverse();
+        Ok(out)
+    }
+
+    pub async fn get_contract(&self, address: Address) -> Result<Option<ContractInfo>> {
+        let row = sqlx::query(
+            "SELECT address, match_type, contract_name, compiler_version, evm_version,
+                    optimizer_enabled, optimizer_runs, abi::text AS abi_text, source_code,
+                    source_files::text AS source_files_text, proxy_type, implementation_addr
+             FROM verified_contracts WHERE address = $1",
+        )
+        .bind(address.0.as_slice())
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.map(row_to_contract))
+    }
+
+    pub async fn upsert_contract(&self, info: &ContractInfo) -> Result<()> {
+        let abi_val: serde_json::Value =
+            serde_json::from_str(&info.abi_json).unwrap_or_else(|_| serde_json::json!([]));
+        let files_val =
+            serde_json::to_value(&info.source_files).unwrap_or_else(|_| serde_json::json!([]));
+        let impl_bytes: Option<&[u8]> = info.proxy_implementation.as_ref().map(|a| a.0.as_slice());
+
+        sqlx::query(
+            "INSERT INTO verified_contracts (
+                address, match_type, contract_name, compiler_version, evm_version,
+                optimizer_enabled, optimizer_runs, abi, source_code, source_files,
+                proxy_type, implementation_addr, verified_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
+             ON CONFLICT (address) DO UPDATE SET
+                match_type = EXCLUDED.match_type,
+                contract_name = EXCLUDED.contract_name,
+                compiler_version = EXCLUDED.compiler_version,
+                evm_version = EXCLUDED.evm_version,
+                optimizer_enabled = EXCLUDED.optimizer_enabled,
+                optimizer_runs = EXCLUDED.optimizer_runs,
+                abi = EXCLUDED.abi,
+                source_code = EXCLUDED.source_code,
+                source_files = EXCLUDED.source_files,
+                proxy_type = COALESCE(EXCLUDED.proxy_type, verified_contracts.proxy_type),
+                implementation_addr = COALESCE(EXCLUDED.implementation_addr, verified_contracts.implementation_addr),
+                verified_at = NOW()",
+        )
+        .bind(info.address.0.as_slice())
+        .bind(&info.match_type)
+        .bind(&info.name)
+        .bind(&info.compiler_version)
+        .bind(&info.evm_version)
+        .bind(info.optimizer_enabled)
+        .bind(info.optimizer_runs as i32)
+        .bind(sqlx::types::Json(abi_val))
+        .bind(&info.source_code)
+        .bind(sqlx::types::Json(files_val))
+        .bind(&info.proxy_type)
+        .bind(impl_bytes)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_verified_contracts(&self, limit: usize) -> Result<Vec<ContractInfo>> {
+        let rows = sqlx::query(
+            "SELECT address, match_type, contract_name, compiler_version, evm_version,
+                    optimizer_enabled, optimizer_runs, abi::text AS abi_text, source_code,
+                    source_files::text AS source_files_text, proxy_type, implementation_addr
+             FROM verified_contracts ORDER BY verified_at DESC LIMIT $1",
+        )
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(row_to_contract).collect())
+    }
+
+    pub async fn get_token_info(&self, address: Address) -> Result<Option<TokenInfo>> {
+        let row = sqlx::query(
+            "SELECT address, standard, name, symbol, decimals, total_supply_hex, transfers_count
+             FROM tokens WHERE address = $1",
+        )
+        .bind(address.0.as_slice())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(row_to_token))
+    }
+
+    pub async fn upsert_token_info(&self, info: &TokenInfo) -> Result<()> {
+        let std_str = match info.standard {
+            TokenStandard::Erc20 => "erc20",
+            TokenStandard::Erc721 => "erc721",
+            TokenStandard::Erc1155 => "erc1155",
+        };
+        sqlx::query(
+            "INSERT INTO tokens (address, standard, name, symbol, decimals, total_supply_hex, transfers_count, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+             ON CONFLICT (address) DO UPDATE SET
+                name = EXCLUDED.name,
+                symbol = EXCLUDED.symbol,
+                decimals = EXCLUDED.decimals,
+                total_supply_hex = COALESCE(EXCLUDED.total_supply_hex, tokens.total_supply_hex),
+                transfers_count = GREATEST(tokens.transfers_count, EXCLUDED.transfers_count),
+                updated_at = NOW()",
+        )
+        .bind(info.address.0.as_slice())
+        .bind(std_str)
+        .bind(&info.name)
+        .bind(&info.symbol)
+        .bind(info.decimals as i16)
+        .bind(&info.total_supply_hex)
+        .bind(info.transfers_count as i64)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_tokens(&self, limit: usize) -> Result<Vec<TokenInfo>> {
+        let rows = sqlx::query(
+            "SELECT address, standard, name, symbol, decimals, total_supply_hex, transfers_count
+             FROM tokens WHERE is_spam = FALSE ORDER BY transfers_count DESC LIMIT $1",
+        )
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(row_to_token).collect())
+    }
+}
+
+fn row_to_contract(r: sqlx::postgres::PgRow) -> ContractInfo {
+    let addr_bytes: Vec<u8> = r.get("address");
+    let address = Address::from_slice(&addr_bytes).unwrap_or(Address::ZERO);
+    let impl_bytes: Option<Vec<u8>> = r.get("implementation_addr");
+    let proxy_implementation = impl_bytes.and_then(|b| Address::from_slice(&b).ok());
+    let files_text: String = r.get("source_files_text");
+    let source_files: Vec<ContractSourceFile> =
+        serde_json::from_str(&files_text).unwrap_or_default();
+
+    ContractInfo {
+        address,
+        name: r.get("contract_name"),
+        compiler_version: r.get("compiler_version"),
+        evm_version: r.get("evm_version"),
+        optimizer_enabled: r.get("optimizer_enabled"),
+        optimizer_runs: r.get::<i32, _>("optimizer_runs").max(0) as u32,
+        abi_json: r.get("abi_text"),
+        source_code: r.get("source_code"),
+        source_files,
+        match_type: r.get("match_type"),
+        verified: true,
+        proxy_type: r.get("proxy_type"),
+        proxy_implementation,
+    }
+}
+
+fn row_to_token(r: sqlx::postgres::PgRow) -> TokenInfo {
+    let addr_bytes: Vec<u8> = r.get("address");
+    let address = Address::from_slice(&addr_bytes).unwrap_or(Address::ZERO);
+    let std_str: String = r.get("standard");
+    let standard = match std_str.as_str() {
+        "erc721" => TokenStandard::Erc721,
+        "erc1155" => TokenStandard::Erc1155,
+        _ => TokenStandard::Erc20,
+    };
+    TokenInfo {
+        address,
+        standard,
+        name: r.get("name"),
+        symbol: r.get("symbol"),
+        decimals: r.get::<i16, _>("decimals").clamp(0, 255) as u8,
+        total_supply_hex: r.get("total_supply_hex"),
+        transfers_count: r.get::<i64, _>("transfers_count").max(0) as u64,
+    }
+}

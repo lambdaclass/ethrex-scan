@@ -5,7 +5,9 @@ use ethrex_scan_api::ApiState;
 use ethrex_scan_client::{EthlambdaClient, EthrexClient};
 use ethrex_scan_indexer::{Indexer, IndexerConfig};
 use ethrex_scan_primitives::LiveEvent;
-use ethrex_scan_storage::{ExplorerStore, clickhouse::ClickHouseStore, memory::MemoryStore};
+use ethrex_scan_storage::{
+    ExplorerStore, clickhouse::ClickHouseStore, hybrid::HybridStore, postgres::PostgresStore,
+};
 use ethrex_scan_verifier::{EnsResolver, SourcifyClient};
 use ethrex_scan_web::WebState;
 use std::net::SocketAddr;
@@ -39,6 +41,10 @@ struct Args {
         default_value = "http://127.0.0.1:5052"
     )]
     ethlambda_beacon: String,
+
+    /// Optional PostgreSQL URL (e.g. postgres://ethrex_scan:ethrex_scan_dev@127.0.0.1:5432/ethrex_scan)
+    #[arg(long, env = "DATABASE_URL")]
+    postgres_url: Option<String>,
 
     /// Optional ClickHouse HTTP URL (e.g. http://127.0.0.1:8123) for durable Mainnet storage
     #[arg(long, env = "CLICKHOUSE_URL")]
@@ -75,20 +81,33 @@ async fn main() -> Result<()> {
         )))
     };
 
-    let store: Arc<dyn ExplorerStore> = if let Some(ch_url) = args.clickhouse_url {
-        info!("Using hybrid ClickHouse ({ch_url}) + hot memory store");
-        Arc::new(ClickHouseStore::new(
-            ch_url,
-            args.clickhouse_db,
-            1,
-            "Ethereum Mainnet".to_string(),
-        ))
+    let pg_store = if let Some(pg_url) = args
+        .postgres_url
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        info!("Connecting to PostgreSQL metadata store...");
+        Some(PostgresStore::connect(pg_url).await?)
     } else {
-        info!(
-            "Using fast in-memory indexed store (pass --clickhouse-url for persistent ClickHouse)"
-        );
-        Arc::new(MemoryStore::new(1, "Ethereum Mainnet".to_string()))
+        None
     };
+
+    let ch_store = args
+        .clickhouse_url
+        .filter(|s| !s.trim().is_empty())
+        .map(|ch_url| {
+            info!("Enabling ClickHouse ledger backend ({ch_url})");
+            ClickHouseStore::new(
+                ch_url,
+                args.clickhouse_db,
+                1,
+                "Ethereum Mainnet".to_string(),
+            )
+        });
+
+    let hybrid = HybridStore::new(1, "Ethereum Mainnet".to_string(), pg_store, ch_store);
+    info!("Active storage backend: {}", hybrid.backend_summary());
+    let store: Arc<dyn ExplorerStore> = Arc::new(hybrid);
 
     let (live_tx, _) = broadcast::channel::<LiveEvent>(128);
 

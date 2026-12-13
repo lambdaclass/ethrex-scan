@@ -3,5 +3,6 @@ result
 result-*
 .git/
 .direnv/
+.pgdata/
 *.log
 .env

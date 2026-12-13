@@ -46,3 +46,33 @@ CREATE TABLE IF NOT EXISTS ethrex_scan.address_transactions (
 ) ENGINE = ReplacingMergeTree()
 PARTITION BY xxHash32(address) % 64
 ORDER BY (address, block_number, tx_index);
+
+CREATE TABLE IF NOT EXISTS ethrex_scan.token_transfers (
+    token_address String,
+    standard      LowCardinality(String),
+    from_address  String,
+    to_address    String,
+    amount_hex    String,
+    token_id_hex  String,
+    block_number  UInt64 CODEC(Delta, ZSTD(3)),
+    tx_hash       String,
+    log_index     UInt32,
+    timestamp     UInt64 CODEC(Delta, ZSTD(3))
+) ENGINE = ReplacingMergeTree()
+PARTITION BY intDiv(block_number, 1000000)
+ORDER BY (token_address, block_number, log_index);
+
+CREATE TABLE IF NOT EXISTS ethrex_scan.internal_traces (
+    block_number UInt64 CODEC(Delta, ZSTD(3)),
+    tx_hash      String,
+    trace_id     String,
+    call_type    LowCardinality(String),
+    from_address String,
+    to_address   String,
+    value_wei    String,
+    gas_used     UInt64,
+    is_error     UInt8,
+    timestamp    UInt64 CODEC(Delta, ZSTD(3))
+) ENGINE = ReplacingMergeTree()
+PARTITION BY intDiv(block_number, 1000000)
+ORDER BY (block_number, tx_hash, trace_id);

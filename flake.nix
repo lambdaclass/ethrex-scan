@@ -23,6 +23,25 @@
           };
         };
 
+        devPostgres = pkgs.writeShellApplication {
+          name = "ethrex-scan-postgres";
+          runtimeInputs = with pkgs; [ postgresql coreutils ];
+          text = ''
+            PGDATA="''${PGDATA:-$PWD/.pgdata}"
+            PGPORT="''${PGPORT:-5432}"
+            mkdir -p "$PGDATA"
+            if [ ! -f "$PGDATA/PG_VERSION" ]; then
+              initdb -D "$PGDATA" --auth=trust --no-locale --encoding=UTF8 -U ethrex_scan
+              echo "unix_socket_directories = '$PGDATA'" >> "$PGDATA/postgresql.conf"
+            fi
+            trap 'pg_ctl -D "$PGDATA" -m fast stop >/dev/null 2>&1 || true' INT TERM EXIT
+            pg_ctl -D "$PGDATA" -o "-p $PGPORT -k $PGDATA" -l "$PGDATA/postgres.log" start
+            createdb -h "$PGDATA" -p "$PGPORT" -U ethrex_scan ethrex_scan 2>/dev/null || true
+            echo "PostgreSQL ready: postgres://ethrex_scan@127.0.0.1:$PGPORT/ethrex_scan"
+            tail -f "$PGDATA/postgres.log"
+          '';
+        };
+
         testnetRunner = pkgs.writeShellApplication {
           name = "ethrex-scan-testnet";
           runtimeInputs = with pkgs; [ bash coreutils curl ethrexScan ];
@@ -49,6 +68,7 @@
         packages = {
           default = ethrexScan;
           ethrex-scan = ethrexScan;
+          dev-postgres = devPostgres;
           testnet = testnetRunner;
           mainnet = mainnetRunner;
         };
@@ -57,6 +77,10 @@
           default = {
             type = "app";
             program = "${ethrexScan}/bin/ethrex-scan";
+          };
+          postgres = {
+            type = "app";
+            program = "${devPostgres}/bin/ethrex-scan-postgres";
           };
           testnet = {
             type = "app";
@@ -86,6 +110,7 @@
 
           shellHook = ''
             echo "ethrex-scan dev shell ready (rustc $(rustc --version))"
+            echo "  Local Nix PostgreSQL         : nix run .#postgres"
             echo "  Local private ethrex testnet : ./testnet/run-testnet.sh   (or: nix run .#testnet)"
             echo "  Live Mainnet preview         : nix run .#mainnet"
             echo "  Full Docker Mainnet stack    : ETHREX_NETWORK=mainnet docker compose up -d"

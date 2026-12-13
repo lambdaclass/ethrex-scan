@@ -8,3 +8,4 @@
 jwt.hex
 .DS_Store
 .direnv/
+.pgdata/

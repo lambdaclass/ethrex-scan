@@ -14,7 +14,7 @@ Status legend:
 ### 1. Persistent Full Mainnet Storage & Backfill
 - [x] ClickHouse write pipeline (`blocks`, `transactions`, `address_transactions`)
 - [x] ClickHouse **read queries** backing all pages & APIs (sub-50ms lookups on mega-addresses like USDT/Uniswap)
-- [ ] PostgreSQL repository for mutable state (verified contracts, tokens, labels, verification jobs, API keys)
+- [x] PostgreSQL repository (`sqlx`) for durable mutable state (verified contracts, tokens, daily stats, unfinalized blocks)
 - [ ] Two-tier finality & reorg query router (unfinalized tail in Postgres/Valkey + immutable finalized partitions in ClickHouse)
 - [ ] Parallel historical Mainnet backfill (`0 → tip`) directly from `ethrex` storage / Cryo Parquet dumps
 
