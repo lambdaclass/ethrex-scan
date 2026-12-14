@@ -14,6 +14,17 @@
 | **Tenderly / Phalcon** | Best-in-class decoded call trees, net balance changes, storage state diffs, tx simulation | Closed-source, expensive ($500+/mo), not a public block explorer | Embeds **`ethrex-levm`** directly in the explorer for free, open-source call trees, state diffs, and 1-click tx simulation |
 | **Routescan** | Familiar explorer flows across multichain/subnets | Closed managed backend, not self-hostable | Parameterized `chain_id` architecture supporting Ethereum Mainnet, `ethrex` L2s, and self-hosted appchains |
 
+### Current Competitive Gap Tracker (What's Missing to Match & Beat Competitors)
+
+| # | Gap Area | Competitor Baseline (Etherscan / Blockscout / Tenderly) | Current `ethrex-scan` Status | Target Milestone |
+| :-: | :--- | :--- | :--- | :--- |
+| **1** | **Full Historical Mainnet Data** | 22M+ blocks (`0 → tip`), billions of txns/logs/transfers, ~1M+ verified contracts locally indexed (`<80ms` on USDT/Uniswap) | ClickHouse + Postgres + `backfill` CLI built; needs bare-metal `0 → tip` Mainnet sync + Verifier Alliance v2 Parquet (~1M contracts) bulk import | **M2 + Infra** |
+| **2** | **Portfolios, Historical USD & Spam Filter** | Full ERC-20/NFT portfolio USD totals, click-to-toggle tx-time historical USD price, scam airdrop hiding | Live ETH balance + recent transfers; missing full ERC-20 balance index, DefiLlama/CoinGecko token prices, historical USD prices, NFT gallery & spam filter | **M6** |
+| **3** | **Deep DeFi Actions & 100k+ Labels** | Plain-English swap/borrow/stake actions + 100,000+ exchange/MEV/DAO labels & real-time drainer warnings | Basic swap/approve/deposit summaries + ~40 built-in labels + Postgres `import-labels` CLI; needs rich DeFi/ERC-4337 decoders + automated ScamSniffer/Chainabuse/DefiLlama feeds | **M5 + M6** |
+| **4** | **Modern Ethereum Native Views** | Pectra EIP-7702 (`0x04` Set-Code + Delegated EOA badge), EIP-4844 `/blobs` + L2 leaderboard, live `/txsPending` mempool, Beacon withdrawals/deposits | Beacon consensus overview (`/beacon`) & `/blocks_forked` live; missing EIP-7702, `/blobs`, `/txsPending`, `/txsBeaconWithdrawal`, `/txsBeaconDeposit` | **M5** |
+| **5** | **Daily Power Tools & Multi-Version Compilers** | Token Approvals Checker/Revoker, Advanced Filter + CSV, Broadcast Raw Tx, Verified Signatures, Contract Diff, Opcode Disassembler, `solc` `0.4–0.8` + Vyper | Single-version local `solc`, Unit Converter, Gas Tracker & Simulator live; missing power tools & isolated multi-version `solc`/`vyper` compiler pool | **M3 + M6** |
+| **6** | **Tenderly-Grade State Diffs (`ethrex-levm`)** | Decoded Storage State Diffs (`slot → Solidity variable name: old → new`) & local historical replay without external archive RPC | Net Balance Changes Matrix + RPC Simulator (`/simulate`) + Call Trace live; needs embedded `ethrex-levm` execution & storage-layout diff decoding | **M4** |
+
 ---
 
 ## 2. Target Engineering SLAs & Benchmarks
@@ -65,7 +76,9 @@ We measure competitiveness objectively—not by guesswork:
   - `ethrex-scan import-contracts` bulk verifier (`--jsonl` Verifier Alliance / Sourcify exports or `--top-mainnet` / `--addresses` live Sourcify v2 + automatic proxy & implementation resolution)
   - `ethrex-scan import-labels` bulk importer for community tags & ScamSniffer security warnings into Postgres `address_labels`
 - [x] **Real Network Charts (`/charts` & `/api/v1/charts`)**: Daily transaction charts computed directly from ClickHouse `blocks` / Postgres `daily_stats`
-- [ ] **Direct `ethrex` DB / Cryo Parquet Zero-RPC Importer & Valkey Caching**: Optional direct local DB reader (100k–500k+ rows/sec) + Valkey hot API rate-limiting layer
+- [ ] **Verifier Alliance v2 Parquet Bulk Importer (`~1M+` Contracts)**: Native Parquet stream importer syncing `s3://verifier-alliance-parquet-export/v2/` directly into PostgreSQL + R2/S3 so historical Mainnet contracts resolve locally in `<5ms` with zero external Sourcify dependency
+- [ ] **Direct `ethrex` DB / Cryo Parquet Zero-RPC Importer & Valkey Caching**: Optional direct local DB reader (100k–500k+ rows/sec) for `0 → tip` Mainnet backfill + Valkey hot API caching & rate-limiting layer
+- [ ] **Full Bare-Metal Mainnet Archive Backfill**: Sync `ethrex` + `ethlambda` + ClickHouse + PostgreSQL from Genesis `0 → tip` and verify `<80ms` p95 on USDT / Uniswap mega-addresses
 
 ### Milestone 3 — Sandboxed Compiler Verification & Bytecode Intelligence (Weeks 5–8)
 *Goal: 100% drop-in `forge verify-contract` and Hardhat verification without external dependencies.*
@@ -77,40 +90,42 @@ We measure competitiveness objectively—not by guesswork:
 
 ### Milestone 4 — Embedded `ethrex-levm` Debugger & Simulator (Weeks 9–12)
 *Goal: Deliver Tenderly/Phalcon-grade transaction comprehension for free inside Etherscan's familiar `/tx/{hash}` flow.*
+- [x] **Net Balance Changes Matrix (`crates/debugger`)**: Consolidated table on `/tx/{hash}?tab=state` showing net ETH + gas + builder tip + ERC-20/721/1155 deltas per address
+- [x] **1-Click Replay & Simulate Tool (`/simulate`)**: Modify `from`, `to`, `value`, `calldata`, or `blockNumber` and run live `eth_call` + `eth_estimateGas` + `debug_traceCall` against `ethrex`
 - [ ] **Direct `ethrex-levm` Inspector Integration (`crates/debugger`)**:
-  - Execute transactions against `ethrex` historical state to produce rich execution traces without storing 50 TB of raw opcodes
-  - Cache hot debug traces in Valkey / S3
-- [ ] **Interactive Call Tree Tab**: Nested `CALL`/`DELEGATECALL`/`STATICCALL`/`CREATE2` tree with decoded function names, arguments, return values, gas per frame, and exact failing frame / Solidity line highlighting
-- [ ] **Net Balance Changes Matrix**: Single consolidated table showing net ETH + ERC-20 + NFT deltas per address (instead of mentally summing 40 Transfer logs)
-- [ ] **Decoded Storage State Diffs**: Map modified storage slots back to Solidity state variable names (`oldValue → newValue`) using verified contract storage layouts
-- [ ] **1-Click Replay & Simulate Tool (`/simulate`)**: Modify `from`, `to`, `value`, `calldata`, or `blockNumber` and simulate execution via `ethrex-levm` in milliseconds
+  - Execute transactions directly in-process against `ethrex` historical state without needing an external archive `debug_traceTransaction` endpoint or storing 50 TB of raw opcodes
+  - Cache hot debug traces in Valkey / R2
+- [ ] **Decoded Interactive Call Tree Tab**: Nested `CALL`/`DELEGATECALL`/`STATICCALL`/`CREATE2` tree with decoded function names, arguments, return values, gas per frame, and exact failing frame / Solidity line highlighting
+- [ ] **Decoded Storage State Diffs**: Map modified storage slots back to Solidity state variable names (`oldValue → newValue`) using verified contract storage layouts (beats Etherscan & matches Tenderly)
 
 ### Milestone 5 — Modern Ethereum Protocol & DeFi Intelligence (Months 4–5)
 *Goal: Best-in-class support for 2025/2026 Ethereum upgrades (Pectra, Fusaka, Amsterdam, Blobs, AA).*
 - [ ] **Pectra / EIP-7702 First-Class Views**:
-  - Type `0x04` Set-Code transaction decoding & Authorization List viewer (`[chain_id, address, nonce, signer]`)
-  - Delegated EOA indicator & target contract link on `/address/{addr}`
+  - Type `0x04` Set-Code transaction decoding & Authorization List viewer (`[chain_id, address, nonce, signer]`) on `/tx/{hash}`
+  - Delegated EOA detection (`0xef0100...` code prefix), badge, and target contract link on `/address/{addr}`
 - [ ] **EIP-4844 / PeerDAS Blob Explorer**:
   - `/blobs` & `/blob/{versioned_hash}` pages backed by `ethlambda` KZG commitments + `ethrex` blob gas metrics
   - L2 Rollup blob submitter leaderboard (Base, Arbitrum, Optimism, Scroll, Linea, zkSync, ethrex L2s)
+- [ ] **Beacon Withdrawals & Deposits**: Dedicated `/txsBeaconWithdrawal` and `/txsBeaconDeposit` feeds backed by `ethrex` + `ethlambda`
 - [ ] **ERC-4337 Account Abstraction**: Dedicated `UserOperations` indexer, EntryPoint decoding, bundler & paymaster attribution
 - [ ] **Rich DeFi `Transaction Action` Engine**: Rule-based Rust decoders for Uniswap V2/V3/V4, Curve, Balancer, 1inch, CoW Swap, Aave V2/V3, Compound, Lido, EigenLayer, Seaport/Blur, L2 bridges, ENS, and Safe multisigs
 - [ ] **Live Mempool (`/txsPending`)**: Stream pending transactions from `ethrex` txpool with dropped/replaced/speed-up tx tracking
-- [ ] **MEV & Builder Analytics**: Block builder profitability, proposer fee breakdown, sandwich/arbitrage tagging, and forked/reorged blocks (`/blocks_forked`)
+- [~] **MEV & Builder Analytics**: Forked/reorged blocks (`/blocks_forked`) live; block builder profitability, proposer fee breakdown, and sandwich/arbitrage tagging next
 
 ### Milestone 6 — Open Labels, Security, Portfolios & Power Tools (Months 5–6)
 *Goal: Break Etherscan's proprietary label moat and cover every daily power-user utility.*
-- [ ] **Open Community Labels Registry (`labels/`)**: Git-backed PR workflow + DefiLlama protocol registries + automated exchange-cluster & builder heuristics
-- [ ] **Live Phishing & Risk Engine**: Ingest ScamSniffer, Chainabuse, and Forta feeds for instant red warning banners & scam-token flagging
-- [ ] **Accurate Multi-Token Portfolios & Spam Filter**:
-  - Indexed ERC-20 / ERC-721 / ERC-1155 balances + live & historical USD prices (click-to-toggle tx-time vs current USD value)
+- [~] **Open Community Labels Registry (`labels/`)**: PostgreSQL `address_labels` + `ethrex-scan import-labels` CLI ready; add Git-backed PR registry + automated DefiLlama protocol, exchange-cluster & builder sync (targeting 100,000+ tags)
+- [ ] **Live Phishing & Risk Engine**: Scheduled ingestion of ScamSniffer, Chainabuse, and Forta feeds for instant red warning banners & scam-token flagging
+- [ ] **Accurate Multi-Token Portfolios, Historical USD Pricing & Spam Filter**:
+  - Full-history indexed ERC-20 / ERC-721 / ERC-1155 balance engine + live DefiLlama/CoinGecko token USD pricing (`$Total` portfolio header on `/address/{addr}`)
+  - Historical tx-time ETH/token USD pricing with Etherscan-style click-to-toggle (`Value at Txn Time` vs `Current Value`)
   - Liquidity & heuristic spam filter hiding fake airdrops by default
   - NFT Inventory tab + `/nft/{addr}/{tokenId}` metadata & media viewer
 - [ ] **Essential Power Tools**:
-  - **Token Approvals Checker & Revoker (`/tokenapprovalchecker`)**
-  - **Advanced Filter (`/advanced-filter`)** (multi-criteria filter + bulk CSV export)
-  - **Top Accounts (`/accounts`)**, **Address Analytics**, & **Network Charts (`/charts`)**
-  - **Broadcast Raw Tx (`/pushTx`)**, **Verified Signatures (`/verifiedSignatures`)**, **Contract Diff Checker (`/contractdiffchecker`)**, & **Bytecode-to-Opcode Disassembler (`/opcode-tool`)**
+  - **Token Approvals Checker & Revoker (`/tokenapprovalchecker`)**: Inspect active ERC-20/721/1155 approvals and revoke in 1 click via connected wallet
+  - **Advanced Filter (`/advanced-filter`)**: Multi-criteria filter (address, method, token, block/date range, min/max amount) + bulk CSV export
+  - **Top Accounts (`/accounts`)** & **Address Analytics (`/address/{addr}?tab=analytics`)** (balance history, tx count, gas spent charts)
+  - **Broadcast Raw Tx (`/pushTx`)**, **Verified Signatures (`/verifiedSignatures` EIP-191/712)**, **Contract Diff Checker (`/contractdiffchecker`)**, & **Bytecode-to-Opcode Disassembler (`/opcode-tool`)**
 
 ### Milestone 7 — Multi-Chain, AI Agents, Differential Parity CI & Distribution (Month 7+)
 *Goal: Scale adoption across Ethereum Mainnet, L2s, developers, and AI agents.*
