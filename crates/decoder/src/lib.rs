@@ -1,7 +1,9 @@
 pub mod abi;
+pub mod opcodes;
 pub mod openchain;
 
 pub use abi::*;
+pub use opcodes::{DisassembledOp, disassemble_bytecode};
 pub use openchain::{lookup_event_signature, lookup_function_signature};
 
 use ethrex_scan_primitives::{
@@ -33,6 +35,18 @@ pub const TOPIC_WETH_DEPOSIT: &str =
 /// keccak256("Withdrawal(address,uint256)") (WETH)
 pub const TOPIC_WETH_WITHDRAWAL: &str =
     "0x7fcf532c15f0a6db0bd6d0e038bea71d30d808c7d98cb3bf7268a95bf5081b65";
+/// keccak256("UserOperationEvent(bytes32,address,address,uint256,bool,uint256,uint256)") (ERC-4337)
+pub const TOPIC_USER_OP_EVENT: &str =
+    "0x49628fd1471006c1482da88028e9ce4dbb080b815c9b0344d39e5a8e6ec1419f";
+/// keccak256("Trade(address,address,address,uint256,uint256,uint256,bytes)") (CoW Protocol)
+pub const TOPIC_COW_TRADE: &str =
+    "0xa07a543ab8a018198e99ca0184c93fe9050a79400a0a723441f84de1d972cc17";
+/// keccak256("Supply(address,address,address,uint256,uint16)") (Aave V3)
+pub const TOPIC_AAVE_SUPPLY: &str =
+    "0x2b627736bca15cd5381dcf80b0bf11fd197d01a037c52b927a881a10fb73ba61";
+/// keccak256("Borrow(address,address,address,uint256,uint8,uint256,uint16)") (Aave V3)
+pub const TOPIC_AAVE_BORROW: &str =
+    "0xb3d084820fb1a9decffb176436bd02558d15fac9b0ddfed8c465bc7359d7dce0";
 
 pub fn decode_method_name(input: &[u8], to: Option<Address>) -> (Option<[u8; 4]>, String) {
     if to.is_none() {
@@ -73,6 +87,13 @@ pub fn decode_method_name(input: &[u8], to: Option<Address>) -> (Option<[u8; 4]>
         [0x40, 0xc1, 0x0f, 0x19] => "Mint",
         [0x42, 0x96, 0x6c, 0x68] => "Burn",
         [0x4e, 0x71, 0xd9, 0x2d] => "Claim",
+        [0x1f, 0xad, 0x94, 0x8c] => "Handle Ops", // ERC-4337 EntryPoint v0.6
+        [0x76, 0x5e, 0x82, 0x7f] => "Handle Ops", // ERC-4337 EntryPoint v0.7
+        [0x13, 0xd7, 0x9a, 0x0b] => "Settle",     // CoW Protocol
+        [0xfb, 0x0f, 0x3e, 0xe1] => "Fulfill Basic Order", // Seaport
+        [0x87, 0x20, 0x1b, 0x41] => "Fulfill Order", // Seaport
+        [0x69, 0x32, 0x8d, 0xec] => "Withdraw",   // Aave V3
+        [0xe8, 0xed, 0xa9, 0xdf] => "Deposit",    // Aave V2
         _ => return (Some(selector), format!("0x{}", hex::encode(selector))),
     };
     (Some(selector), name.to_string())
@@ -101,6 +122,18 @@ pub fn decode_event_name(topic0: &H256) -> Option<String> {
         }
         TOPIC_WETH_DEPOSIT => "Deposit (index_topic_1 address dst, uint256 wad)",
         TOPIC_WETH_WITHDRAWAL => "Withdrawal (index_topic_1 address src, uint256 wad)",
+        TOPIC_USER_OP_EVENT => {
+            "UserOperationEvent (index_topic_1 bytes32 userOpHash, index_topic_2 address sender, index_topic_3 address paymaster, uint256 nonce, bool success, uint256 actualGasCost, uint256 actualGasUsed)"
+        }
+        TOPIC_COW_TRADE => {
+            "Trade (index_topic_1 address owner, address sellToken, address buyToken, uint256 sellAmount, uint256 buyAmount, uint256 feeAmount, bytes orderUid)"
+        }
+        TOPIC_AAVE_SUPPLY => {
+            "Supply (index_topic_1 address reserve, address user, index_topic_2 address onBehalfOf, uint256 amount, index_topic_3 uint16 referralCode)"
+        }
+        TOPIC_AAVE_BORROW => {
+            "Borrow (index_topic_1 address reserve, address user, index_topic_2 address onBehalfOf, uint256 amount, uint8 interestRateMode, uint256 borrowRate, index_topic_3 uint16 referralCode)"
+        }
         _ => return None,
     };
     Some(name.to_string())
@@ -183,6 +216,105 @@ pub fn synthesize_action_summary(
     if to.is_none() {
         return Some("Deploy Smart Contract".to_string());
     }
+
+    // ERC-4337 Account Abstraction UserOperations
+    let user_op_count = logs
+        .iter()
+        .filter(|l| {
+            l.topics
+                .first()
+                .map(|t| t.to_hex() == TOPIC_USER_OP_EVENT)
+                .unwrap_or(false)
+        })
+        .count();
+    if user_op_count > 0 {
+        return Some(format!(
+            "Execute {user_op_count} ERC-4337 UserOperation{} via EntryPoint",
+            if user_op_count == 1 { "" } else { "s" }
+        ));
+    }
+
+    // Aave V3 Supply / Borrow
+    let has_aave_supply = logs.iter().any(|l| {
+        l.topics
+            .first()
+            .map(|t| t.to_hex() == TOPIC_AAVE_SUPPLY)
+            .unwrap_or(false)
+    });
+    if has_aave_supply {
+        if let Some(t) = transfers.first() {
+            let (amt, sym) = describe_transfer_amount(t);
+            return Some(format!("Supply {amt} {sym} On Aave V3"));
+        }
+        return Some("Supply Liquidity On Aave V3".to_string());
+    }
+    let has_aave_borrow = logs.iter().any(|l| {
+        l.topics
+            .first()
+            .map(|t| t.to_hex() == TOPIC_AAVE_BORROW)
+            .unwrap_or(false)
+    });
+    if has_aave_borrow {
+        if let Some(t) = transfers.last() {
+            let (amt, sym) = describe_transfer_amount(t);
+            return Some(format!("Borrow {amt} {sym} From Aave V3"));
+        }
+        return Some("Borrow Assets From Aave V3".to_string());
+    }
+
+    // WETH Wrap / Unwrap
+    if logs.iter().any(|l| {
+        l.topics
+            .first()
+            .map(|t| t.to_hex() == TOPIC_WETH_DEPOSIT)
+            .unwrap_or(false)
+    }) && value_wei > 0
+        && transfers.is_empty()
+    {
+        return Some(format!("Wrap {} ETH to WETH", format_eth(value_wei)));
+    }
+    if logs.iter().any(|l| {
+        l.topics
+            .first()
+            .map(|t| t.to_hex() == TOPIC_WETH_WITHDRAWAL)
+            .unwrap_or(false)
+    }) && transfers.is_empty()
+        && method_name == "Withdraw"
+    {
+        return Some("Unwrap WETH to ETH".to_string());
+    }
+
+    // CoW Protocol Batch Settlement
+    let cow_trades = logs
+        .iter()
+        .filter(|l| {
+            l.topics
+                .first()
+                .map(|t| t.to_hex() == TOPIC_COW_TRADE)
+                .unwrap_or(false)
+        })
+        .count();
+    if cow_trades > 0 {
+        return Some(format!(
+            "Settle {cow_trades} Trade{} On CoW Protocol",
+            if cow_trades == 1 { "" } else { "s" }
+        ));
+    }
+
+    // Lido ETH Staking
+    if method_name == "Submit" && value_wei > 0 {
+        let target = to
+            .and_then(|a| lookup_label_record(&a))
+            .map(|l| l.name_tag)
+            .unwrap_or_else(|| "Lido".to_string());
+        if target.contains("Lido") {
+            return Some(format!(
+                "Stake {} ETH via Lido (stETH)",
+                format_eth(value_wei)
+            ));
+        }
+    }
+
     let has_swap = logs.iter().any(|l| {
         l.topics
             .first()

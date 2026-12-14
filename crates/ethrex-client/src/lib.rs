@@ -82,6 +82,14 @@ pub struct RpcBlock {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RpcAuthorizationItem {
+    pub chain_id: String,
+    pub address: Address,
+    pub nonce: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RpcTransaction {
     pub hash: H256,
     pub block_number: Option<String>,
@@ -100,6 +108,8 @@ pub struct RpcTransaction {
     pub input: String,
     #[serde(default)]
     pub blob_versioned_hashes: Option<Vec<H256>>,
+    #[serde(default)]
+    pub authorization_list: Option<Vec<RpcAuthorizationItem>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -409,5 +419,52 @@ impl EthrexClient {
     ) -> Result<Vec<u8>, RpcError> {
         let hex: String = self.call("eth_call", json!([call_obj, block_tag])).await?;
         Ok(decode_hex_bytes(&hex))
+    }
+
+    /// Queries live ERC-20 `allowance(address owner, address spender)` returning raw uint256 hex.
+    pub async fn erc20_allowance(
+        &self,
+        token: Address,
+        owner: Address,
+        spender: Address,
+    ) -> Option<String> {
+        let mut calldata = [0u8; 68];
+        calldata[..4].copy_from_slice(&[0xdd, 0x62, 0xed, 0x3e]); // allowance(address,address)
+        calldata[16..36].copy_from_slice(&owner.0);
+        calldata[48..68].copy_from_slice(&spender.0);
+        let ret = self.eth_call(token, &calldata).await.ok()?;
+        if ret.len() >= 32 {
+            Some(format!("0x{}", hex::encode(&ret[..32])))
+        } else {
+            None
+        }
+    }
+
+    /// Fetches live pending mempool transactions via `txpool_content`, falling back to `eth_getBlockByNumber("pending", true)`.
+    pub async fn get_pending_transactions(&self, limit: usize) -> Vec<RpcTransaction> {
+        if let Ok(val) = self.call_raw("txpool_content", json!([])).await
+            && let Some(pending) = val.get("pending").and_then(|v| v.as_object())
+        {
+            let mut out = Vec::new();
+            'outer: for nonces in pending.values() {
+                if let Some(nmap) = nonces.as_object() {
+                    for tx_val in nmap.values() {
+                        if let Ok(tx) = serde_json::from_value::<RpcTransaction>(tx_val.clone()) {
+                            out.push(tx);
+                            if out.len() >= limit {
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+        if let Ok(Some(blk)) = self.get_block_by_tag("pending").await {
+            return blk.transactions.into_iter().take(limit).collect();
+        }
+        Vec::new()
     }
 }

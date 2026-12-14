@@ -1400,5 +1400,119 @@ pub const INLINE_JS: &str = r##"
     }
     return false;
   };
+
+  // Broadcast Signed Raw Transaction (/pushTx)
+  window.broadcastRawTx = async function(form) {
+    var out = document.getElementById('pushtx-output');
+    if (out) out.innerHTML = '<p class="muted small">Broadcasting raw transaction to ethrex...</p>';
+    try {
+      var res = await fetch('/api/v1/tx/broadcast', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ raw_tx: form.raw_tx.value.trim() })
+      });
+      var d = await res.json();
+      if (d.ok) {
+        out.innerHTML = '<div class="action-banner"><strong>✓ Broadcasted!</strong> Tx Hash: <a class="mono" href="/tx/' + d.tx_hash + '">' + d.tx_hash + '</a></div>';
+      } else {
+        out.innerHTML = '<div class="warning-banner">Broadcast failed: ' + d.error + '</div>';
+      }
+    } catch(err) {
+      out.innerHTML = '<div class="warning-banner">Network error: ' + err + '</div>';
+    }
+    return false;
+  };
+
+  // EVM Bytecode-to-Opcode Disassembler (/opcode-tool)
+  window.runDisassemble = async function(form) {
+    var out = document.getElementById('opcode-output');
+    if (out) out.innerHTML = '<p class="muted small">Disassembling EVM bytecode...</p>';
+    try {
+      var res = await fetch('/api/v1/disassemble', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          address: form.address ? form.address.value.trim() : '',
+          bytecode: form.bytecode ? form.bytecode.value.trim() : ''
+        })
+      });
+      var d = await res.json();
+      if (!d.ok) {
+        out.innerHTML = '<div class="warning-banner">' + d.error + '</div>';
+        return false;
+      }
+      var lines = d.ops.slice(0, 2000).map(function(op) {
+        var off = op.offset.toString(16).padStart(4, '0');
+        return '[' + off + '] ' + op.mnemonic + (op.immediate ? ' ' + op.immediate : '');
+      }).join('\n');
+      out.innerHTML =
+        '<div style="margin-bottom:8px;display:flex;gap:8px;">' +
+          '<span class="pill pill-success">' + d.byte_len + ' bytes</span>' +
+          '<span class="pill">' + d.op_count + ' opcodes</span>' +
+        '</div>' +
+        '<div class="code-box" style="max-height:520px;">' + lines + '</div>';
+    } catch(err) {
+      out.innerHTML = '<div class="warning-banner">Request error: ' + err + '</div>';
+    }
+    return false;
+  };
+
+  // Token Approvals Checker & 1-Click Revoker (/tokenapprovalchecker)
+  window.checkApprovals = async function(form) {
+    var addr = form.address.value.trim();
+    var out = document.getElementById('approvals-output');
+    if (!addr) return false;
+    if (out) out.innerHTML = '<p class="muted small">Scanning Approval logs and verifying live on-chain allowances via ethrex...</p>';
+    try {
+      var res = await fetch('/api/v1/approvals/' + encodeURIComponent(addr));
+      var d = await res.json();
+      if (!d.ok) {
+        out.innerHTML = '<div class="warning-banner">' + d.error + '</div>';
+        return false;
+      }
+      if (!d.items || !d.items.length) {
+        out.innerHTML = '<div class="card card-body muted small">No active ERC-20 token approvals found in indexed history / recent 2,000 blocks for <code>' + d.owner + '</code>.</div>';
+        return false;
+      }
+      var rows = d.items.map(function(it) {
+        var badge = it.is_unlimited
+          ? '<span class="pill pill-fail">Unlimited Risk</span>'
+          : '<span class="pill">' + it.allowance_formatted + '</span>';
+        var spenderTxt = it.spender_label ? it.spender_label + ' (' + it.spender.slice(0,10) + '...)' : it.spender;
+        return '<tr>' +
+          '<td><a href="/token/' + it.token + '"><strong>' + it.token_symbol + '</strong></a><div class="xsmall mono muted">' + it.token.slice(0,14) + '...</div></td>' +
+          '<td><a class="mono small" href="/address/' + it.spender + '">' + spenderTxt + '</a></td>' +
+          '<td>' + badge + '</td>' +
+          '<td class="mono small">#' + it.last_updated_block + '</td>' +
+          '<td><button type="button" class="fn-btn" style="margin:0;padding:4px 10px;font-size:0.75rem;" onclick="revokeApproval(\'' + it.token + '\',\'' + it.spender + '\',this)">Revoke</button></td>' +
+        '</tr>';
+      }).join('');
+      out.innerHTML =
+        '<div class="card"><div class="card-header"><span>Active Allowances (' + d.count + ')</span><span class="xsmall muted">1-click wallet revoke calls approve(spender, 0)</span></div>' +
+        '<div class="table-wrap"><table class="data-table"><thead><tr><th>Token</th><th>Approved Spender</th><th>Allowance</th><th>Updated Block</th><th>Action</th></tr></thead><tbody>' +
+        rows + '</tbody></table></div></div>';
+    } catch(err) {
+      out.innerHTML = '<div class="warning-banner">Scan failed: ' + err + '</div>';
+    }
+    return false;
+  };
+
+  window.revokeApproval = async function(token, spender, btn) {
+    if (!window.ethereum) { alert('Install Rabby or MetaMask to revoke approvals.'); return; }
+    try {
+      if (!connectedAccount) { await window.connectWallet(); }
+      if (!connectedAccount) return;
+      btn.textContent = 'Signing...';
+      var data = '0x095ea7b3' + spender.toLowerCase().replace('0x','').padStart(64, '0') + '0'.repeat(64);
+      var txHash = await window.ethereum.request({
+        method: 'eth_sendTransaction',
+        params: [{ from: connectedAccount, to: token, data: data }]
+      });
+      btn.outerHTML = '<a class="pill pill-success" href="/tx/' + txHash + '">Revoked →</a>';
+    } catch(err) {
+      btn.textContent = 'Revoke';
+      alert('Revoke failed: ' + (err.message || err));
+    }
+  };
 })();
 "##;

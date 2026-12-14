@@ -5,8 +5,8 @@ use ethrex_scan_decoder::{
     lookup_function_signature, synthesize_action_summary,
 };
 use ethrex_scan_primitives::{
-    Address, Block, CallTrace, H256, InternalTx, LiveEvent, LogEntry, TokenInfo, TokenStandard,
-    Transaction, parse_hex_u64, parse_hex_u128,
+    Address, AuthorizationItem, Block, CallTrace, H256, InternalTx, LiveEvent, LogEntry, TokenInfo,
+    TokenStandard, Transaction, parse_hex_u64, parse_hex_u128,
 };
 use ethrex_scan_storage::ExplorerStore;
 use std::collections::HashMap;
@@ -558,8 +558,44 @@ pub fn normalize_block(
             .saturating_add((gas_used_tx as u128).saturating_mul(effective_gas_price));
 
         let token_transfers = extract_token_transfers(&logs, timestamp);
-        let action_summary =
-            synthesize_action_summary(rtx.to, value_wei, &method_name, &logs, &token_transfers);
+        let blob_versioned_hashes = rtx.blob_versioned_hashes.unwrap_or_default();
+        let authorization_list: Vec<AuthorizationItem> = rtx
+            .authorization_list
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| AuthorizationItem {
+                chain_id: parse_hex_u64(&a.chain_id),
+                address: a.address,
+                nonce: parse_hex_u64(&a.nonce),
+            })
+            .collect();
+
+        let action_summary = if !authorization_list.is_empty() {
+            Some(format!(
+                "EIP-7702 Set-Code Delegation ({} authorization{})",
+                authorization_list.len(),
+                if authorization_list.len() == 1 {
+                    ""
+                } else {
+                    "s"
+                }
+            ))
+        } else if !blob_versioned_hashes.is_empty() {
+            let submitter = ethrex_scan_primitives::lookup_label_record(&rtx.from)
+                .map(|l| l.name_tag)
+                .unwrap_or_else(|| rtx.from.short());
+            Some(format!(
+                "Submit {} EIP-4844 Blob{} ({submitter})",
+                blob_versioned_hashes.len(),
+                if blob_versioned_hashes.len() == 1 {
+                    ""
+                } else {
+                    "s"
+                }
+            ))
+        } else {
+            synthesize_action_summary(rtx.to, value_wei, &method_name, &logs, &token_transfers)
+        };
 
         txs.push(Transaction {
             hash: tx_hash,
@@ -584,7 +620,8 @@ pub fn normalize_block(
             method_name,
             action_summary,
             status,
-            blob_versioned_hashes: rtx.blob_versioned_hashes.unwrap_or_default(),
+            blob_versioned_hashes,
+            authorization_list,
             logs,
             token_transfers,
         });

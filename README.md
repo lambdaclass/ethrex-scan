@@ -112,11 +112,11 @@ Every CLI flag can also be passed via environment variable:
 - `/` — Live dashboard, search (`/` or `⌘K`), bento telemetry, latest blocks & transactions
 - `/blocks`, `/blocks_forked`, & `/block/{number}` — Blocks list, reorged/forked blocks, gas utilization, MEV/blob details, and `ethlambda` Consensus tab
 - `/charts` — Network charts & daily transaction history backed by ClickHouse / PostgreSQL
-- `/txs`, `/txsInternal`, & `/tx/{hash}` — Overview, decoded Input Data, Logs (`Hex`/`Dec`), **Net Balance Changes Matrix**, Internal Txns, and Call Trace
-- `/address/{addr}` — Live balance, ENS badge, transactions, internal txns, token transfers, CSV export, and **`Contract ✓`** (`Code`, `Read`, `Write`, `Read as Proxy`, `Write as Proxy`)
-- `/token/{addr}` & `/token/{addr}?a={holder}` — Token metadata, transfers, top holders, and filtered live `balanceOf()`
-- `/simulate` — Interactive transaction simulator (`eth_call` + `eth_estimateGas` + `debug_traceCall`)
-- `/beacon`, `/gastracker`, `/unitconverter`, `/verifyContract`, `/apis`
+- `/txs`, `/txsPending`, `/txsInternal`, & `/tx/{hash}` — Overview, EIP-7702 Authorization List, decoded Input Data, Logs (`Hex`/`Dec`), **Net Balance Changes Matrix**, Internal Txns, and Call Trace
+- `/blobs` & `/advanced-filter` — EIP-4844 Blob Explorer + L2 rollup submitter leaderboard & multi-criteria filter with CSV export
+- `/address/{addr}` — Live balance, ENS badge, EIP-7702 Delegated EOA detection, transactions, internal txns, token transfers, CSV export, and **`Contract ✓`** (`Code` with Solidity syntax highlighting, `Read`, `Write`, `Read as Proxy`, `Write as Proxy`)
+- `/token/{addr}`, `/token/{addr}?a={holder}`, & `/tokenapprovalchecker` — Token metadata, transfers, top holders, live `balanceOf()`, and 1-click ERC-20 approval revoker
+- `/simulate`, `/verifyContract`, `/opcode-tool`, `/pushTx`, `/beacon`, `/gastracker`, `/unitconverter`, `/apis`
 
 ### Data Backfill & Bulk Import CLI
 

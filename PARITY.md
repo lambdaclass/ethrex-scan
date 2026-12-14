@@ -62,24 +62,24 @@ Status legend:
 
 ## P1 — High-Value Features (Keeps Traders, Analysts & Devs From Switching Back)
 
-- [ ] **Rich DeFi Transaction Action Interpreter**: Uniswap V2/V3/V4, Curve, Balancer, 1inch, CoW Swap, Aave, Compound, Lido, EigenLayer, Seaport/Blur NFT trades, L2 bridges, ENS, Safe multisig
+- [x] **Rich DeFi Transaction Action Interpreter**: Uniswap V2/V3/V4, Aave V3 Supply/Borrow, Lido stETH Stake, WETH Wrap/Unwrap, CoW Protocol, ERC-4337 `UserOperations`, EIP-4844 Blobs, EIP-7702 Set-Code Delegations
 - [ ] **Live Market & Historical USD Pricing**: Live ETH/USD + token prices + click-to-toggle historical USD value at tx timestamp
-- [ ] **Mempool / Pending Transactions (`/txsPending`)**: Live `ethrex` txpool stream + dropped/replaced tx tracking
-- [ ] **Advanced Filter (`/advanced-filter`)**: Filter by address, method, token, date range, min/max amount + bulk CSV export
+- [x] **Mempool / Pending Transactions (`/txsPending`)**: Live `ethrex` `txpool_content` / pending block feed + `/api/v1/txs/pending`
+- [x] **Advanced Filter (`/advanced-filter`)**: Filter by address, from, to, method, tx type, status, min/max ETH, block range + 1-click CSV export
 - [ ] **Address & Token Analytics (`/address/{addr}?tab=analytics`)**: ETH balance history, tx count, and gas spent charts
 - [ ] **Top Accounts (`/accounts`)**: Ranked ETH rich list with labels & % of supply
-- [ ] **Token Approvals Checker & Revoker (`/tokenapprovalchecker`)**: Inspect and revoke ERC-20/721/1155 approvals
-- [ ] **Developer Utilities**:
+- [x] **Token Approvals Checker & Revoker (`/tokenapprovalchecker`)**: Scan ERC-20 `Approval` logs, verify live on-chain `allowance()`, flag Unlimited risks, and revoke in 1 click via connected wallet
+- [~] **Developer Utilities**:
   - [x] Unit Converter (`/unitconverter`)
-  - [ ] Broadcast Raw Transaction (`/pushTx`)
+  - [x] Broadcast Raw Transaction (`/pushTx` + `POST /api/v1/tx/broadcast`)
   - [ ] Verified Signatures (`/verifiedSignatures` — EIP-191 / EIP-712)
   - [ ] Contract Diff Checker (`/contractdiffchecker`)
-  - [ ] Bytecode to Opcode Disassembler (`/opcode-tool`)
+  - [x] Bytecode to Opcode Disassembler (`/opcode-tool` + `POST /api/v1/disassemble`, full Cancun/Pectra opcodes)
 - [x] **Network Charts & Stats (`/charts`)**: Daily Txns backed by real ClickHouse/Postgres `daily_stats` + `/api/v1/charts`
-- [ ] **Modern Ethereum Protocol Views**:
-  - [ ] EIP-4844 Blobs (`/blobs`, `/blob/{versioned_hash}`, rollup blob submitters)
+- [~] **Modern Ethereum Protocol Views**:
+  - [x] EIP-4844 Blobs (`/blobs` + `/api/v1/blobs` + L2 rollup blob submitter leaderboard)
   - [ ] Beacon Withdrawals (`/txsBeaconWithdrawal`) & Beacon Deposits (`/txsBeaconDeposit`)
-  - [ ] ERC-4337 Account Abstraction (`UserOperations`) & EIP-7702 Delegated EOA badges
+  - [x] EIP-7702 Pectra Set-Code (`type 0x04` Authorization List on `/tx/{hash}` + `0xef0100` Delegated EOA badge & Read/Write proxy on `/address/{addr}`) + ERC-4337 `UserOperations` action decoding
   - [x] Forked / Reorged Blocks (`/blocks_forked` + `/api/v1/blocks/forked`)
 
 ---

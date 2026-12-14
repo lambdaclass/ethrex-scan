@@ -237,10 +237,13 @@ pub fn page_shell(
                                 }
                                 div class="dropdown-menu" {
                                     a href="/txs" { span { "Transactions" } }
+                                    a href="/txsPending" { span { "Pending Transactions" } }
                                     a href="/txsInternal" { span { "Contract Internal Txns" } }
+                                    a href="/blobs" { span { "EIP-4844 Blobs" } }
                                     a href="/blocks" { span { "View Blocks" } }
                                     a href="/blocks_forked" { span { "Forked Blocks (Reorgs)" } }
                                     div class="dropdown-divider" {}
+                                    a href="/advanced-filter" { span { "Advanced Filter" } }
                                     a href="/charts" { span { "Charts & Statistics" } }
                                     a href="/beacon" { span { "Beacon Consensus (ethlambda)" } }
                                     a href="/gastracker" { span { "Gas Tracker" } }
@@ -253,6 +256,8 @@ pub fn page_shell(
                                 div class="dropdown-menu" {
                                     a href="/tokens" { span { "Top Tokens (ERC-20)" } }
                                     a href="/tokentxns" { span { "Token Transfers (ERC-20)" } }
+                                    div class="dropdown-divider" {}
+                                    a href="/tokenapprovalchecker" { span { "Token Approvals Checker" } }
                                 }
                             }
                             div class="nav-item" {
@@ -261,8 +266,11 @@ pub fn page_shell(
                                 }
                                 div class="dropdown-menu" {
                                     a href="/simulate" { span { "Tx Simulator & Debugger" } }
+                                    a href="/verifyContract" { span { "Verify Contract (solc)" } }
+                                    a href="/opcode-tool" { span { "Bytecode Opcode Disassembler" } }
+                                    a href="/pushTx" { span { "Broadcast Raw Transaction" } }
+                                    div class="dropdown-divider" {}
                                     a href="/apis" { span { "API Documentation (V1/V2)" } }
-                                    a href="/verifyContract" { span { "Verify Contract" } }
                                     a href="/unitconverter" { span { "Unit Converter" } }
                                 }
                             }
@@ -271,6 +279,9 @@ pub fn page_shell(
                                     "More" (icon_chevron_down())
                                 }
                                 div class="dropdown-menu" {
+                                    a href="/tokenapprovalchecker" { span { "Token Approvals & Revoker" } }
+                                    a href="/advanced-filter" { span { "Advanced Filter + CSV" } }
+                                    a href="/blobs" { span { "EIP-4844 Blob Explorer" } }
                                     a href="/gastracker" { span { "Gas Tracker" } }
                                     a href="/unitconverter" { span { "Unit Converter" } }
                                     a href="/beacon" { span { "ethlambda Beacon Status" } }

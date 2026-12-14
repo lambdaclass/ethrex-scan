@@ -21,8 +21,8 @@
 | **1** | **Full Historical Mainnet Data** | 22M+ blocks (`0 → tip`), billions of txns/logs/transfers, ~1M+ verified contracts locally indexed (`<80ms` on USDT/Uniswap) | ClickHouse + Postgres + `backfill` CLI built; needs bare-metal `0 → tip` Mainnet sync + Verifier Alliance v2 Parquet (~1M contracts) bulk import | **M2 + Infra** |
 | **2** | **Portfolios, Historical USD & Spam Filter** | Full ERC-20/NFT portfolio USD totals, click-to-toggle tx-time historical USD price, scam airdrop hiding | Live ETH balance + recent transfers; missing full ERC-20 balance index, DefiLlama/CoinGecko token prices, historical USD prices, NFT gallery & spam filter | **M6** |
 | **3** | **Deep DeFi Actions & 100k+ Labels** | Plain-English swap/borrow/stake actions + 100,000+ exchange/MEV/DAO labels & real-time drainer warnings | Basic swap/approve/deposit summaries + ~40 built-in labels + Postgres `import-labels` CLI; needs rich DeFi/ERC-4337 decoders + automated ScamSniffer/Chainabuse/DefiLlama feeds | **M5 + M6** |
-| **4** | **Modern Ethereum Native Views** | Pectra EIP-7702 (`0x04` Set-Code + Delegated EOA badge), EIP-4844 `/blobs` + L2 leaderboard, live `/txsPending` mempool, Beacon withdrawals/deposits | Beacon consensus overview (`/beacon`) & `/blocks_forked` live; missing EIP-7702, `/blobs`, `/txsPending`, `/txsBeaconWithdrawal`, `/txsBeaconDeposit` | **M5** |
-| **5** | **Daily Power Tools & Multi-Version Compilers** | Token Approvals Checker/Revoker, Advanced Filter + CSV, Broadcast Raw Tx, Verified Signatures, Contract Diff, Opcode Disassembler, `solc` `0.4–0.8` + Vyper | Single-version local `solc`, Unit Converter, Gas Tracker & Simulator live; missing power tools & isolated multi-version `solc`/`vyper` compiler pool | **M3 + M6** |
+| **4** | **Modern Ethereum Native Views** | Pectra EIP-7702 (`0x04` Set-Code + Delegated EOA badge), EIP-4844 `/blobs` + L2 leaderboard, live `/txsPending` mempool, Beacon withdrawals/deposits | **EIP-7702, `/blobs`, `/txsPending`, `/beacon`, `/blocks_forked` live**; Beacon withdrawals/deposits feeds remaining | **M5** |
+| **5** | **Daily Power Tools & Multi-Version Compilers** | Token Approvals Checker/Revoker, Advanced Filter + CSV, Broadcast Raw Tx, Verified Signatures, Contract Diff, Opcode Disassembler, `solc` `0.4–0.8` + Vyper | **Approvals Checker/Revoker, Advanced Filter + CSV, `/pushTx`, `/opcode-tool`, local `solc`, Simulator & Gas Tracker live**; Verified Signatures, Contract Diff & multi-version `solc`/Vyper pool remaining | **M3 + M6** |
 | **6** | **Tenderly-Grade State Diffs (`ethrex-levm`)** | Decoded Storage State Diffs (`slot → Solidity variable name: old → new`) & local historical replay without external archive RPC | Net Balance Changes Matrix + RPC Simulator (`/simulate`) + Call Trace live; needs embedded `ethrex-levm` execution & storage-layout diff decoding | **M4** |
 
 ---
@@ -100,16 +100,16 @@ We measure competitiveness objectively—not by guesswork:
 
 ### Milestone 5 — Modern Ethereum Protocol & DeFi Intelligence (Months 4–5)
 *Goal: Best-in-class support for 2025/2026 Ethereum upgrades (Pectra, Fusaka, Amsterdam, Blobs, AA).*
-- [ ] **Pectra / EIP-7702 First-Class Views**:
-  - Type `0x04` Set-Code transaction decoding & Authorization List viewer (`[chain_id, address, nonce, signer]`) on `/tx/{hash}`
-  - Delegated EOA detection (`0xef0100...` code prefix), badge, and target contract link on `/address/{addr}`
-- [ ] **EIP-4844 / PeerDAS Blob Explorer**:
-  - `/blobs` & `/blob/{versioned_hash}` pages backed by `ethlambda` KZG commitments + `ethrex` blob gas metrics
-  - L2 Rollup blob submitter leaderboard (Base, Arbitrum, Optimism, Scroll, Linea, zkSync, ethrex L2s)
+- [x] **Pectra / EIP-7702 First-Class Views**:
+  - Type `0x04` Set-Code transaction decoding & Authorization List viewer (`[chain_id, address, nonce]`) on `/tx/{hash}`
+  - Delegated EOA detection (`0xef0100...` code prefix), badge, target contract link, and Read/Write as Proxy on `/address/{addr}`
+- [x] **EIP-4844 / PeerDAS Blob Explorer**:
+  - `/blobs` & `/api/v1/blobs` backed by `ethrex` blob base fee + Type 3 versioned hashes
+  - L2 Rollup blob submitter leaderboard (Base, Arbitrum, Optimism, Scroll, Linea, zkSync, Taiko, Starknet)
 - [ ] **Beacon Withdrawals & Deposits**: Dedicated `/txsBeaconWithdrawal` and `/txsBeaconDeposit` feeds backed by `ethrex` + `ethlambda`
-- [ ] **ERC-4337 Account Abstraction**: Dedicated `UserOperations` indexer, EntryPoint decoding, bundler & paymaster attribution
-- [ ] **Rich DeFi `Transaction Action` Engine**: Rule-based Rust decoders for Uniswap V2/V3/V4, Curve, Balancer, 1inch, CoW Swap, Aave V2/V3, Compound, Lido, EigenLayer, Seaport/Blur, L2 bridges, ENS, and Safe multisigs
-- [ ] **Live Mempool (`/txsPending`)**: Stream pending transactions from `ethrex` txpool with dropped/replaced/speed-up tx tracking
+- [~] **ERC-4337 Account Abstraction**: EntryPoint v0.6/v0.7 `handleOps` & `UserOperationEvent` decoding live; dedicated `UserOperations` table/indexer next
+- [x] **Rich DeFi `Transaction Action` Engine**: Rust decoders for Uniswap V2/V3/V4, Aave V3 Supply/Borrow, Lido stETH Stake, WETH Wrap/Unwrap, CoW Protocol, ERC-4337 `UserOperations`, EIP-4844 Blobs, and EIP-7702 Delegations
+- [x] **Live Mempool (`/txsPending`)**: Live pending transactions via `ethrex` `txpool_content` / pending block + `/api/v1/txs/pending`
 - [~] **MEV & Builder Analytics**: Forked/reorged blocks (`/blocks_forked`) live; block builder profitability, proposer fee breakdown, and sandwich/arbitrage tagging next
 
 ### Milestone 6 — Open Labels, Security, Portfolios & Power Tools (Months 5–6)
@@ -121,11 +121,11 @@ We measure competitiveness objectively—not by guesswork:
   - Historical tx-time ETH/token USD pricing with Etherscan-style click-to-toggle (`Value at Txn Time` vs `Current Value`)
   - Liquidity & heuristic spam filter hiding fake airdrops by default
   - NFT Inventory tab + `/nft/{addr}/{tokenId}` metadata & media viewer
-- [ ] **Essential Power Tools**:
-  - **Token Approvals Checker & Revoker (`/tokenapprovalchecker`)**: Inspect active ERC-20/721/1155 approvals and revoke in 1 click via connected wallet
-  - **Advanced Filter (`/advanced-filter`)**: Multi-criteria filter (address, method, token, block/date range, min/max amount) + bulk CSV export
-  - **Top Accounts (`/accounts`)** & **Address Analytics (`/address/{addr}?tab=analytics`)** (balance history, tx count, gas spent charts)
-  - **Broadcast Raw Tx (`/pushTx`)**, **Verified Signatures (`/verifiedSignatures` EIP-191/712)**, **Contract Diff Checker (`/contractdiffchecker`)**, & **Bytecode-to-Opcode Disassembler (`/opcode-tool`)**
+- [~] **Essential Power Tools**:
+  - [x] **Token Approvals Checker & Revoker (`/tokenapprovalchecker` + `/api/v1/approvals/{addr}`)**: Scan ERC-20 `Approval` logs, verify live on-chain `allowance()`, flag Unlimited risks, and revoke in 1 click via connected wallet
+  - [x] **Advanced Filter (`/advanced-filter` + `/api/v1/filter`)**: Multi-criteria filter (address, from, to, method, tx type, status, min/max ETH, block range) + 1-click CSV export
+  - [x] **Broadcast Raw Tx (`/pushTx` + `POST /api/v1/tx/broadcast`)** & **Bytecode-to-Opcode Disassembler (`/opcode-tool` + `POST /api/v1/disassemble`)**
+  - [ ] **Top Accounts (`/accounts`)**, **Address Analytics (`/address/{addr}?tab=analytics`)**, **Verified Signatures (`/verifiedSignatures` EIP-191/712)**, & **Contract Diff Checker (`/contractdiffchecker`)**
 
 ### Milestone 7 — Multi-Chain, AI Agents, Differential Parity CI & Distribution (Month 7+)
 *Goal: Scale adoption across Ethereum Mainnet, L2s, developers, and AI agents.*

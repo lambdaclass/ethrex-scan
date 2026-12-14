@@ -275,6 +275,98 @@ pub fn lookup_label(addr: &Address) -> Option<&'static AddressLabel> {
                     "bridge",
                     false,
                 ),
+                // L2 Rollup Blob Submitters (EIP-4844)
+                (
+                    "0x5050F69a9786F081509234F1a7F4684b5E5b76C9",
+                    "Base: Batcher",
+                    "rollup",
+                    false,
+                ),
+                (
+                    "0xFF00000000000000000000000000000000008453",
+                    "Base: Batch Inbox",
+                    "rollup",
+                    false,
+                ),
+                (
+                    "0x1c479675ad559DC151F6Ec7ed3FbF8ceE79582B6",
+                    "Arbitrum: Sequencer Inbox",
+                    "rollup",
+                    false,
+                ),
+                (
+                    "0xC1b634853Cb333D3aD8663715b08f41A3Aec47cc",
+                    "Arbitrum: Batch Poster",
+                    "rollup",
+                    false,
+                ),
+                (
+                    "0x6887246668a3b87F54DeB3b94Ba47a6f63F32985",
+                    "Optimism: Batcher",
+                    "rollup",
+                    false,
+                ),
+                (
+                    "0xFF00000000000000000000000000000000000010",
+                    "Optimism: Batch Inbox",
+                    "rollup",
+                    false,
+                ),
+                (
+                    "0xC70ae19B5FeAA5c19f576e621d2bad9771864fe2",
+                    "Scroll: Sequencer",
+                    "rollup",
+                    false,
+                ),
+                (
+                    "0xd19d4B5d358258f05D7B411E21A1460D11B0876F",
+                    "Linea: Rollup",
+                    "rollup",
+                    false,
+                ),
+                (
+                    "0x32400084C286CF3E17e7B677ea9583e60a000324",
+                    "zkSync Era: Diamond Proxy",
+                    "rollup",
+                    false,
+                ),
+                (
+                    "0x06a9Ab27c7e2255df1815E6CC0194d7E32C60ab9",
+                    "Taiko: L1 Inbox",
+                    "rollup",
+                    false,
+                ),
+                (
+                    "0x2C169DFe5fBbA12957Bdd0Ba47d9CEDbFE260CA7",
+                    "Starknet: Operator",
+                    "rollup",
+                    false,
+                ),
+                // ERC-4337 Account Abstraction & DeFi
+                (
+                    "0x5FF137D4b0FDCD49DcA30c7CF57E578a026d2789",
+                    "ERC-4337: EntryPoint v0.6",
+                    "aa",
+                    false,
+                ),
+                (
+                    "0x0000000071727De22E5E9d8BAf0edAc6f37da032",
+                    "ERC-4337: EntryPoint v0.7",
+                    "aa",
+                    false,
+                ),
+                (
+                    "0x9008D19f58AAbD9eD0D60971565AA8510560ab41",
+                    "CoW Protocol: GPv2Settlement",
+                    "defi",
+                    false,
+                ),
+                (
+                    "0x0000000000000068F116a894984e2DB1123eB395",
+                    "OpenSea: Seaport 1.6",
+                    "nft",
+                    false,
+                ),
             ];
             let mut map = HashMap::with_capacity(entries.len());
             for &(addr_str, name, category, is_warning) in entries {

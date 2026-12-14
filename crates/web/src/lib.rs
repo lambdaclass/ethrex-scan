@@ -13,14 +13,17 @@ use axum::{
 use ethrex_scan_client::{EthlambdaClient, EthrexClient};
 use ethrex_scan_debugger::compute_balance_changes;
 use ethrex_scan_decoder::{
-    decode_calldata_with_abi, decode_calldata_with_signature, lookup_event_signature,
-    lookup_function_signature,
+    decode_calldata_with_abi, decode_calldata_with_signature, decode_method_name,
+    lookup_event_signature, lookup_function_signature,
 };
 use ethrex_scan_indexer::{
     enrich_token_metadata, enrich_tx_signatures, fetch_block_on_demand, fetch_erc20_balance,
     fetch_tx_on_demand, flatten_call_trace,
 };
-use ethrex_scan_primitives::{Address, ContractInfo, H256, format_eth, format_utc};
+use ethrex_scan_primitives::{
+    Address, ContractInfo, H256, format_eth, format_utc, parse_eip7702_delegation, parse_hex_u64,
+    parse_hex_u128,
+};
 use ethrex_scan_storage::ExplorerStore;
 use ethrex_scan_verifier::{
     EnsResolver, SourcifyClient, compute_normalized_code_hash, detect_proxy, merge_abi_jsons,
@@ -47,13 +50,19 @@ pub fn router(state: WebState) -> Router {
         .route("/blocks_forked", get(forked_blocks_list))
         .route("/block/{id}", get(block_detail))
         .route("/txs", get(txs_list))
+        .route("/txsPending", get(pending_txs_list))
         .route("/txsInternal", get(internal_txs_list))
         .route("/tx/{hash}", get(tx_detail))
+        .route("/blobs", get(blobs_explorer))
         .route("/address/{addr}", get(address_detail))
         .route("/export/address/{addr}", get(export_address_csv))
         .route("/token/{addr}", get(token_detail))
         .route("/tokens", get(tokens_list))
         .route("/tokentxns", get(tokentxns_list))
+        .route("/tokenapprovalchecker", get(token_approval_checker))
+        .route("/advanced-filter", get(advanced_filter_view))
+        .route("/pushTx", get(push_tx_view))
+        .route("/opcode-tool", get(opcode_tool_view))
         .route("/beacon", get(beacon_status))
         .route("/charts", get(charts_page))
         .route("/simulate", get(simulate_view))
@@ -402,9 +411,15 @@ async fn address_detail(
     let balance = balance_res.unwrap_or(0);
     let nonce = nonce_res.unwrap_or(0);
     let code = code_res.unwrap_or_default();
-    let is_contract = !code.is_empty();
+    let eip7702_delegate = parse_eip7702_delegation(&code);
+    let is_contract = !code.is_empty() && eip7702_delegate.is_none();
 
-    let (contract, proxy_impl_contract) = if is_contract {
+    let (contract, proxy_impl_contract) = if let Some(delegate) = eip7702_delegate {
+        let del_code = state.client.get_code(delegate).await.unwrap_or_default();
+        let (del_contract, _) =
+            resolve_contract_with_proxy(&state, stats.chain_id, delegate, &del_code).await;
+        (None, del_contract)
+    } else if is_contract {
         resolve_contract_with_proxy(&state, stats.chain_id, addr, &code).await
     } else {
         (None, None)
@@ -432,6 +447,7 @@ async fn address_detail(
         &stats,
         addr,
         ens_name.as_deref(),
+        eip7702_delegate,
         balance,
         nonce,
         is_contract,
@@ -622,6 +638,245 @@ async fn forked_blocks_list(State(state): State<WebState>) -> HtmlPage {
     let stats = state.store.get_stats().await.unwrap();
     let forked = state.store.list_forked_blocks(50).await.unwrap_or_default();
     pages::forked_blocks_page(&stats, &forked)
+}
+
+async fn blobs_explorer(State(state): State<WebState>) -> HtmlPage {
+    let stats = state.store.get_stats().await.unwrap();
+    let txs = state
+        .store
+        .list_txs(None, None, 1, 500)
+        .await
+        .map(|p| p.items)
+        .unwrap_or_default();
+    let blob_txs: Vec<_> = txs
+        .into_iter()
+        .filter(|t| t.tx_type == 3 || !t.blob_versioned_hashes.is_empty())
+        .collect();
+    pages::blobs_page(&stats, &blob_txs)
+}
+
+async fn pending_txs_list(State(state): State<WebState>) -> HtmlPage {
+    let stats = state.store.get_stats().await.unwrap();
+    let raw = state.client.get_pending_transactions(50).await;
+    let items: Vec<pages::PendingTxView> = raw
+        .into_iter()
+        .map(|t| {
+            let input_bytes = ethrex_scan_client::decode_hex_bytes(&t.input);
+            let (_, method_name) = decode_method_name(&input_bytes, t.to);
+            let gas_price_wei = t
+                .gas_price
+                .as_deref()
+                .or(t.max_fee_per_gas.as_deref())
+                .map(parse_hex_u128)
+                .unwrap_or(0);
+            pages::PendingTxView {
+                hash: t.hash,
+                from: t.from,
+                to: t.to,
+                value_wei: parse_hex_u128(&t.value),
+                gas_price_wei,
+                nonce: parse_hex_u64(&t.nonce),
+                tx_type: t
+                    .tx_type
+                    .as_deref()
+                    .map(|s| parse_hex_u64(s) as u8)
+                    .unwrap_or(0),
+                method_name,
+            }
+        })
+        .collect();
+    pages::pending_txs_page(&stats, &items)
+}
+
+async fn token_approval_checker(
+    State(state): State<WebState>,
+    Query(q): Query<PageParams>,
+) -> HtmlPage {
+    let stats = state.store.get_stats().await.unwrap();
+    pages::token_approval_checker_page(&stats, q.a.as_deref())
+}
+
+#[derive(Deserialize, Default)]
+struct AdvancedFilterParams {
+    address: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
+    method: Option<String>,
+    tx_type: Option<String>,
+    status: Option<String>,
+    min_eth: Option<String>,
+    max_eth: Option<String>,
+    from_block: Option<String>,
+    to_block: Option<String>,
+    export: Option<String>,
+}
+
+async fn advanced_filter_view(
+    State(state): State<WebState>,
+    Query(q): Query<AdvancedFilterParams>,
+) -> Response {
+    let stats = state.store.get_stats().await.unwrap();
+    let addr_filter = q
+        .address
+        .as_deref()
+        .and_then(|s| s.trim().parse::<Address>().ok());
+    let from_filter = q
+        .from
+        .as_deref()
+        .and_then(|s| s.trim().parse::<Address>().ok());
+    let to_filter =
+        q.to.as_deref()
+            .and_then(|s| s.trim().parse::<Address>().ok());
+    let method_lower = q
+        .method
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+    let tx_type_filter = q
+        .tx_type
+        .as_deref()
+        .and_then(|s| s.trim().parse::<u8>().ok());
+    let min_eth = q
+        .min_eth
+        .as_deref()
+        .and_then(|s| s.trim().parse::<f64>().ok());
+    let max_eth = q
+        .max_eth
+        .as_deref()
+        .and_then(|s| s.trim().parse::<f64>().ok());
+    let from_blk = q
+        .from_block
+        .as_deref()
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let to_blk = q
+        .to_block
+        .as_deref()
+        .and_then(|s| s.trim().parse::<u64>().ok());
+
+    let raw = state
+        .store
+        .list_txs(None, addr_filter, 1, 500)
+        .await
+        .map(|p| p.items)
+        .unwrap_or_default();
+
+    let filtered: Vec<_> = raw
+        .into_iter()
+        .filter(|tx| {
+            if let Some(f) = from_filter
+                && tx.from != f
+            {
+                return false;
+            }
+            if let Some(t) = to_filter
+                && tx.to != Some(t)
+            {
+                return false;
+            }
+            if let Some(m) = &method_lower
+                && !tx.method_name.to_lowercase().contains(m)
+            {
+                return false;
+            }
+            if let Some(tt) = tx_type_filter
+                && tx.tx_type != tt
+            {
+                return false;
+            }
+            if let Some(st) = q.status.as_deref() {
+                if st.eq_ignore_ascii_case("success") && !tx.status {
+                    return false;
+                }
+                if st.eq_ignore_ascii_case("failed") && tx.status {
+                    return false;
+                }
+            }
+            let eth_val = tx.value_wei as f64 / 1e18;
+            if let Some(min) = min_eth
+                && eth_val < min
+            {
+                return false;
+            }
+            if let Some(max) = max_eth
+                && eth_val > max
+            {
+                return false;
+            }
+            if let Some(fb) = from_blk
+                && tx.block_number < fb
+            {
+                return false;
+            }
+            if let Some(tb) = to_blk
+                && tx.block_number > tb
+            {
+                return false;
+            }
+            true
+        })
+        .take(100)
+        .collect();
+
+    if q.export.as_deref() == Some("csv") {
+        let mut csv = String::from(
+            "Txhash,Blockno,TimestampUTC,Type,Method,From,To,ValueETH,TxnFeeETH,Status\n",
+        );
+        for tx in &filtered {
+            csv.push_str(&format!(
+                "{},{},{},{},{},{},{},{},{},{}\n",
+                tx.hash.to_hex(),
+                tx.block_number,
+                format_utc(tx.timestamp),
+                tx.tx_type,
+                tx.method_name.replace(',', " "),
+                tx.from.to_checksum(),
+                tx.to.map(|a| a.to_checksum()).unwrap_or_default(),
+                format_eth(tx.value_wei),
+                format_eth(tx.fee_wei()),
+                if tx.status { "Success" } else { "Failed" }
+            ));
+        }
+        return (
+            [
+                (
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/csv; charset=utf-8"),
+                ),
+                (
+                    header::CONTENT_DISPOSITION,
+                    HeaderValue::from_static(
+                        "attachment; filename=\"ethrex-scan-filtered-txs.csv\"",
+                    ),
+                ),
+            ],
+            csv,
+        )
+            .into_response();
+    }
+
+    let filter_view = pages::FilterFormState {
+        address: q.address.unwrap_or_default(),
+        from: q.from.unwrap_or_default(),
+        to: q.to.unwrap_or_default(),
+        method: q.method.unwrap_or_default(),
+        tx_type: q.tx_type.unwrap_or_default(),
+        status: q.status.unwrap_or_default(),
+        min_eth: q.min_eth.unwrap_or_default(),
+        max_eth: q.max_eth.unwrap_or_default(),
+        from_block: q.from_block.unwrap_or_default(),
+        to_block: q.to_block.unwrap_or_default(),
+    };
+    pages::advanced_filter_page(&stats, &filter_view, &filtered).into_response()
+}
+
+async fn push_tx_view(State(state): State<WebState>) -> HtmlPage {
+    let stats = state.store.get_stats().await.unwrap();
+    pages::push_tx_page(&stats)
+}
+
+async fn opcode_tool_view(State(state): State<WebState>, Query(q): Query<PageParams>) -> HtmlPage {
+    let stats = state.store.get_stats().await.unwrap();
+    pages::opcode_tool_page(&stats, q.a.as_deref())
 }
 
 async fn search_redirect(

@@ -228,6 +228,22 @@ impl Block {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthorizationItem {
+    pub chain_id: u64,
+    pub address: Address,
+    pub nonce: u64,
+}
+
+/// Parses an EIP-7702 delegated EOA code designator (`0xef0100` + 20-byte target address).
+pub fn parse_eip7702_delegation(bytecode: &[u8]) -> Option<Address> {
+    if bytecode.len() == 23 && bytecode[0] == 0xef && bytecode[1] == 0x01 && bytecode[2] == 0x00 {
+        Address::from_slice(&bytecode[3..23]).ok()
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Transaction {
     pub hash: H256,
     pub block_number: u64,
@@ -252,6 +268,8 @@ pub struct Transaction {
     pub action_summary: Option<String>,
     pub status: bool,
     pub blob_versioned_hashes: Vec<H256>,
+    #[serde(default)]
+    pub authorization_list: Vec<AuthorizationItem>,
     pub logs: Vec<LogEntry>,
     pub token_transfers: Vec<TokenTransfer>,
 }
@@ -460,5 +478,16 @@ mod tests {
             topic.as_address().to_checksum(),
             "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
         );
+    }
+
+    #[test]
+    fn parses_eip7702_delegated_eoa_code_designator() {
+        let mut code = vec![0xef, 0x01, 0x00];
+        let target: Address = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
+            .parse()
+            .unwrap();
+        code.extend_from_slice(&target.0);
+        assert_eq!(parse_eip7702_delegation(&code), Some(target));
+        assert_eq!(parse_eip7702_delegation(&[0x60, 0x80, 0x60, 0x40]), None);
     }
 }

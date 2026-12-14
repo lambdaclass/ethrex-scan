@@ -10,10 +10,10 @@ use ethrex_scan_decoder::{
     AbiFunction, DecodedCalldata, parse_abi_functions, split_calldata_words,
 };
 use ethrex_scan_primitives::{
-    Address, Block, CallTrace, ChainStats, ContractInfo, ForkedBlock, InternalTx, TokenHolder,
-    TokenInfo, TokenTransfer, Transaction, WEI_PER_GWEI, format_age, format_eth, format_eth_short,
-    format_gwei, format_price_usd, format_token_amount, format_u64_commas, format_usd, format_utc,
-    format_utc_long, lookup_known_token, lookup_label_record,
+    Address, Block, CallTrace, ChainStats, ContractInfo, ForkedBlock, H256, InternalTx,
+    TokenHolder, TokenInfo, TokenTransfer, Transaction, WEI_PER_GWEI, format_age, format_eth,
+    format_eth_short, format_gwei, format_price_usd, format_token_amount, format_u64_commas,
+    format_usd, format_utc, format_utc_long, lookup_known_token, lookup_label_record,
 };
 use ethrex_scan_storage::PageResult;
 use maud::{Markup, PreEscaped, html};
@@ -906,6 +906,40 @@ pub fn tx_detail_page(
                             }
                         }
 
+                        @if !tx.authorization_list.is_empty() {
+                            div class="kv-sep" {}
+                            div class="kv-row" {
+                                div class="kv-label" {
+                                    (help_q("EIP-7702 Set-Code delegations authorized in this Type 4 Pectra transaction"))
+                                    "EIP-7702 Authorizations (" (tx.authorization_list.len()) "):"
+                                }
+                                div class="kv-val" {
+                                    div class="table-wrap" {
+                                        table class="data-table" {
+                                            thead {
+                                                tr {
+                                                    th { "#" }
+                                                    th { "Chain ID" }
+                                                    th { "Delegated Code Address" }
+                                                    th { "Nonce" }
+                                                }
+                                            }
+                                            tbody {
+                                                @for (idx, auth) in tx.authorization_list.iter().enumerate() {
+                                                    tr {
+                                                        td class="mono muted" { (idx) }
+                                                        td class="mono" { (auth.chain_id) }
+                                                        td { (render_address_link(&auth.address, true)) }
+                                                        td class="mono" { (auth.nonce) }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         @if !tx.token_transfers.is_empty() {
                             div class="kv-sep" {}
                             div class="kv-row" {
@@ -974,7 +1008,17 @@ pub fn tx_detail_page(
                             div class="kv-row" {
                                 div class="kv-label" { (help_q("Transaction type, sender nonce, and position in block")) "Other Attributes:" }
                                 div class="kv-val" {
-                                    span class="pill" { "Txn Type: " (tx.tx_type) } " "
+                                    span class="pill" {
+                                        "Txn Type: " (tx.tx_type)
+                                        (match tx.tx_type {
+                                            0 => " (Legacy)",
+                                            1 => " (EIP-2930)",
+                                            2 => " (EIP-1559)",
+                                            3 => " (EIP-4844 Blob)",
+                                            4 => " (EIP-7702 Set-Code)",
+                                            _ => "",
+                                        })
+                                    } " "
                                     span class="pill" { "Nonce: " (tx.nonce) } " "
                                     span class="pill" { "Position In Block: " (tx.tx_index) }
                                 }
@@ -1119,6 +1163,7 @@ pub fn address_page(
     stats: &ChainStats,
     address: Address,
     ens_name: Option<&str>,
+    eip7702_delegate: Option<Address>,
     balance_wei: u128,
     nonce: u64,
     is_contract: bool,
@@ -1172,10 +1217,26 @@ pub fn address_page(
                         @if let Some(c) = contract && let Some(pt) = &c.proxy_type {
                             span class="pill pill-violet xsmall" { (pt) }
                         }
+                        @if let Some(del) = eip7702_delegate {
+                            span class="pill pill-violet xsmall" { "EIP-7702 Delegated EOA" }
+                            span class="small muted" { "→ " (render_address_link(&del, false)) }
+                        }
                     }
                 }
-                a href=(format!("/export/address/{checksum}.csv")) class="icon-btn" {
-                    "Download CSV Export"
+                div style="display:flex;gap:8px;flex-wrap:wrap;" {
+                    a href=(format!("/tokenapprovalchecker?a={checksum}")) class="icon-btn" {
+                        "Approvals"
+                    }
+                    a href=(format!("/export/address/{checksum}.csv")) class="icon-btn" {
+                        "Download CSV Export"
+                    }
+                }
+            }
+
+            @if let Some(del) = eip7702_delegate {
+                div class="action-banner" style="margin-bottom:14px;" {
+                    "EIP-7702 Delegated EOA: This account delegates execution (0xef0100) to smart contract "
+                    (render_address_link(&del, true))
                 }
             }
 
@@ -1275,11 +1336,11 @@ pub fn address_page(
                   class=(if active_tab == "tokentxns" { "tab active" } else { "tab" }) {
                     "Token Transfers (ERC-20) (" (transfers.total) ")"
                 }
-                @if is_contract {
-                    a href=(format!("/address/{checksum}?tab=code"))
+                @if is_contract || eip7702_delegate.is_some() {
+                    a href=(format!("/address/{checksum}?tab={}", if eip7702_delegate.is_some() && proxy_impl_contract.is_some() { "readProxy" } else { "code" }))
                       class=(if is_code_section { "tab active" } else { "tab" }) {
-                        "Contract"
-                        @if contract.map(|c| c.verified).unwrap_or(false) {
+                        (if eip7702_delegate.is_some() { "Delegated Code" } else { "Contract" })
+                        @if contract.map(|c| c.verified).unwrap_or(false) || proxy_impl_contract.is_some() {
                             " ✓"
                         }
                     }
@@ -1377,9 +1438,12 @@ fn render_contract_section(
                         span class="pill pill-success" { "✓ Contract Source Code Verified (" (c.match_type) ")" }
                         strong { (c.name) }
                     }
-                    div class="small muted mono" {
-                        "Compiler: " (c.compiler_version)
-                        " • Optimizer: " (if c.optimizer_enabled { format!("Yes ({} runs)", c.optimizer_runs) } else { "No".to_string() })
+                    div class="small muted mono" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;" {
+                        span {
+                            "Compiler: " (c.compiler_version)
+                            " • Optimizer: " (if c.optimizer_enabled { format!("Yes ({} runs)", c.optimizer_runs) } else { "No".to_string() })
+                        }
+                        a href=(format!("/opcode-tool?a={target_checksum}")) class="icon-btn" { "Disassemble Opcodes →" }
                     }
                 }
                 @if c.match_type == "similar_match" {
@@ -1413,8 +1477,13 @@ fn render_contract_section(
                 }
             } @else {
                 p { "Contract bytecode (" (format_u64_commas(bytecode_len as u64)) " bytes) is deployed on-chain, but source code was not found in Sourcify v2 or local registry yet." }
-                a href=(format!("/verifyContract?a={target_checksum}")) class="icon-btn" {
-                    "Verify and Publish Source Code →"
+                div style="display:flex;gap:10px;flex-wrap:wrap;" {
+                    a href=(format!("/verifyContract?a={target_checksum}")) class="icon-btn" {
+                        "Verify and Publish Source Code →"
+                    }
+                    a href=(format!("/opcode-tool?a={target_checksum}")) class="icon-btn" {
+                        "Disassemble Bytecode Opcodes →"
+                    }
                 }
             }
         }
@@ -2333,6 +2402,440 @@ pub fn forked_blocks_page(stats: &ChainStats, forked: &[ForkedBlock]) -> HtmlPag
         }
     };
     page_shell("Forked Blocks", stats, "blocks", true, body)
+}
+
+pub struct PendingTxView {
+    pub hash: H256,
+    pub from: Address,
+    pub to: Option<Address>,
+    pub value_wei: u128,
+    pub gas_price_wei: u128,
+    pub nonce: u64,
+    pub tx_type: u8,
+    pub method_name: String,
+}
+
+#[derive(Default)]
+pub struct FilterFormState {
+    pub address: String,
+    pub from: String,
+    pub to: String,
+    pub method: String,
+    pub tx_type: String,
+    pub status: String,
+    pub min_eth: String,
+    pub max_eth: String,
+    pub from_block: String,
+    pub to_block: String,
+}
+
+pub fn blobs_page(stats: &ChainStats, blob_txs: &[Transaction]) -> HtmlPage {
+    let total_blobs: usize = blob_txs.iter().map(|t| t.blob_versioned_hashes.len()).sum();
+    let mut submitters: std::collections::HashMap<Address, (usize, usize)> =
+        std::collections::HashMap::new();
+    for tx in blob_txs {
+        let entry = submitters.entry(tx.from).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 += tx.blob_versioned_hashes.len();
+    }
+    let mut leaderboard: Vec<(Address, usize, usize)> = submitters
+        .into_iter()
+        .map(|(a, (txs, blobs))| (a, txs, blobs))
+        .collect();
+    leaderboard.sort_by_key(|(_, _, blobs)| std::cmp::Reverse(*blobs));
+
+    let body = html! {
+        div class="container" {
+            div class="page-header" {
+                div {
+                    h1 class="page-title" { "EIP-4844 / PeerDAS Blob Explorer" }
+                    p class="muted small" {
+                        "Live Type 3 blob-carrying transactions, versioned KZG hashes, and L2 rollup batch submitter leaderboard."
+                    }
+                }
+                a href="/api/v1/blobs" class="icon-btn" { "JSON API →" }
+            }
+
+            div class="summary-grid-3" {
+                div class="card card-body" {
+                    div class="stat-label" { "Live Blob Base Fee" }
+                    div class="stat-value mono" {
+                        (format_gwei(stats.blob_base_fee_wei)) " Gwei"
+                    }
+                    div class="xsmall muted mono" { (stats.blob_base_fee_wei) " Wei" }
+                }
+                div class="card card-body" {
+                    div class="stat-label" { "Indexed Blob Txns / Blobs" }
+                    div class="stat-value mono" { (blob_txs.len()) " txns · " (total_blobs) " blobs" }
+                }
+                div class="card card-body" {
+                    div class="stat-label" { "Active Rollup Submitters" }
+                    div class="stat-value mono" { (leaderboard.len()) }
+                }
+            }
+
+            @if !leaderboard.is_empty() {
+                div class="card" style="margin-top:16px;" {
+                    div class="card-header" {
+                        span { "L2 Rollup Blob Submitter Leaderboard" }
+                        span class="xsmall muted" { "Ranked by blobs submitted" }
+                    }
+                    div class="table-wrap" {
+                        table class="data-table" {
+                            thead {
+                                tr {
+                                    th { "#" }
+                                    th { "Rollup / Submitter" }
+                                    th { "Blob Txns" }
+                                    th { "Blobs Submitted" }
+                                    th { "Share" }
+                                }
+                            }
+                            tbody {
+                                @for (idx, (addr, tx_cnt, blob_cnt)) in leaderboard.iter().take(15).enumerate() {
+                                    @let share = if total_blobs > 0 { (*blob_cnt as f64 / total_blobs as f64) * 100.0 } else { 0.0 };
+                                    tr {
+                                        td class="mono muted" { (idx + 1) }
+                                        td { (render_address_link(addr, true)) }
+                                        td class="mono" { (tx_cnt) }
+                                        td class="mono" style="font-weight:700;" { (blob_cnt) }
+                                        td class="mono small" { (format!("{share:.1}%")) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            div class="card" style="margin-top:16px;" {
+                div class="card-header" {
+                    span { "Recent EIP-4844 Blob Transactions (" (blob_txs.len()) ")" }
+                    span class="xsmall muted" { "Type 0x03" }
+                }
+                div class="table-wrap" {
+                    table class="data-table" {
+                        thead {
+                            tr {
+                                th { "Txn Hash" }
+                                th { "Block" }
+                                th { "Age" }
+                                th { "Rollup Submitter (From)" }
+                                th { "Blobs" }
+                                th { "Versioned Hash (First)" }
+                            }
+                        }
+                        tbody {
+                            @if blob_txs.is_empty() {
+                                tr {
+                                    td colspan="6" class="muted" style="text-align:center;padding:28px;" {
+                                        "No EIP-4844 blob transactions in the currently indexed window yet."
+                                    }
+                                }
+                            }
+                            @for tx in blob_txs.iter().take(50) {
+                                tr {
+                                    td class="mono" { a href=(format!("/tx/{}", tx.hash)) { (tx.hash.short()) } }
+                                    td class="mono" { a href=(format!("/block/{}", tx.block_number)) { (tx.block_number) } }
+                                    td class="muted small" title=(format_utc(tx.timestamp)) { (format_age(tx.timestamp)) }
+                                    td { (render_address_link(&tx.from, false)) }
+                                    td { span class="pill pill-violet" { (tx.blob_versioned_hashes.len()) " blobs" } }
+                                    td class="mono small muted" {
+                                        @if let Some(first) = tx.blob_versioned_hashes.first() {
+                                            (first.short())
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    page_shell("EIP-4844 Blobs", stats, "blocks", true, body)
+}
+
+pub fn pending_txs_page(stats: &ChainStats, items: &[PendingTxView]) -> HtmlPage {
+    let body = html! {
+        div class="container" {
+            div class="page-header" {
+                div {
+                    h1 class="page-title" { "Pending Transactions (Live Mempool)" }
+                    p class="muted small" {
+                        "Unconfirmed transactions currently queued in ethrex txpool / pending block."
+                    }
+                }
+                div style="display:flex;gap:8px;" {
+                    a href="/txsPending" class="icon-btn" { "Refresh" }
+                    a href="/api/v1/txs/pending" class="icon-btn" { "JSON API →" }
+                }
+            }
+
+            div class="card" {
+                div class="card-header" {
+                    span { "Mempool Queue (" (items.len()) " shown)" }
+                    span class="xsmall muted" { "Live from ethrex" }
+                }
+                div class="table-wrap" {
+                    table class="data-table" {
+                        thead {
+                            tr {
+                                th { "Txn Hash" }
+                                th { "Method" }
+                                th { "Type" }
+                                th { "Nonce" }
+                                th { "From" }
+                                th { "To" }
+                                th { "Value" }
+                                th { "Gas Price" }
+                            }
+                        }
+                        tbody {
+                            @if items.is_empty() {
+                                tr {
+                                    td colspan="8" class="muted" style="text-align:center;padding:28px;" {
+                                        "No pending transactions returned by the connected RPC node (local ethrex nodes with txpool enabled display full mempool state)."
+                                    }
+                                }
+                            }
+                            @for tx in items {
+                                tr {
+                                    td class="mono" { a href=(format!("/tx/{}", tx.hash)) { (tx.hash.short()) } }
+                                    td { span class=(method_pill_class(&tx.method_name)) { (tx.method_name) } }
+                                    td class="mono small muted" { "0x" (tx.tx_type) }
+                                    td class="mono small" { (tx.nonce) }
+                                    td { (render_address_link(&tx.from, false)) }
+                                    td {
+                                        @if let Some(to) = &tx.to {
+                                            (render_address_link(to, false))
+                                        } @else {
+                                            span class="pill" { "Contract Creation" }
+                                        }
+                                    }
+                                    td class="mono small" { (format_eth_short(tx.value_wei)) " ETH" }
+                                    td class="mono small muted" { (format_gwei(tx.gas_price_wei)) " Gwei" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    page_shell("Pending Transactions", stats, "txs", true, body)
+}
+
+pub fn token_approval_checker_page(stats: &ChainStats, prefill: Option<&str>) -> HtmlPage {
+    let body = html! {
+        div class="container" {
+            div class="page-header" {
+                div {
+                    h1 class="page-title" { "Token Approvals Checker & Revoker" }
+                    p class="muted small" {
+                        "Inspect active ERC-20 token spending approvals verified live on-chain via ethrex, spot Unlimited risks, and revoke in 1 click."
+                    }
+                }
+            }
+
+            div class="card card-body" style="margin-bottom:16px;" {
+                form onsubmit="return checkApprovals(this)" style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;" {
+                    input name="address" type="text" class="fn-input" required
+                        value=(prefill.unwrap_or(""))
+                        placeholder="Enter wallet address (0x...)"
+                        style="flex:1;min-width:260px;margin:0;";
+                    button type="submit" class="fn-btn" style="margin:0;" { "Scan Approvals →" }
+                    button type="button" class="icon-btn" onclick="connectWallet()" { "Connect Wallet" }
+                    span id="wallet-status" class="pill" { "Wallet disconnected" }
+                }
+            }
+
+            div id="approvals-output" {
+                div class="card card-body muted small" {
+                    "Enter any Ethereum address above and click \"Scan Approvals\" to discover active ERC-20 allowances."
+                }
+            }
+        }
+    };
+    page_shell("Token Approvals Checker", stats, "tokens", true, body)
+}
+
+pub fn advanced_filter_page(
+    stats: &ChainStats,
+    f: &FilterFormState,
+    items: &[Transaction],
+) -> HtmlPage {
+    let csv_qs = format!(
+        "/advanced-filter?export=csv&address={}&from={}&to={}&method={}&tx_type={}&status={}&min_eth={}&max_eth={}&from_block={}&to_block={}",
+        f.address,
+        f.from,
+        f.to,
+        f.method,
+        f.tx_type,
+        f.status,
+        f.min_eth,
+        f.max_eth,
+        f.from_block,
+        f.to_block
+    );
+
+    let body = html! {
+        div class="container" {
+            div class="page-header" {
+                div {
+                    h1 class="page-title" { "Advanced Filter" }
+                    p class="muted small" {
+                        "Multi-criteria transaction search across indexed history with 1-click CSV export."
+                    }
+                }
+                a href=(csv_qs) class="icon-btn" { "Export Filtered CSV →" }
+            }
+
+            div class="card card-body" style="margin-bottom:16px;" {
+                form action="/advanced-filter" method="get" {
+                    div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;margin-bottom:12px;" {
+                        div {
+                            div class="stat-label" { "Address (Any)" }
+                            input name="address" type="text" class="fn-input" value=(f.address) placeholder="0x...";
+                        }
+                        div {
+                            div class="stat-label" { "From" }
+                            input name="from" type="text" class="fn-input" value=(f.from) placeholder="0x...";
+                        }
+                        div {
+                            div class="stat-label" { "To" }
+                            input name="to" type="text" class="fn-input" value=(f.to) placeholder="0x...";
+                        }
+                        div {
+                            div class="stat-label" { "Method Name" }
+                            input name="method" type="text" class="fn-input" value=(f.method) placeholder="Transfer / Swap / Approve";
+                        }
+                        div {
+                            div class="stat-label" { "Tx Type" }
+                            select name="tx_type" class="fn-input" {
+                                option value="" selected[f.tx_type.is_empty()] { "All Types" }
+                                option value="0" selected[f.tx_type == "0"] { "0 — Legacy" }
+                                option value="2" selected[f.tx_type == "2"] { "2 — EIP-1559" }
+                                option value="3" selected[f.tx_type == "3"] { "3 — EIP-4844 Blob" }
+                                option value="4" selected[f.tx_type == "4"] { "4 — EIP-7702 Set-Code" }
+                            }
+                        }
+                        div {
+                            div class="stat-label" { "Status" }
+                            select name="status" class="fn-input" {
+                                option value="" selected[f.status.is_empty()] { "Any" }
+                                option value="success" selected[f.status == "success"] { "Success" }
+                                option value="failed" selected[f.status == "failed"] { "Failed / Reverted" }
+                            }
+                        }
+                        div {
+                            div class="stat-label" { "Min ETH" }
+                            input name="min_eth" type="text" class="fn-input" value=(f.min_eth) placeholder="0.0";
+                        }
+                        div {
+                            div class="stat-label" { "Max ETH" }
+                            input name="max_eth" type="text" class="fn-input" value=(f.max_eth) placeholder="100.0";
+                        }
+                        div {
+                            div class="stat-label" { "From Block" }
+                            input name="from_block" type="text" class="fn-input" value=(f.from_block) placeholder="Block #";
+                        }
+                        div {
+                            div class="stat-label" { "To Block" }
+                            input name="to_block" type="text" class="fn-input" value=(f.to_block) placeholder="Block #";
+                        }
+                    }
+                    div style="display:flex;gap:10px;" {
+                        button type="submit" class="fn-btn" style="margin:0;" { "Apply Filters" }
+                        a href="/advanced-filter" class="icon-btn" { "Reset" }
+                    }
+                }
+            }
+
+            div class="card" {
+                div class="card-header" {
+                    span { "Matching Transactions (" (items.len()) ")" }
+                    a href=(csv_qs) class="xsmall" { "Download CSV" }
+                }
+                (tx_table(items, None))
+            }
+        }
+    };
+    page_shell("Advanced Filter", stats, "txs", true, body)
+}
+
+pub fn push_tx_page(stats: &ChainStats) -> HtmlPage {
+    let body = html! {
+        div class="container" {
+            div class="page-header" {
+                div {
+                    h1 class="page-title" { "Broadcast Raw Transaction (/pushTx)" }
+                    p class="muted small" {
+                        "Submit a signed hex-encoded Ethereum transaction directly to the connected ethrex execution node via "
+                        code { "eth_sendRawTransaction" } "."
+                    }
+                }
+            }
+            div class="card card-body" style="max-width:780px;" {
+                form onsubmit="return broadcastRawTx(this)" {
+                    div style="margin-bottom:12px;" {
+                        div class="stat-label" { "Signed Transaction Hex (0x...)" }
+                        textarea name="raw_tx" rows="6" class="fn-input" required
+                            placeholder="0x02f8720180843b9aca008504a817c80082520894..."
+                            style="resize:vertical;font-family:var(--font-mono);font-size:0.8rem;" {}
+                    }
+                    button type="submit" class="fn-btn" { "Broadcast Transaction →" }
+                }
+                div id="pushtx-output" style="margin-top:14px;" {}
+            }
+        }
+    };
+    page_shell("Broadcast Raw Transaction", stats, "apis", true, body)
+}
+
+pub fn opcode_tool_page(stats: &ChainStats, prefill_addr: Option<&str>) -> HtmlPage {
+    let body = html! {
+        div class="container" {
+            div class="page-header" {
+                div {
+                    h1 class="page-title" { "Bytecode to Opcode Disassembler" }
+                    p class="muted small" {
+                        "Disassemble any raw EVM bytecode or deployed contract address into Cancun / Pectra opcodes (including PUSH0, TLOAD, TSTORE, MCOPY, BLOBHASH, BLOBBASEFEE)."
+                    }
+                }
+            }
+
+            div class="feed-grid" {
+                div class="card card-body" {
+                    form onsubmit="return runDisassemble(this)" {
+                        div style="margin-bottom:12px;" {
+                            div class="stat-label" { "Contract Address (Optional — fetches live bytecode from ethrex)" }
+                            input name="address" type="text" class="fn-input"
+                                value=(prefill_addr.unwrap_or(""))
+                                placeholder="0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2";
+                        }
+                        div style="margin-bottom:12px;" {
+                            div class="stat-label" { "Or Paste Raw EVM Bytecode Hex" }
+                            textarea name="bytecode" rows="8" class="fn-input"
+                                placeholder="0x60806040525f5c4af3..."
+                                style="resize:vertical;font-family:var(--font-mono);font-size:0.78rem;" {}
+                        }
+                        button type="submit" class="fn-btn" { "Disassemble Opcodes →" }
+                    }
+                }
+
+                div class="card card-body" {
+                    div style="font-weight:700;margin-bottom:10px;" { "Disassembled EVM Instructions" }
+                    div id="opcode-output" {
+                        p class="muted small" {
+                            "Provide a deployed contract address or paste hex bytecode and click \"Disassemble Opcodes\"."
+                        }
+                    }
+                }
+            }
+        }
+    };
+    page_shell("Bytecode Opcode Disassembler", stats, "apis", true, body)
 }
 
 pub fn not_found_page(stats: &ChainStats, query: &str) -> HtmlPage {

@@ -7,11 +7,15 @@ use axum::{
 use ethrex_scan_client::EthrexClient;
 use ethrex_scan_debugger::{SimulationRequest, simulate_transaction};
 use ethrex_scan_decoder::{
-    decode_abi_values, decode_revert_reason, encode_function_call, parse_abi_functions,
+    TOPIC_APPROVAL, decode_abi_values, decode_revert_reason, disassemble_bytecode,
+    encode_function_call, parse_abi_functions,
 };
-use ethrex_scan_indexer::{fetch_block_on_demand, fetch_erc20_balance, fetch_tx_on_demand};
+use ethrex_scan_indexer::{
+    enrich_token_metadata, fetch_block_on_demand, fetch_erc20_balance, fetch_tx_on_demand,
+};
 use ethrex_scan_primitives::{
-    Address, ContractInfo, H256, LiveEvent, TokenStandard, WEI_PER_GWEI, parse_hex_u128,
+    Address, ContractInfo, H256, LiveEvent, TokenStandard, WEI_PER_GWEI, format_token_amount,
+    lookup_label_record, parse_hex_u128,
 };
 use ethrex_scan_storage::ExplorerStore;
 use ethrex_scan_verifier::{
@@ -49,13 +53,19 @@ pub fn router(state: ApiState) -> Router {
         )
         .route("/api/v1/stats", get(api_stats))
         .route("/api/v1/charts", get(api_charts))
+        .route("/api/v1/blobs", get(api_blobs))
         .route("/api/v1/blocks", get(api_blocks))
         .route("/api/v1/blocks/forked", get(api_forked_blocks))
         .route("/api/v1/blocks/{number}", get(api_block_detail))
         .route("/api/v1/txs", get(api_txs))
+        .route("/api/v1/txs/pending", get(api_pending_txs))
         .route("/api/v1/txs/{hash}", get(api_tx_detail))
         .route("/api/v1/txs/{hash}/trace", get(api_tx_trace))
+        .route("/api/v1/tx/broadcast", post(api_broadcast_tx))
         .route("/api/v1/address/{address}", get(api_address_summary))
+        .route("/api/v1/approvals/{address}", get(api_token_approvals))
+        .route("/api/v1/filter", get(api_advanced_filter))
+        .route("/api/v1/disassemble", post(api_disassemble))
         .route("/api/v1/contract/{address}/read", post(api_contract_read))
         .route(
             "/api/v1/contract/{address}/encode",
@@ -919,6 +929,350 @@ async fn api_forked_blocks(State(state): State<ApiState>) -> Json<Value> {
     Json(json!({
         "count": blocks.len(),
         "items": blocks,
+    }))
+}
+
+async fn api_blobs(State(state): State<ApiState>) -> Json<Value> {
+    let stats = state.store.get_stats().await.ok();
+    let txs = state
+        .store
+        .list_txs(None, None, 1, 500)
+        .await
+        .map(|p| p.items)
+        .unwrap_or_default();
+    let blob_txs: Vec<_> = txs
+        .into_iter()
+        .filter(|t| t.tx_type == 3 || !t.blob_versioned_hashes.is_empty())
+        .collect();
+
+    let mut submitter_counts: HashMap<Address, (usize, usize)> = HashMap::new();
+    for tx in &blob_txs {
+        let entry = submitter_counts.entry(tx.from).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 += tx.blob_versioned_hashes.len();
+    }
+    let mut leaderboard: Vec<Value> = submitter_counts
+        .into_iter()
+        .map(|(addr, (tx_count, blob_count))| {
+            let label = lookup_label_record(&addr).map(|l| l.name_tag);
+            json!({
+                "address": addr.to_checksum(),
+                "label": label,
+                "tx_count": tx_count,
+                "blob_count": blob_count,
+            })
+        })
+        .collect();
+    leaderboard.sort_by(|a, b| {
+        b["blob_count"]
+            .as_u64()
+            .unwrap_or(0)
+            .cmp(&a["blob_count"].as_u64().unwrap_or(0))
+    });
+
+    Json(json!({
+        "blob_base_fee_wei": stats.as_ref().map(|s| s.blob_base_fee_wei.to_string()).unwrap_or_else(|| "0".to_string()),
+        "total_blob_txs": blob_txs.len(),
+        "total_blobs": blob_txs.iter().map(|t| t.blob_versioned_hashes.len()).sum::<usize>(),
+        "leaderboard": leaderboard,
+        "items": blob_txs.iter().take(50).map(|t| json!({
+            "tx_hash": t.hash.to_hex(),
+            "block_number": t.block_number,
+            "timestamp": t.timestamp,
+            "from": t.from.to_checksum(),
+            "from_label": lookup_label_record(&t.from).map(|l| l.name_tag),
+            "to": t.to.map(|a| a.to_checksum()),
+            "blob_count": t.blob_versioned_hashes.len(),
+            "blob_versioned_hashes": t.blob_versioned_hashes,
+        })).collect::<Vec<_>>(),
+    }))
+}
+
+async fn api_pending_txs(State(state): State<ApiState>) -> Json<Value> {
+    let pending = state.client.get_pending_transactions(50).await;
+    Json(json!({
+        "count": pending.len(),
+        "items": pending.iter().map(|t| json!({
+            "hash": t.hash.to_hex(),
+            "from": t.from.to_checksum(),
+            "to": t.to.map(|a| a.to_checksum()),
+            "value": t.value,
+            "gas": t.gas,
+            "gas_price": t.gas_price.as_deref().or(t.max_fee_per_gas.as_deref()).unwrap_or("0x0"),
+            "nonce": t.nonce,
+            "tx_type": t.tx_type.as_deref().unwrap_or("0x0"),
+        })).collect::<Vec<_>>(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct BroadcastTxReq {
+    raw_tx: String,
+}
+
+async fn api_broadcast_tx(
+    State(state): State<ApiState>,
+    Json(req): Json<BroadcastTxReq>,
+) -> Json<Value> {
+    let trimmed = req.raw_tx.trim();
+    if trimmed.is_empty() {
+        return Json(json!({ "ok": false, "error": "Missing raw_tx hex payload" }));
+    }
+    let normalized = if trimmed.starts_with("0x") || trimmed.starts_with("0X") {
+        trimmed.to_string()
+    } else {
+        format!("0x{trimmed}")
+    };
+    match state.client.send_raw_transaction(&normalized).await {
+        Ok(hash) => Json(json!({
+            "ok": true,
+            "tx_hash": hash.to_hex(),
+        })),
+        Err(e) => Json(json!({
+            "ok": false,
+            "error": e.to_string(),
+        })),
+    }
+}
+
+#[derive(Deserialize)]
+struct DisassembleReq {
+    bytecode: Option<String>,
+    address: Option<String>,
+}
+
+async fn api_disassemble(
+    State(state): State<ApiState>,
+    Json(req): Json<DisassembleReq>,
+) -> Json<Value> {
+    let bytes = if let Some(addr_str) = req.address.as_deref().filter(|s| !s.trim().is_empty()) {
+        let Ok(addr) = addr_str.trim().parse::<Address>() else {
+            return Json(json!({ "ok": false, "error": "Invalid contract address" }));
+        };
+        match state.client.get_code(addr).await {
+            Ok(code) if !code.is_empty() => code,
+            Ok(_) => {
+                return Json(
+                    json!({ "ok": false, "error": "No contract bytecode deployed at address" }),
+                );
+            }
+            Err(e) => return Json(json!({ "ok": false, "error": e.to_string() })),
+        }
+    } else if let Some(hex_str) = req.bytecode.as_deref().filter(|s| !s.trim().is_empty()) {
+        let stripped = hex_str
+            .trim()
+            .strip_prefix("0x")
+            .or_else(|| hex_str.trim().strip_prefix("0X"))
+            .unwrap_or(hex_str.trim());
+        match hex::decode(stripped) {
+            Ok(b) if !b.is_empty() => b,
+            _ => return Json(json!({ "ok": false, "error": "Invalid hex bytecode" })),
+        }
+    } else {
+        return Json(json!({ "ok": false, "error": "Provide bytecode hex or a contract address" }));
+    };
+
+    let ops = disassemble_bytecode(&bytes);
+    Json(json!({
+        "ok": true,
+        "byte_len": bytes.len(),
+        "op_count": ops.len(),
+        "ops": ops,
+    }))
+}
+
+async fn api_token_approvals(
+    State(state): State<ApiState>,
+    Path(address): Path<String>,
+) -> Json<Value> {
+    let Ok(owner) = address.parse::<Address>() else {
+        return Json(json!({ "ok": false, "error": "Invalid address" }));
+    };
+    let owner_topic = format!("0x000000000000000000000000{}", hex::encode(owner.0));
+    let approval_t0: H256 = TOPIC_APPROVAL.parse().unwrap_or(H256::ZERO);
+
+    // 1. Collect candidate (token, spender) pairs from indexed logs + live eth_getLogs window
+    let mut pairs: HashMap<(Address, Address), u64> = HashMap::new();
+    if let Ok(indexed_logs) = state.store.list_logs(None, Some(approval_t0), 500).await {
+        for log in indexed_logs {
+            if log.topics.len() >= 3 && log.topics[1].as_address() == owner {
+                let spender = log.topics[2].as_address();
+                pairs
+                    .entry((log.address, spender))
+                    .or_insert(log.block_number);
+            }
+        }
+    }
+    if let Ok(head) = state.client.block_number().await {
+        let from_blk = head.saturating_sub(2_000);
+        let filter = json!({
+            "fromBlock": format!("0x{from_blk:x}"),
+            "toBlock": "latest",
+            "topics": [TOPIC_APPROVAL, owner_topic],
+        });
+        if let Ok(rpc_logs) = state.client.get_logs(filter).await {
+            for rl in rpc_logs {
+                if rl.topics.len() >= 3 {
+                    let spender = rl.topics[2].as_address();
+                    let bnum = rl
+                        .block_number
+                        .as_deref()
+                        .map(ethrex_scan_primitives::parse_hex_u64)
+                        .unwrap_or(0);
+                    pairs.insert((rl.address, spender), bnum);
+                }
+            }
+        }
+    }
+
+    // 2. Verify live on-chain allowance(owner, spender) so revoked approvals are excluded
+    let mut active = Vec::new();
+    for ((token, spender), block_number) in pairs.into_iter().take(40) {
+        let Some(allow_hex) = state.client.erc20_allowance(token, owner, spender).await else {
+            continue;
+        };
+        let raw = parse_hex_u128(&allow_hex);
+        let is_unlimited = allow_hex
+            .trim_start_matches("0x")
+            .starts_with("ffffffffffffffffffffffff");
+        if raw == 0 && !is_unlimited {
+            continue;
+        }
+        let info = enrich_token_metadata(&state.client, state.store.as_ref(), token).await;
+        let symbol = info
+            .as_ref()
+            .map(|i| i.symbol.clone())
+            .unwrap_or_else(|| "TOKEN".to_string());
+        let decimals = info.as_ref().map(|i| i.decimals).unwrap_or(18);
+        let formatted = if is_unlimited {
+            "Unlimited".to_string()
+        } else {
+            format_token_amount(&allow_hex, decimals)
+        };
+        active.push(json!({
+            "token": token.to_checksum(),
+            "token_symbol": symbol,
+            "spender": spender.to_checksum(),
+            "spender_label": lookup_label_record(&spender).map(|l| l.name_tag),
+            "allowance_hex": allow_hex,
+            "allowance_formatted": formatted,
+            "is_unlimited": is_unlimited,
+            "last_updated_block": block_number,
+        }));
+    }
+
+    Json(json!({
+        "ok": true,
+        "owner": owner.to_checksum(),
+        "count": active.len(),
+        "items": active,
+    }))
+}
+
+#[derive(Deserialize, Default)]
+struct FilterQuery {
+    address: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
+    method: Option<String>,
+    tx_type: Option<u8>,
+    status: Option<String>,
+    min_eth: Option<f64>,
+    max_eth: Option<f64>,
+    from_block: Option<u64>,
+    to_block: Option<u64>,
+    limit: Option<usize>,
+}
+
+async fn api_advanced_filter(
+    State(state): State<ApiState>,
+    Query(q): Query<FilterQuery>,
+) -> Json<Value> {
+    let addr_filter = q
+        .address
+        .as_deref()
+        .and_then(|s| s.trim().parse::<Address>().ok());
+    let from_filter = q
+        .from
+        .as_deref()
+        .and_then(|s| s.trim().parse::<Address>().ok());
+    let to_filter =
+        q.to.as_deref()
+            .and_then(|s| s.trim().parse::<Address>().ok());
+    let method_lower = q
+        .method
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+
+    let raw = state
+        .store
+        .list_txs(None, addr_filter, 1, 500)
+        .await
+        .map(|p| p.items)
+        .unwrap_or_default();
+
+    let filtered: Vec<_> = raw
+        .into_iter()
+        .filter(|tx| {
+            if let Some(f) = from_filter
+                && tx.from != f
+            {
+                return false;
+            }
+            if let Some(t) = to_filter
+                && tx.to != Some(t)
+            {
+                return false;
+            }
+            if let Some(m) = &method_lower
+                && !tx.method_name.to_lowercase().contains(m)
+            {
+                return false;
+            }
+            if let Some(tt) = q.tx_type
+                && tx.tx_type != tt
+            {
+                return false;
+            }
+            if let Some(st) = q.status.as_deref() {
+                if st.eq_ignore_ascii_case("success") && !tx.status {
+                    return false;
+                }
+                if st.eq_ignore_ascii_case("failed") && tx.status {
+                    return false;
+                }
+            }
+            let eth_val = tx.value_wei as f64 / 1e18;
+            if let Some(min) = q.min_eth
+                && eth_val < min
+            {
+                return false;
+            }
+            if let Some(max) = q.max_eth
+                && eth_val > max
+            {
+                return false;
+            }
+            if let Some(fb) = q.from_block
+                && tx.block_number < fb
+            {
+                return false;
+            }
+            if let Some(tb) = q.to_block
+                && tx.block_number > tb
+            {
+                return false;
+            }
+            true
+        })
+        .take(limit)
+        .collect();
+
+    Json(json!({
+        "count": filtered.len(),
+        "items": filtered,
     }))
 }
 

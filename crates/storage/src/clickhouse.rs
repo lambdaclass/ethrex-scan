@@ -718,6 +718,7 @@ fn ch_row_to_tx(r: ChTxRow) -> Transaction {
         action_summary: None,
         status: r.status != 0,
         blob_versioned_hashes: Vec::new(),
+        authorization_list: Vec::new(),
         logs: Vec::new(),
         token_transfers: Vec::new(),
     }

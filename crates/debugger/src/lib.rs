@@ -326,6 +326,7 @@ mod tests {
             action_summary: None,
             status: true,
             blob_versioned_hashes: Vec::new(),
+            authorization_list: Vec::new(),
             logs: Vec::new(),
             token_transfers: vec![TokenTransfer {
                 standard: TokenStandard::Erc20,
