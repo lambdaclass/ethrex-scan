@@ -1721,9 +1721,11 @@ pub fn token_page(
     holder_filter: Option<Address>,
     holder_balance_hex: Option<&str>,
     transfers: &PageResult<TokenTransfer>,
-    holders: &[TokenHolder],
+    holders: Result<&[TokenHolder], &String>,
     active_tab: &str,
 ) -> HtmlPage {
+    let holders_error = holders.map(|_| ());
+    let holders = holders.unwrap_or_default();
     let checksum = token_addr.to_checksum();
     let name = info.map(|i| i.name.as_str()).unwrap_or("ERC-20 Token");
     let symbol = info.map(|i| i.symbol.as_str()).unwrap_or("TOKEN");
@@ -1760,7 +1762,7 @@ pub fn token_page(
                     }
                     div class="stat-label" { "Indexed Transfers / Active Holders" }
                     div class="stat-value" {
-                        (transfers.total_text()) " • " (holders.len()) " tracked"
+                        (transfers.total_text()) " • " (if holders_error.is_ok() { holders.len().to_string() } else { "—".to_string() }) " ranked"
                     }
                 }
                 div class="card card-body" {
@@ -1806,7 +1808,7 @@ pub fn token_page(
                   class=(if active_tab == "transfers" { "tab active" } else { "tab" }) { "Transfers" }
                 a href=(format!("/token/{checksum}?tab=holders"))
                   class=(if active_tab == "holders" { "tab active" } else { "tab" }) {
-                    "Holders (" (holders.len()) ")"
+                    "Holders" @if holders_error.is_ok() { " (" (holders.len()) ")" }
                 }
                 a href=(format!("/address/{checksum}?tab=code")) class="tab" { "Contract" }
             }
@@ -1827,7 +1829,11 @@ pub fn token_page(
                                 }
                             }
                             tbody {
-                                @if holders.is_empty() {
+                                @if let Err(reason) = holders_error {
+                                    tr {
+                                        td colspan="4" class="muted" style="text-align:center;padding:24px;" { (reason) }
+                                    }
+                                } @else if holders.is_empty() {
                                     tr {
                                         td colspan="4" class="muted" style="text-align:center;padding:24px;" {
                                             "No holder balances tracked yet for this token."

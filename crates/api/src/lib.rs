@@ -983,7 +983,10 @@ async fn api_charts(State(state): State<ApiState>) -> Json<Value> {
 }
 
 async fn api_forked_blocks(State(state): State<ApiState>) -> Json<Value> {
-    let blocks = state.store.list_forked_blocks(50).await.unwrap_or_default();
+    let blocks = match state.store.list_forked_blocks(50).await {
+        Ok(blocks) => blocks,
+        Err(err) => return Json(json!({ "error": format!("{err:#}") })),
+    };
     Json(json!({
         "count": blocks.len(),
         "items": blocks,
@@ -992,12 +995,10 @@ async fn api_forked_blocks(State(state): State<ApiState>) -> Json<Value> {
 
 async fn api_blobs(State(state): State<ApiState>) -> Json<Value> {
     let stats = state.store.get_stats().await.ok();
-    let txs = state
-        .store
-        .list_txs(None, None, 1, 500)
-        .await
-        .map(|p| p.items)
-        .unwrap_or_default();
+    let txs = match state.store.list_txs(None, None, 1, 500).await {
+        Ok(page) => page.items,
+        Err(err) => return Json(json!({ "error": format!("{err:#}") })),
+    };
     let blob_txs: Vec<_> = txs
         .into_iter()
         .filter(|t| t.tx_type == 3 || !t.blob_versioned_hashes.is_empty())
@@ -1267,12 +1268,10 @@ async fn api_advanced_filter(
         .filter(|s| !s.is_empty());
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
 
-    let raw = state
-        .store
-        .list_txs(None, addr_filter, 1, 500)
-        .await
-        .map(|p| p.items)
-        .unwrap_or_default();
+    let raw = match state.store.list_txs(None, addr_filter, 1, 500).await {
+        Ok(page) => page.items,
+        Err(err) => return Json(json!({ "error": format!("{err:#}") })),
+    };
 
     let filtered: Vec<_> = raw
         .into_iter()
