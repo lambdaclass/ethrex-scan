@@ -58,8 +58,34 @@ pub fn format_gwei(wei: u128) -> String {
         format!("{gwei:.2}")
     } else if gwei == 0.0 {
         "0".to_string()
-    } else {
+    } else if gwei >= 0.001 {
         format!("{gwei:.4}")
+    } else {
+        // Quiet networks have fees of a few wei.
+        format_units_plain(wei, 9)
+    }
+}
+
+/// An exact decimal amount without digit grouping, for files and APIs.
+pub fn format_units_plain(amount: u128, decimals: usize) -> String {
+    let digits = format!("{amount:0>width$}", width = decimals + 1);
+    let (whole, fraction) = digits.split_at(digits.len() - decimals);
+    match fraction.trim_end_matches('0') {
+        "" => whole.to_string(),
+        fraction => format!("{whole}.{fraction}"),
+    }
+}
+
+/// A field of a CSV file. Quotes it if needed, and keeps spreadsheets from running text from a
+/// contract as a formula.
+pub fn csv_field(text: &str) -> String {
+    let text = match text.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        true => format!("'{text}"),
+        false => text.to_string(),
+    };
+    match text.contains([',', '"', '\n', '\r']) {
+        true => format!("\"{}\"", text.replace('"', "\"\"")),
+        false => text,
     }
 }
 
@@ -237,6 +263,26 @@ pub fn parse_hex_u128(s: &str) -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_fees_are_not_shown_as_zero() {
+        assert_eq!(format_gwei(8), "0.000000008");
+        assert_eq!(format_gwei(0), "0");
+        assert_eq!(format_gwei(21_100_000), "0.0211");
+        assert_eq!(format_gwei(1_500_000_000), "1.50");
+    }
+
+    #[test]
+    fn csv_values_stay_in_their_column() {
+        assert_eq!(
+            format_units_plain(1_000 * WEI_PER_ETH + 1, 18),
+            "1000.000000000000000001"
+        );
+        assert_eq!(format_units_plain(0, 18), "0");
+        assert_eq!(csv_field("a,\"b\""), "\"a,\"\"b\"\"\"");
+        assert_eq!(csv_field("=1+1"), "'=1+1");
+        assert_eq!(csv_field("transfer"), "transfer");
+    }
 
     #[test]
     fn formats_eth_and_token_amounts() {

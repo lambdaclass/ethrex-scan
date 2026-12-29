@@ -6,8 +6,8 @@ use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use ethrex_scan_primitives::{
     Address, AddressLabelRecord, Block, ChainStats, ContractInfo, ForkedBlock, H256, InternalTx,
-    LogEntry, TokenHolder, TokenInfo, TokenTransfer, Transaction, lookup_label_record,
-    register_labels,
+    LogEntry, TokenHolder, TokenInfo, TokenStandard, TokenTransfer, Transaction,
+    lookup_label_record, register_labels,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::warn;
@@ -173,17 +173,18 @@ impl ExplorerStore for HybridStore {
         &self,
         token_filter: Option<Address>,
         address_filter: Option<Address>,
+        standard: Option<TokenStandard>,
         page: usize,
         page_size: usize,
     ) -> Result<PageResult<TokenTransfer>> {
         match self.readable_ledger()? {
             Some(ch) => {
-                ch.query_token_transfers(token_filter, address_filter, page, page_size)
+                ch.query_token_transfers(token_filter, address_filter, standard, page, page_size)
                     .await
             }
             None => {
                 self.hot
-                    .list_token_transfers(token_filter, address_filter, page, page_size)
+                    .list_token_transfers(token_filter, address_filter, standard, page, page_size)
                     .await
             }
         }

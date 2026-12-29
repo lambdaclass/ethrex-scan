@@ -271,11 +271,12 @@ impl ExplorerStore for Disk {
         &self,
         token: Option<Address>,
         address: Option<Address>,
+        standard: Option<TokenStandard>,
         page: usize,
         size: usize,
     ) -> Result<PageResult<TokenTransfer>> {
         self.memory
-            .list_token_transfers(token, address, page, size)
+            .list_token_transfers(token, address, standard, page, size)
             .await
     }
     async fn insert_internal_txs(&self, txs: Vec<InternalTx>) -> Result<()> {

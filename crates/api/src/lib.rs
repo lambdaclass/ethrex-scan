@@ -15,8 +15,8 @@ use ethrex_scan_indexer::{
     TxLookup, enrich_token_metadata, fetch_erc20_balance, find_block, find_tx,
 };
 use ethrex_scan_primitives::{
-    Address, ContractInfo, H256, LiveEvent, TokenStandard, Transaction, WEI_PER_GWEI,
-    format_token_amount, lookup_label_record,
+    Address, ContractInfo, H256, LiveEvent, TokenStandard, Transaction, format_token_amount,
+    format_units_plain, lookup_label_record, parse_eip7702_delegation,
 };
 use ethrex_scan_storage::ExplorerStore;
 use ethrex_scan_verifier::{
@@ -65,6 +65,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/tx/broadcast", post(api_broadcast_tx))
         .route("/api/v1/address/{address}", get(api_address_summary))
         .route("/api/v1/approvals/{address}", get(api_token_approvals))
+        .route("/api/v1/allowance", get(api_allowance))
         .route("/api/v1/filter", get(api_advanced_filter))
         .route("/api/v1/disassemble", post(api_disassemble))
         .route("/api/v1/contract/{address}/read", post(api_contract_read))
@@ -492,23 +493,17 @@ async fn etherscan_compat_get(
                 .and_then(|s| s.parse::<Address>().ok());
             let page = q.page.unwrap_or(1);
             let offset = q.offset.unwrap_or(25).min(100);
+            let standard = match action.as_str() {
+                "tokennfttx" => TokenStandard::Erc721,
+                "token1155tx" => TokenStandard::Erc1155,
+                _ => TokenStandard::Erc20,
+            };
             match state
                 .store
-                .list_token_transfers(token, addr, page, offset)
+                .list_token_transfers(token, addr, Some(standard), page, offset)
                 .await
             {
-                Ok(res) => {
-                    let filtered: Vec<_> = res
-                        .items
-                        .into_iter()
-                        .filter(|t| match action.as_str() {
-                            "tokennfttx" => t.standard == TokenStandard::Erc721,
-                            "token1155tx" => t.standard == TokenStandard::Erc1155,
-                            _ => true,
-                        })
-                        .collect();
-                    ok_resp(json!(filtered))
-                }
+                Ok(res) => ok_resp(json!(res.items)),
                 Err(e) => err_resp(&e.to_string()),
             }
         }
@@ -652,21 +647,17 @@ async fn etherscan_compat_get(
         }
         ("gastracker", "gasoracle") | ("stats", "gasoracle") => {
             let stats = match state.store.get_stats().await {
-                Ok(stats) => Some(stats),
+                Ok(stats) => stats,
                 Err(err) => return err_resp(&format!("{err:#}")),
             };
-            let base = stats.as_ref().map(|s| s.base_fee_wei).unwrap_or(0) / WEI_PER_GWEI;
-            let prio = stats
-                .as_ref()
-                .map(|s| s.priority_fee_wei)
-                .unwrap_or(WEI_PER_GWEI)
-                / WEI_PER_GWEI;
+            let gwei = |wei: u128| format_units_plain(wei, 9);
+            let (base, tip) = (stats.base_fee_wei, stats.priority_fee_wei);
             ok_resp(json!({
-                "LastBlock": stats.as_ref().map(|s| s.head_block.to_string()).unwrap_or_else(|| "0".to_string()),
-                "SafeGasPrice": base.saturating_add(prio).to_string(),
-                "ProposeGasPrice": base.saturating_add(prio.saturating_mul(2).max(1)).to_string(),
-                "FastGasPrice": base.saturating_add(prio.saturating_mul(4).max(2)).to_string(),
-                "suggestBaseFee": base.to_string(),
+                "LastBlock": stats.head_block.to_string(),
+                "SafeGasPrice": gwei(base.saturating_add(tip)),
+                "ProposeGasPrice": gwei(base.saturating_add(tip.saturating_mul(2))),
+                "FastGasPrice": gwei(base.saturating_add(tip.saturating_mul(4))),
+                "suggestBaseFee": gwei(base),
             }))
         }
         ("stats", "ethprice") => {
@@ -959,18 +950,17 @@ async fn api_address_summary(
     // `null` where the node did not answer.
     let balance = state.client.get_balance(addr).await.ok();
     let nonce = state.client.get_transaction_count(addr).await.ok();
-    let is_contract = state
-        .client
-        .get_code(addr)
-        .await
-        .ok()
-        .map(|c| !c.is_empty());
+    let code = state.client.get_code(addr).await.ok();
+    // The code of a delegated account only points to a contract.
+    let delegated_to = code.as_deref().and_then(parse_eip7702_delegation);
+    let is_contract = code.map(|c| !c.is_empty() && delegated_to.is_none());
     let txs = state.store.list_txs(None, Some(addr), 1, 25).await.ok();
     Json(json!({
         "address": addr.to_checksum(),
         "balance_wei": balance.map(|b| b.to_string()),
         "nonce": nonce,
         "is_contract": is_contract,
+        "delegated_to": delegated_to.map(|a| a.to_checksum()),
         "indexed_tx_count": txs.as_ref().and_then(|t| t.total),
     }))
 }
@@ -1059,7 +1049,10 @@ async fn api_blobs(State(state): State<ApiState>) -> Json<Value> {
 }
 
 async fn api_pending_txs(State(state): State<ApiState>) -> Json<Value> {
-    let pending = state.client.get_pending_transactions(50).await;
+    let pending = match state.client.get_pending_transactions(50).await {
+        Ok(pending) => pending,
+        Err(err) => return Json(json!({ "error": err.to_string() })),
+    };
     Json(json!({
         "count": pending.len(),
         "items": pending.iter().map(|t| json!({
@@ -1148,6 +1141,29 @@ async fn api_disassemble(
         "byte_len": bytes.len(),
         "op_count": ops.len(),
         "ops": ops,
+    }))
+}
+
+#[derive(Deserialize)]
+struct AllowanceQuery {
+    token: String,
+    owner: String,
+    spender: String,
+}
+
+/// The allowance of now as a decimal string, `null` if it could not be read.
+async fn api_allowance(
+    State(state): State<ApiState>,
+    Query(q): Query<AllowanceQuery>,
+) -> Json<Value> {
+    let (Ok(token), Ok(owner), Ok(spender)) = (q.token.parse(), q.owner.parse(), q.spender.parse())
+    else {
+        return Json(json!({ "error": "invalid address" }));
+    };
+    let allowance = state.client.erc20_allowance(token, owner, spender).await;
+    let allowance = allowance.ok().flatten();
+    Json(json!({
+        "allowance": allowance.map(|hex| format_token_amount(&hex, 0).replace(',', "")),
     }))
 }
 

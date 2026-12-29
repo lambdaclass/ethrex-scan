@@ -515,6 +515,7 @@ impl ClickHouseStore {
         &self,
         token_filter: Option<Address>,
         address_filter: Option<Address>,
+        standard: Option<TokenStandard>,
         page: usize,
         page_size: usize,
     ) -> Result<PageResult<TokenTransfer>> {
@@ -527,6 +528,9 @@ impl ClickHouseStore {
         if let Some(addr) = address_filter {
             let a = addr.to_hex_lower();
             clauses.push(format!("(from_address = '{a}' OR to_address = '{a}')"));
+        }
+        if let Some(standard) = standard {
+            clauses.push(format!("standard = '{}'", standard_name(standard)));
         }
         let where_sql = format!("WHERE {}", clauses.join(" AND "));
         let sql = format!(
@@ -749,7 +753,15 @@ impl ClickHouseStore {
         let offset = (page - 1).saturating_mul(page_size);
         let limit = page_size + 1;
         let sql = match (block_filter, address_filter) {
-            (Some(number), _) => format!(
+            (Some(number), Some(address)) => format!(
+                "SELECT * FROM {db}.transactions FINAL \
+                 WHERE block_number = {number} AND {complete} AND tx_index IN ( \
+                   SELECT tx_index FROM {db}.address_transactions FINAL \
+                   WHERE address = '{}' AND block_number = {number}) \
+                 ORDER BY tx_index ASC LIMIT {limit} OFFSET {offset}",
+                address.to_hex_lower()
+            ),
+            (Some(number), None) => format!(
                 "SELECT * FROM {db}.transactions FINAL WHERE block_number = {number} AND {complete} \
                  ORDER BY tx_index ASC LIMIT {limit} OFFSET {offset}"
             ),
@@ -839,6 +851,14 @@ fn stored_block(row: &ChBlockRow) -> Result<StoredBlock> {
     })
 }
 
+fn standard_name(standard: TokenStandard) -> &'static str {
+    match standard {
+        TokenStandard::Erc20 => "erc20",
+        TokenStandard::Erc721 => "erc721",
+        TokenStandard::Erc1155 => "erc1155",
+    }
+}
+
 fn parse_standard(standard: &str) -> TokenStandard {
     match standard {
         "erc721" => TokenStandard::Erc721,
@@ -848,11 +868,7 @@ fn parse_standard(standard: &str) -> TokenStandard {
 }
 
 fn token_transfer_to_ch_row(tr: &TokenTransfer) -> ChTokenTransferRow {
-    let standard = match tr.standard {
-        TokenStandard::Erc20 => "erc20",
-        TokenStandard::Erc721 => "erc721",
-        TokenStandard::Erc1155 => "erc1155",
-    };
+    let standard = standard_name(tr.standard);
     ChTokenTransferRow {
         token_address: tr.token_address.to_hex_lower(),
         standard: standard.to_string(),
@@ -1143,10 +1159,22 @@ mod tests {
         assert_eq!((last.items.len(), last.total), (1, Some(5)));
         assert_eq!(page.total, None);
         let transfers = async || {
-            let page = store.query_token_transfers(None, Some(from), 1, 25).await;
+            let page = store
+                .query_token_transfers(None, Some(from), None, 1, 25)
+                .await;
             page.unwrap().items.len()
         };
         assert_eq!(transfers().await, 5);
+        let nfts = Some(TokenStandard::Erc721);
+        let page = store.query_token_transfers(None, None, nfts, 1, 25).await;
+        assert_eq!(page.unwrap().total, Some(0));
+        for (address, count) in [(from, 1), (Address([9; 20]), 0)] {
+            let page = store
+                .query_txs(Some(3), Some(address), 1, 25)
+                .await
+                .unwrap();
+            assert_eq!(page.total, Some(count));
+        }
         let beyond = store.query_txs(None, Some(from), 9, 2).await.unwrap();
         assert_eq!((beyond.items.len(), beyond.total), (0, None));
         let one = store.query_txs(None, None, 0, 0).await.unwrap();
@@ -1215,7 +1243,7 @@ mod tests {
             .await
             .unwrap();
         let page = store
-            .query_token_transfers(None, None, 1, 25)
+            .query_token_transfers(None, None, None, 1, 25)
             .await
             .unwrap();
         assert_eq!(page.total, Some(0));
@@ -1251,7 +1279,7 @@ mod tests {
         // They are not shown, and a cleanup does not touch complete blocks, even if it is told a
         // boundary that is too high.
         let shown = async || {
-            let page = store.query_token_transfers(None, None, 1, 25).await;
+            let page = store.query_token_transfers(None, None, None, 1, 25).await;
             page.unwrap().total
         };
         assert_eq!(shown().await, Some(4));
@@ -1264,7 +1292,7 @@ mod tests {
         let rows = store.select_json_each_row::<ChFormatRow>(stored).await;
         assert_eq!(rows.unwrap()[0].blocks, 4);
         let transfers = store
-            .query_token_transfers(None, None, 1, 25)
+            .query_token_transfers(None, None, None, 1, 25)
             .await
             .unwrap();
         assert_eq!(transfers.total, Some(4));

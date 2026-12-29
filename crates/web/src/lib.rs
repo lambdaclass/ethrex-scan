@@ -22,7 +22,8 @@ use ethrex_scan_indexer::{
     fetch_erc20_balance, find_block, find_block_by_hash, find_tx, flatten_call_trace,
 };
 use ethrex_scan_primitives::{
-    Address, ChainStats, ContractInfo, H256, format_eth, format_utc, parse_eip7702_delegation,
+    Address, ChainStats, ContractInfo, H256, csv_field, format_units_plain, format_utc,
+    parse_eip7702_delegation,
 };
 use ethrex_scan_storage::{ExplorerStore, PageResult};
 use ethrex_scan_verifier::{
@@ -244,7 +245,6 @@ impl From<anyhow::Error> for Failed {
 
 impl IntoResponse for Failed {
     fn into_response(self) -> Response {
-        tracing::warn!("A page could not be shown: {:#}", self.0);
         // The page itself says what is wrong.
         let stats = ChainStats {
             index_error: None,
@@ -255,6 +255,7 @@ impl IntoResponse for Failed {
 }
 
 fn unavailable(stats: &ChainStats, what: &str, err: &anyhow::Error) -> Response {
+    tracing::warn!("{what} could not be shown: {err:#}");
     (
         StatusCode::BAD_GATEWAY,
         pages::unavailable_page(stats, what, &format!("{err:#}")),
@@ -315,19 +316,22 @@ async fn txs_list(
         .store
         .list_txs(q.block, addr, q.p.unwrap_or(1), 25)
         .await?;
+    let mut from_node = false;
     // The block may not be indexed.
     if let Some(number) = q.block
         && page.items.is_empty()
     {
         match fetch_block_from_node(&state.client, number).await {
             Ok(found) => {
-                let txs = found.map(|(_, txs)| txs).unwrap_or_default();
+                let mut txs = found.map(|(_, txs)| txs).unwrap_or_default();
+                txs.retain(|tx| addr.is_none_or(|a| tx.involves(a)));
+                from_node = true;
                 page = PageResult::from_all(txs, q.p.unwrap_or(1), 25);
             }
             Err(err) => return Ok(unavailable(&stats, &format!("Block {number}"), &err)),
         }
     }
-    Ok(pages::txs_page(&stats, &page, q.block).into_response())
+    Ok(pages::txs_page(&stats, &page, q.block, addr, from_node).into_response())
 }
 
 async fn internal_txs_list(
@@ -507,7 +511,7 @@ async fn address_detail(
         .await?;
     let transfers = state
         .store
-        .list_token_transfers(None, Some(addr), page_num, 25)
+        .list_token_transfers(None, Some(addr), None, page_num, 25)
         .await?;
     let tab = q.tab.as_deref().unwrap_or("txs");
     Ok(pages::address_page(
@@ -548,9 +552,9 @@ async fn export_address_csv(
             format_utc(t.timestamp),
             t.from,
             t.to.map(|a| a.to_checksum()).unwrap_or_default(),
-            format_eth(t.value_wei),
-            format_eth(t.fee_wei()),
-            t.method_name,
+            format_units_plain(t.value_wei, 18),
+            format_units_plain(t.fee_wei(), 18),
+            csv_field(&t.method_name),
             t.status_label()
         ));
     }
@@ -596,7 +600,7 @@ async fn token_detail(
     };
     let transfers = state
         .store
-        .list_token_transfers(Some(addr), holder, q.p.unwrap_or(1), 25)
+        .list_token_transfers(Some(addr), holder, None, q.p.unwrap_or(1), 25)
         .await?;
     let holders = state
         .store
@@ -630,7 +634,7 @@ async fn tokentxns_list(
     let stats = current_stats(&state).await;
     let page = state
         .store
-        .list_token_transfers(None, None, q.p.unwrap_or(1), 25)
+        .list_token_transfers(None, None, None, q.p.unwrap_or(1), 25)
         .await?;
     Ok(pages::tokentxns_page(&stats, &page))
 }
@@ -712,9 +716,10 @@ async fn blobs_explorer(State(state): State<WebState>) -> Result<HtmlPage, Faile
     Ok(pages::blobs_page(&stats, &blob_txs))
 }
 
-async fn pending_txs_list(State(state): State<WebState>) -> HtmlPage {
+async fn pending_txs_list(State(state): State<WebState>) -> Result<HtmlPage, Failed> {
     let stats = current_stats(&state).await;
     let raw = state.client.get_pending_transactions(50).await;
+    let raw = raw.map_err(|err| anyhow::Error::new(err).context("the mempool of the node"))?;
     let items: Vec<pages::PendingTxView> = raw
         .into_iter()
         .filter_map(|t| {
@@ -734,7 +739,7 @@ async fn pending_txs_list(State(state): State<WebState>) -> HtmlPage {
             })
         })
         .collect();
-    pages::pending_txs_page(&stats, &items)
+    Ok(pages::pending_txs_page(&stats, &items))
 }
 
 async fn token_approval_checker(
@@ -872,11 +877,11 @@ async fn advanced_filter_view(
                 tx.block_number,
                 format_utc(tx.timestamp),
                 tx.tx_type,
-                tx.method_name.replace(',', " "),
+                csv_field(&tx.method_name),
                 tx.from.to_checksum(),
                 tx.to.map(|a| a.to_checksum()).unwrap_or_default(),
-                format_eth(tx.value_wei),
-                format_eth(tx.fee_wei()),
+                format_units_plain(tx.value_wei, 18),
+                format_units_plain(tx.fee_wei(), 18),
                 tx.status_label()
             ));
         }

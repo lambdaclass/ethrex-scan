@@ -10,7 +10,7 @@ use anyhow::{Result, bail};
 use async_trait::async_trait;
 use ethrex_scan_primitives::{
     Address, AddressLabelRecord, Block, ChainStats, ContractInfo, ForkedBlock, H256, InternalTx,
-    LogEntry, TokenHolder, TokenInfo, TokenTransfer, Transaction, format_u64_commas,
+    LogEntry, TokenHolder, TokenInfo, TokenStandard, TokenTransfer, Transaction, format_u64_commas,
     lookup_label_record, register_labels,
 };
 
@@ -153,6 +153,7 @@ pub trait ExplorerStore: Send + Sync {
         &self,
         token_filter: Option<Address>,
         address_filter: Option<Address>,
+        standard: Option<TokenStandard>,
         page: usize,
         page_size: usize,
     ) -> Result<PageResult<TokenTransfer>>;

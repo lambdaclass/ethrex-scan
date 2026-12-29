@@ -162,7 +162,7 @@ pub fn page_shell(
                     (PreEscaped("try{var t=localStorage.getItem('ethrex_scan_theme');if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}"))
                 }
             }
-            body {
+            body data-chain-id=(stats.chain_id) {
                 // Slim Telemetry Top Bar
                 div class="topbar" {
                     div class="container topbar-inner" {
