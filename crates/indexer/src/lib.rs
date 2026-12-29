@@ -129,9 +129,8 @@ impl Indexer {
             }
             let latest_txs = txs.iter().take(6).cloned().collect();
             if let Err(err) = self.store.insert_block_with_txs(block.clone(), txs).await {
-                // Some of the block may be stored. By the next pass the node can have another
-                // block at this height, so what is there has to go first.
-                indexed.rollback_from = Some(number);
+                // Some or all of the block may be stored, and only the ledger can say.
+                indexed.restored = false;
                 return Err(err).with_context(|| format!("storing block {number}"));
             }
             indexed.push(number, block.hash);
@@ -164,14 +163,16 @@ impl Indexer {
         start
     }
 
-    /// Picks up what an earlier run has stored. Deletes nothing: what has to go is only known
-    /// once the blocks are compared with the node.
+    /// Reads from the ledger what is stored, after a start and after a write that may or may not
+    /// have succeeded. Deletes nothing: what has to go is only known once the blocks are compared
+    /// with the node.
     async fn restore(&self, indexed: &mut IndexedChain) -> Result<()> {
         let tail = self
             .store
             .ledger_tail(IndexedChain::DEPTH)
             .await
             .context("reading the stored blocks")?;
+        indexed.fresh = true;
         let Some(tail) = tail else {
             indexed.restored = true;
             return Ok(());
@@ -215,6 +216,11 @@ impl Indexer {
             if comparable < blocks.len() && !diverged && !started_over {
                 bail!("the node is at block {head}, behind the index at {tip}. Waiting for it");
             }
+            // A backfill may have added older blocks since the ledger was read.
+            if kept == 0 && indexed.durable && !indexed.fresh {
+                self.restore(indexed).await?;
+                return Box::pin(self.take_back_reorged_blocks(indexed, head)).await;
+            }
             // More likely another chain than such a deep reorg.
             ensure!(
                 kept > 0 || !indexed.durable,
@@ -228,17 +234,18 @@ impl Indexer {
             }
         }
 
-        // Stays set until the rollback succeeds. An interrupted one has to be repeated, even if
-        // the old fork is canonical again by then.
-        let Some(from) = indexed.rollback_from else {
-            return Ok(());
-        };
-        indexed.blocks.retain(|(number, _)| *number < from);
-        self.store
-            .rollback_from_block(from)
-            .await
-            .with_context(|| format!("rolling back from block {from}"))?;
-        indexed.rollback_from = None;
+        if let Some(from) = indexed.rollback_from {
+            indexed.blocks.retain(|(number, _)| *number < from);
+            // After an error, some of it may be gone.
+            indexed.restored = false;
+            self.store
+                .rollback_from_block(from)
+                .await
+                .with_context(|| format!("rolling back from block {from}"))?;
+            indexed.restored = true;
+            indexed.rollback_from = None;
+        }
+        indexed.fresh = false;
         Ok(())
     }
 
@@ -327,8 +334,10 @@ struct IndexedChain {
     rollback_from: Option<u64>,
     /// First block of a new index.
     start: Option<u64>,
-    /// The state of an earlier run has been read.
+    /// The blocks here are those of the ledger.
     restored: bool,
+    /// The ledger was read in this pass.
+    fresh: bool,
     /// The index outlives this process.
     durable: bool,
 }

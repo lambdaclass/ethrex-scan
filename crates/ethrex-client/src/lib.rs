@@ -18,7 +18,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 #[derive(Debug, Error)]
 pub enum RpcError {
     #[error("HTTP transport error: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(#[source] reqwest::Error),
     #[error("IPC transport error: {0}")]
     Ipc(#[from] std::io::Error),
     #[error("JSON serialization error: {0}")]
@@ -36,6 +36,13 @@ pub enum RpcError {
     WrongId,
     #[error("the node returned an invalid quantity: {0}")]
     InvalidQuantity(String),
+}
+
+impl From<reqwest::Error> for RpcError {
+    /// Leaves out the URL, which can have an API key in it.
+    fn from(err: reqwest::Error) -> Self {
+        Self::Http(err.without_url())
+    }
 }
 
 #[derive(Debug, Clone)]

@@ -286,7 +286,16 @@ pub fn page_shell(
                     }
                 }
 
-                main { (body) }
+                main {
+                    @if let Some(reason) = &stats.index_error {
+                        div class="container" {
+                            div class="warning-banner" style="margin-top:12px;" {
+                                "The index is not up to date: " (reason)
+                            }
+                        }
+                    }
+                    (body)
+                }
 
                 div id="tx-preview-popover" class="popover-card" {}
 

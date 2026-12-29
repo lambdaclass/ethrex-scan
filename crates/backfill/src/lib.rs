@@ -130,7 +130,8 @@ async fn read_block(client: &EthrexClient, number: u64, trace: bool) -> Result<B
         .with_context(|| format!("the node does not have block {number}"))?;
     let mut internal = Vec::new();
     if trace {
-        for tx in txs.iter().filter(|t| t.to.is_some() && !t.input.is_empty()) {
+        // A plain transfer runs no code and takes exactly this much gas.
+        for tx in txs.iter().filter(|t| t.gas_used != 21_000) {
             let trace = client
                 .debug_trace_transaction(tx.hash)
                 .await

@@ -30,9 +30,13 @@ pub fn home_page(stats: &ChainStats, blocks: &[Block], txs: &[Transaction]) -> H
                             "Open-source, ad-free execution & consensus telemetry powered by ethrex + ethlambda"
                         }
                     }
-                    span id="live-feed-indicator" class="pill pill-success" {
-                        span class="pulse-dot" {}
-                        "Live • #" (format_u64_commas(stats.head_block))
+                    @if stats.index_error.is_none() {
+                        span id="live-feed-indicator" class="pill pill-success" {
+                            span class="pulse-dot" {}
+                            "Live • #" (format_u64_commas(stats.head_block))
+                        }
+                    } @else {
+                        span class="pill pill-fail" { "Stopped • #" (format_u64_commas(stats.head_block)) }
                     }
                 }
                 form class="cmd-search" action="/search" method="get" {

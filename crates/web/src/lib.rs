@@ -5,8 +5,9 @@ pub mod style;
 
 use axum::{
     Router,
-    extract::{Path, Query, State},
+    extract::{Path, Query, Request, State},
     http::{HeaderValue, StatusCode, header},
+    middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
@@ -43,8 +44,6 @@ pub struct WebState {
 pub fn router(state: WebState) -> Router {
     Router::new()
         .route("/", get(home))
-        .route("/assets/app.css", get(serve_css))
-        .route("/assets/app.js", get(serve_js))
         .route("/blocks", get(blocks_list))
         .route("/blocks_forked", get(forked_blocks_list))
         .route("/block/{id}", get(block_detail))
@@ -70,6 +69,10 @@ pub fn router(state: WebState) -> Router {
         .route("/verifyContract", get(verify_contract))
         .route("/apis", get(apis_docs))
         .route("/search", get(search_redirect))
+        // Every page shows statistics. Without them there would be zeros that look measured.
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_stats))
+        .route("/assets/app.css", get(serve_css))
+        .route("/assets/app.js", get(serve_js))
         .with_state(state)
 }
 
@@ -211,12 +214,22 @@ struct PageParams {
     a: Option<String>,
 }
 
-/// The statistics for the frame of a page. When they are not available, the page still renders
-/// and shows none.
+async fn require_stats(
+    State(state): State<WebState>,
+    request: Request,
+    next: Next,
+) -> Result<Response, Failed> {
+    state.store.get_stats().await?;
+    Ok(next.run(request).await)
+}
+
+/// The statistics for the frame of a page. [`require_stats`] has just read them, so an error here
+/// is rare. The page then says why there are none.
 async fn current_stats(state: &WebState) -> ChainStats {
-    state.store.get_stats().await.unwrap_or_else(|err| {
-        tracing::warn!("Statistics are not available: {err:#}");
-        ChainStats::unknown()
+    let result = state.store.get_stats().await;
+    result.unwrap_or_else(|err| ChainStats {
+        index_error: Some(format!("{err:#}")),
+        ..ChainStats::unknown()
     })
 }
 
@@ -398,7 +411,11 @@ async fn tx_detail(
                 if internal_txs.is_empty() {
                     let flat = flatten_call_trace(&t, tx.block_number, tx.hash, tx.timestamp);
                     if !flat.is_empty() {
-                        let _ = state.store.insert_internal_txs(flat.clone()).await;
+                        // Only kept for an indexed block, so that a reorg deletes it again.
+                        let indexed = state.store.get_tx(hash).await.is_ok_and(|t| t.is_some());
+                        if indexed {
+                            let _ = state.store.insert_internal_txs(flat.clone()).await;
+                        }
                         internal_txs = flat;
                     }
                 }

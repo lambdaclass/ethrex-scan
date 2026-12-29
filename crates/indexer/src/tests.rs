@@ -193,6 +193,8 @@ struct Disk {
     memory: MemoryStore,
     /// Stores the next block, but reports an error and does not count it as complete.
     interrupt_insert: Mutex<bool>,
+    /// Stores the next block completely, but reports an error.
+    lose_answer: Mutex<bool>,
     /// Reports an error without deleting anything.
     interrupt_rollback: Mutex<bool>,
     incomplete: Mutex<Option<u64>>,
@@ -206,6 +208,9 @@ impl ExplorerStore for Disk {
         if std::mem::take(&mut *self.interrupt_insert.lock()) {
             *self.incomplete.lock() = Some(number);
             bail!("disk full");
+        }
+        if std::mem::take(&mut *self.lose_answer.lock()) {
+            bail!("connection lost");
         }
         Ok(())
     }
@@ -470,11 +475,38 @@ async fn an_interrupted_rollback_is_finished_even_if_the_old_fork_returns() {
     s.node.lock().blocks = chain(5, 3);
     *s.store.interrupt_rollback.lock() = true;
     assert!(s.advance().await.is_err());
-    assert_eq!(s.indexed.rollback_from, Some(3));
     s.node.lock().blocks = chain(5, NO_FORK);
     s.advance().await.unwrap();
     assert_eq!(s.indexed.rollback_from, None);
     s.assert_follows_node().await;
+}
+
+#[tokio::test]
+async fn a_block_that_was_stored_despite_an_error_is_kept() {
+    let mut s = Setup::new(chain(6, NO_FORK), 1).await;
+    *s.store.lose_answer.lock() = true;
+    assert!(s.advance().await.is_err());
+    // The node restarts with an older head.
+    s.node.lock().blocks = chain(4, NO_FORK);
+    assert!(s.advance().await.is_err());
+    assert_eq!(s.store.get_stats().await.unwrap().indexed_blocks, 1);
+    s.node.lock().blocks = chain(7, NO_FORK);
+    s.advance().await.unwrap();
+    assert_eq!(s.numbers(), [6, 7]);
+}
+
+#[tokio::test]
+async fn a_reorg_below_the_first_block_finds_what_a_backfill_has_added() {
+    for lose_answer in [true, false] {
+        let mut s = Setup::new(chain(6, NO_FORK), 1).await;
+        *s.store.lose_answer.lock() = lose_answer;
+        assert_eq!(s.advance().await.is_err(), lose_answer);
+        s.store_directly(2..=5).await;
+        s.node.lock().blocks = chain(6, 5);
+        s.advance().await.unwrap();
+        assert_eq!(s.numbers(), [2, 3, 4, 5, 6]);
+        s.store.check_ledger().await.unwrap();
+    }
 }
 
 #[tokio::test]
