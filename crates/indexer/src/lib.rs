@@ -1,5 +1,7 @@
-use anyhow::{Context, Result, ensure};
-use ethrex_scan_client::{EthlambdaClient, EthrexClient, RpcBlock, RpcReceipt, decode_hex_bytes};
+use anyhow::{Context, Result, bail, ensure};
+use ethrex_scan_client::{
+    EthlambdaClient, EthrexClient, RpcBlock, RpcReceipt, decode_hex_bytes, quantity, quantity_u64,
+};
 use ethrex_scan_decoder::{
     decode_abi_string_or_bytes32, decode_event_name, decode_method_name, extract_token_transfers,
     lookup_function_signature, synthesize_action_summary,
@@ -7,7 +9,7 @@ use ethrex_scan_decoder::{
 use ethrex_scan_primitives::{
     Address, AuthorizationItem, Block, CallTrace, ChainStats, H256, InternalTx, LiveEvent,
     LogEntry, TokenInfo, TokenStandard, Transaction, external_lookups_enabled, parse_hex_u64,
-    parse_hex_u128, set_chain_id,
+    set_chain_id,
 };
 use ethrex_scan_storage::ExplorerStore;
 use std::sync::Arc;
@@ -70,6 +72,9 @@ impl Indexer {
                 "Waiting for the node at {}: {err:#}",
                 self.client.endpoint_label()
             );
+            let error = format!("the node did not say which chain it is on: {err:#}");
+            self.update_stats(move |stats| stats.index_error = Some(error))
+                .await;
             tokio::time::sleep(self.config.poll_interval).await;
         }
 
@@ -82,8 +87,12 @@ impl Indexer {
                     Some(format!("{err:#}"))
                 }
             };
-            self.update_stats(move |stats| stats.index_error = error)
-                .await;
+            let tip = indexed.tip().map_or(0, |(number, _)| number);
+            self.update_stats(move |stats| {
+                stats.index_error = error;
+                stats.head_block = tip;
+            })
+            .await;
             self.refresh_gas_and_stats().await;
             tokio::time::sleep(self.config.poll_interval).await;
         }
@@ -100,22 +109,18 @@ impl Indexer {
     /// so the index never has a gap or a mix of two forks.
     async fn advance(&self, indexed: &mut IndexedChain) -> Result<()> {
         let head = self.client.block_number().await?;
+        if !indexed.restored {
+            self.restore(indexed, head).await?;
+        }
+        self.finish_rollback(indexed).await?;
         self.take_back_reorged_blocks(indexed, head).await?;
 
         let start = match indexed.tip() {
             Some((number, _)) => number + 1,
-            None => {
-                let recent = self.config.initial_backfill_blocks.max(1) - 1;
-                // A node that started from a snapshot does not have older receipts.
-                let oldest = self.client.oldest_receipts().await.unwrap_or(0);
-                let start = head.saturating_sub(recent).max(oldest.min(head));
-                info!("Indexing recent blocks {start}..={head}");
-                start
-            }
+            None => self.first_block(indexed, head).await,
         };
         for number in start..=head {
-            let (block, txs) = self
-                .fetch_and_normalize_block(number)
+            let (block, txs) = fetch_block_from_node(&self.client, number)
                 .await?
                 .with_context(|| format!("the node does not have block {number}"))?;
             if let Some((_, tip)) = indexed.tip()
@@ -125,40 +130,120 @@ impl Indexer {
                 return Ok(());
             }
             let latest_txs = txs.iter().take(6).cloned().collect();
-            self.store
-                .insert_block_with_txs(block.clone(), txs)
-                .await
-                .with_context(|| format!("storing block {number}"))?;
+            if let Err(err) = self.store.insert_block_with_txs(block.clone(), txs).await {
+                // Some of the block may be stored. By the next pass the node can have another
+                // block at this height, so what is there has to go first.
+                indexed.rollback_from = Some(number);
+                return Err(err).with_context(|| format!("storing block {number}"));
+            }
             indexed.push(number, block.hash);
+            // Catching up can take long, and health shows how far it is.
+            self.update_stats(move |stats| {
+                stats.index_error = None;
+                stats.head_block = number;
+            })
+            .await;
             let _ = self.live_tx.send(LiveEvent { block, latest_txs });
             debug!("Indexed block #{number}");
         }
         Ok(())
     }
 
-    /// Rolls the store back to the newest indexed block that is still canonical.
+    /// Where a new index starts. The choice is kept until the first block is indexed, so a block
+    /// that cannot be read yet is not skipped when the head moves on.
+    async fn first_block(&self, indexed: &mut IndexedChain, head: u64) -> u64 {
+        // A node that started from a snapshot does not have older receipts.
+        let oldest = self.client.oldest_receipts().await.unwrap_or(0).min(head);
+        let start = indexed.start.unwrap_or_else(|| {
+            let recent = self.config.initial_backfill_blocks.max(1) - 1;
+            head.saturating_sub(recent)
+        });
+        let start = start.min(head).max(oldest);
+        if indexed.start != Some(start) {
+            info!("Indexing blocks from {start} on");
+        }
+        indexed.start = Some(start);
+        start
+    }
+
+    /// Picks up what an earlier run has stored.
+    async fn restore(&self, indexed: &mut IndexedChain, head: u64) -> Result<()> {
+        let tail = self
+            .store
+            .durable_tail(IndexedChain::DEPTH)
+            .await
+            .context("reading the stored blocks")?;
+        indexed.durable = tail.durable;
+        // Only blocks without a gap between them are known to be one chain.
+        let gap = tail.blocks.windows(2).rposition(|w| w[1].0 != w[0].0 + 1);
+        indexed.blocks = tail.blocks[gap.map_or(0, |i| i + 1)..].to_vec();
+        // The run may have stopped in the middle of a block. Without any complete block, there
+        // is only the rest of one to delete.
+        indexed.rollback_from = match indexed.tip() {
+            Some((number, _)) => Some(number + 1),
+            None if tail.ledger => Some(0),
+            None => None,
+        };
+        self.finish_rollback(indexed).await?;
+        self.take_back_reorged_blocks(indexed, head).await?;
+        match indexed.tip() {
+            Some((number, _)) if tail.ledger => info!("Going on after stored block {number}"),
+            // The transactions of the stored blocks are gone, so index the recent ones again.
+            _ => indexed.blocks.clear(),
+        }
+        indexed.restored = true;
+        Ok(())
+    }
+
+    /// Goes back to the newest indexed block that is still canonical.
     async fn take_back_reorged_blocks(&self, indexed: &mut IndexedChain, head: u64) -> Result<()> {
-        let mut kept = indexed.0.len();
-        while let Some(&(number, hash)) = kept.checked_sub(1).and_then(|i| indexed.0.get(i)) {
-            if number <= head && self.client.block_hash(number).await? == Some(hash) {
-                break;
+        let mut kept = indexed.blocks.len();
+        while let Some(&(number, hash)) = kept.checked_sub(1).and_then(|i| indexed.blocks.get(i)) {
+            if number <= head {
+                let canonical = self.client.block_hash(number).await?;
+                // Not having the block says nothing about whether it is canonical.
+                let canonical = canonical.with_context(|| {
+                    format!("the node does not have the header of block {number}")
+                })?;
+                if canonical == hash {
+                    break;
+                }
             }
             kept -= 1;
         }
-        if kept == indexed.0.len() {
+        if kept == indexed.blocks.len() {
             return Ok(());
         }
-        // Below the oldest remembered block nothing can be checked, so start over from there.
         let from = match kept.checked_sub(1) {
-            Some(i) => indexed.0[i].0 + 1,
-            None => 0,
+            Some(i) => indexed.blocks[i].0 + 1,
+            None => {
+                // More likely another chain, or a node that is behind, than such a deep reorg.
+                ensure!(
+                    !indexed.durable,
+                    "none of the {} newest stored blocks is on the chain of the node, whose head \
+                     is {head}. If this is intended, use an empty database",
+                    indexed.blocks.len()
+                );
+                0
+            }
         };
         warn!("Reorg: taking back the indexed blocks from {from} on");
+        indexed.rollback_from = Some(from);
+        self.finish_rollback(indexed).await
+    }
+
+    /// Deletes what has to go before anything else is indexed. An interrupted rollback has left
+    /// the stores in different states, so it is repeated until it succeeds.
+    async fn finish_rollback(&self, indexed: &mut IndexedChain) -> Result<()> {
+        let Some(from) = indexed.rollback_from else {
+            return Ok(());
+        };
+        indexed.blocks.retain(|(number, _)| *number < from);
         self.store
             .rollback_from_block(from)
             .await
             .with_context(|| format!("rolling back from block {from}"))?;
-        indexed.0.truncate(kept);
+        indexed.rollback_from = None;
         Ok(())
     }
 
@@ -230,44 +315,40 @@ impl Indexer {
             stats.safe_block = safe;
             stats.finalized_block = finalized;
             stats.tps = tps;
-            stats.beacon_connected = beacon.is_some();
-            if let Some(beacon) = beacon {
-                stats.ethlambda_client_version = beacon.client_version;
-                stats.beacon_head_slot = beacon.head_slot;
-                stats.beacon_head_epoch = beacon.head_epoch;
-                stats.beacon_finalized_epoch = beacon.finalized_epoch;
-                stats.beacon_justified_epoch = beacon.justified_epoch;
-                stats.beacon_sync_distance = beacon.sync_distance;
-            }
+            stats.beacon = beacon;
         })
         .await;
     }
-
-    async fn fetch_and_normalize_block(
-        &self,
-        number: u64,
-    ) -> Result<Option<(Block, Vec<Transaction>)>> {
-        fetch_block_from_node(&self.client, number).await
-    }
 }
 
-/// Number and hash of the newest indexed blocks, oldest first and without gaps.
+/// What the indexer knows about its own progress.
 #[derive(Default)]
-struct IndexedChain(Vec<(u64, H256)>);
+struct IndexedChain {
+    /// Number and hash of the newest indexed blocks, oldest first and without gaps.
+    blocks: Vec<(u64, H256)>,
+    /// Everything from this block on has to be deleted before indexing goes on.
+    rollback_from: Option<u64>,
+    /// First block of a new index.
+    start: Option<u64>,
+    /// The state of an earlier run has been read.
+    restored: bool,
+    /// The index outlives this process.
+    durable: bool,
+}
 
 impl IndexedChain {
-    /// Blocks to remember. A deeper reorg makes the indexer start over.
+    /// Blocks to remember, which is also the deepest reorg that can be followed.
     const DEPTH: usize = 1024;
 
     fn tip(&self) -> Option<(u64, H256)> {
-        self.0.last().copied()
+        self.blocks.last().copied()
     }
 
     fn push(&mut self, number: u64, hash: H256) {
-        if self.0.len() >= 2 * Self::DEPTH {
-            self.0.drain(..Self::DEPTH);
+        if self.blocks.len() >= 2 * Self::DEPTH {
+            self.blocks.drain(..Self::DEPTH);
         }
-        self.0.push((number, hash));
+        self.blocks.push((number, hash));
     }
 }
 
@@ -307,6 +388,11 @@ pub async fn fetch_block_from_node(
             .with_context(|| format!("receipts of block {number}"))?
             .with_context(|| format!("the node has no receipts for block {number}"))?
     };
+    ensure!(
+        quantity_u64(&rpc_block.number)? == number,
+        "the node returned block {} instead of {number}",
+        rpc_block.number
+    );
     normalize_block(rpc_block, receipts).map(Some)
 }
 
@@ -539,20 +625,37 @@ pub fn normalize_block(
     rpc_block: RpcBlock,
     receipts: Vec<RpcReceipt>,
 ) -> Result<(Block, Vec<Transaction>)> {
-    let number = parse_hex_u64(&rpc_block.number);
+    let number = quantity_u64(&rpc_block.number)?;
     ensure!(
         receipts.len() == rpc_block.transactions.len(),
         "block {number} has {} transactions, but the node returned {} receipts",
         rpc_block.transactions.len(),
         receipts.len()
     );
-    let timestamp = parse_hex_u64(&rpc_block.timestamp);
-    let gas_limit = parse_hex_u64(&rpc_block.gas_limit);
-    let gas_used = parse_hex_u64(&rpc_block.gas_used);
-    let base_fee_per_gas = rpc_block.base_fee_per_gas.as_deref().map(parse_hex_u128);
-    let blob_gas_used = rpc_block.blob_gas_used.as_deref().map(parse_hex_u64);
-    let excess_blob_gas = rpc_block.excess_blob_gas.as_deref().map(parse_hex_u64);
-    let size = rpc_block.size.as_deref().map(parse_hex_u64).unwrap_or(0);
+    let timestamp = quantity_u64(&rpc_block.timestamp)?;
+    let gas_limit = quantity_u64(&rpc_block.gas_limit)?;
+    let gas_used = quantity_u64(&rpc_block.gas_used)?;
+    let base_fee_per_gas = rpc_block
+        .base_fee_per_gas
+        .as_deref()
+        .map(quantity)
+        .transpose()?;
+    let blob_gas_used = rpc_block
+        .blob_gas_used
+        .as_deref()
+        .map(quantity_u64)
+        .transpose()?;
+    let excess_blob_gas = rpc_block
+        .excess_blob_gas
+        .as_deref()
+        .map(quantity_u64)
+        .transpose()?;
+    let size = rpc_block
+        .size
+        .as_deref()
+        .map(quantity_u64)
+        .transpose()?
+        .unwrap_or(0);
     let extra_data = decode_hex_bytes(&rpc_block.extra_data);
     let withdrawals_count = rpc_block
         .withdrawals
@@ -569,50 +672,70 @@ pub fn normalize_block(
         ensure!(
             receipt.transaction_hash == tx_hash
                 && receipt.block_hash == rpc_block.hash
-                && parse_hex_u64(&receipt.transaction_index) == idx as u64,
+                && quantity_u64(&receipt.transaction_index)? == idx as u64,
             "receipt {idx} of block {number} belongs to another transaction or block"
         );
         tx_hashes.push(tx_hash);
         let input = decode_hex_bytes(&rtx.input);
         let (method_selector, method_name) = decode_method_name(&input, rtx.to);
-        let gas_limit_tx = parse_hex_u64(&rtx.gas);
-        let gas_price = rtx.gas_price.as_deref().map(parse_hex_u128).unwrap_or(0);
-        let max_fee = rtx.max_fee_per_gas.as_deref().map(parse_hex_u128);
-        let max_prio = rtx.max_priority_fee_per_gas.as_deref().map(parse_hex_u128);
-        let value_wei = parse_hex_u128(&rtx.value);
+        let gas_limit_tx = quantity_u64(&rtx.gas)?;
+        let gas_price = rtx
+            .gas_price
+            .as_deref()
+            .map(quantity)
+            .transpose()?
+            .unwrap_or(0);
+        let max_fee = rtx.max_fee_per_gas.as_deref().map(quantity).transpose()?;
+        let max_prio = rtx
+            .max_priority_fee_per_gas
+            .as_deref()
+            .map(quantity)
+            .transpose()?;
+        let value_wei = quantity(&rtx.value)?;
         let tx_index = idx as u32;
         let tx_type = rtx
             .tx_type
             .as_deref()
-            .map(|s| parse_hex_u64(s) as u8)
+            .map(quantity_u64)
+            .transpose()?
+            .map(u8::try_from)
+            .transpose()?
             .unwrap_or(0);
 
-        let gas_used_tx = parse_hex_u64(&receipt.gas_used);
+        let gas_used_tx = quantity_u64(&receipt.gas_used)?;
         let effective_gas_price = receipt
             .effective_gas_price
             .as_deref()
-            .map(parse_hex_u128)
+            .map(quantity)
+            .transpose()?
             .unwrap_or(gas_price);
-        let status = receipt.status.as_deref().map(|s| parse_hex_u64(s) != 0);
+        let status = match receipt.status.as_deref().map(quantity).transpose()? {
+            None => None,
+            Some(0) => Some(false),
+            Some(1) => Some(true),
+            Some(other) => bail!("receipt {idx} of block {number} has the status {other}"),
+        };
         let logs: Vec<LogEntry> = receipt
             .logs
             .iter()
             .enumerate()
-            .map(|(li, rl)| LogEntry {
-                address: rl.address,
-                topics: rl.topics.clone(),
-                data: decode_hex_bytes(&rl.data),
-                block_number: number,
-                tx_hash,
-                tx_index,
-                log_index: rl
-                    .log_index
-                    .as_deref()
-                    .map(|s| parse_hex_u64(s) as u32)
-                    .unwrap_or(li as u32),
-                decoded_name: rl.topics.first().and_then(decode_event_name),
+            .map(|(li, rl)| {
+                let log_index = match rl.log_index.as_deref() {
+                    Some(s) => u32::try_from(quantity_u64(s)?)?,
+                    None => li as u32,
+                };
+                Ok(LogEntry {
+                    address: rl.address,
+                    topics: rl.topics.clone(),
+                    data: decode_hex_bytes(&rl.data),
+                    block_number: number,
+                    tx_hash,
+                    tx_index,
+                    log_index,
+                    decoded_name: rl.topics.first().and_then(decode_event_name),
+                })
             })
-            .collect();
+            .collect::<Result<_>>()?;
 
         total_fees_wei = total_fees_wei
             .saturating_add((gas_used_tx as u128).saturating_mul(effective_gas_price));
@@ -624,9 +747,10 @@ pub fn normalize_block(
             .unwrap_or_default()
             .into_iter()
             .map(|a| AuthorizationItem {
-                chain_id: parse_hex_u64(&a.chain_id),
+                // Anyone can sign an authorization with any number, which only makes it invalid.
+                chain_id: quantity_u64(&a.chain_id).unwrap_or(u64::MAX),
                 address: a.address,
-                nonce: parse_hex_u64(&a.nonce),
+                nonce: quantity_u64(&a.nonce).unwrap_or(u64::MAX),
             })
             .collect();
 
@@ -674,7 +798,7 @@ pub fn normalize_block(
             effective_gas_price,
             max_fee_per_gas: max_fee,
             max_priority_fee_per_gas: max_prio,
-            nonce: parse_hex_u64(&rtx.nonce),
+            nonce: quantity_u64(&rtx.nonce)?,
             input,
             method_selector,
             method_name,

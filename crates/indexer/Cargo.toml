@@ -19,5 +19,6 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 axum.workspace = true
 parking_lot.workspace = true

@@ -335,9 +335,9 @@ pub fn page_shell(
                             div { "Dual-licensed MIT / Apache-2.0 • Zero Ads • Zero Tracking" }
                             div class="mono xsmall" {
                                 "EL #" (format_u64_commas(stats.head_block))
-                                @if stats.beacon_connected {
-                                    " • CL Slot " (format_u64_commas(stats.beacon_head_slot))
-                                    " • Finalized Epoch " (stats.beacon_finalized_epoch)
+                                @if let Some(beacon) = &stats.beacon {
+                                    " • CL Slot " (format_u64_commas(beacon.head_slot))
+                                    " • Finalized Epoch " (beacon.finalized_epoch)
                                 }
                             }
                         }

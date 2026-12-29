@@ -662,6 +662,7 @@ name = "ethrex-scan-indexer"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "ethrex-scan-client",
  "ethrex-scan-decoder",

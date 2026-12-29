@@ -87,6 +87,15 @@ async fn mined_tx(state: &ApiState, hash: H256) -> Result<Transaction, String> {
     }
 }
 
+/// Etherscan's `isError`, empty where the receipt does not say.
+fn error_flag(status: Option<bool>) -> &'static str {
+    match status {
+        Some(true) => "0",
+        Some(false) => "1",
+        None => "",
+    }
+}
+
 /// Etherscan's receipt status, empty for receipts from before Byzantium.
 fn receipt_status(status: Option<bool>) -> &'static str {
     match status {
@@ -116,6 +125,7 @@ async fn healthz(State(state): State<ApiState>) -> (StatusCode, Json<Value>) {
         "ok" => StatusCode::OK,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     };
+    let beacon = stats.as_ref().and_then(|s| s.beacon.as_ref());
     let body = json!({
         "status": status,
         "node_error": node_head.as_ref().err().map(|e| e.to_string()),
@@ -127,11 +137,8 @@ async fn healthz(State(state): State<ApiState>) -> (StatusCode, Json<Value>) {
         "indexed_blocks": stats.as_ref().map(|s| s.indexed_blocks),
         "storage": state.store.backend_name(),
         "execution_client": stats.as_ref().map(|s| s.ethrex_client_version.as_str()),
-        "consensus_client": stats
-            .as_ref()
-            .filter(|s| s.beacon_connected)
-            .map(|s| s.ethlambda_client_version.as_str()),
-        "beacon_head_slot": stats.as_ref().filter(|s| s.beacon_connected).map(|s| s.beacon_head_slot),
+        "consensus_client": beacon.map(|b| b.client_version.as_str()),
+        "beacon_head_slot": beacon.map(|b| b.head_slot),
     });
     (code, Json(body))
 }
@@ -448,7 +455,7 @@ async fn etherscan_compat_get(
                                 "value": t.value_wei.to_string(),
                                 "gas": t.gas_limit.to_string(),
                                 "gasPrice": t.effective_gas_price.to_string(),
-                                "isError": if t.failed() { "1" } else { "0" },
+                                "isError": error_flag(t.status),
                                 "txreceipt_status": receipt_status(t.status),
                                 "input": format!("0x{}", hex::encode(&t.input)),
                                 "contractAddress": t.created_contract.map(|a| a.to_hex_lower()).unwrap_or_default(),
@@ -598,7 +605,7 @@ async fn etherscan_compat_get(
             };
             match mined_tx(&state, h).await {
                 Ok(tx) => ok_resp(json!({
-                    "isError": if tx.failed() { "1" } else { "0" },
+                    "isError": error_flag(tx.status),
                     "errDescription": if tx.failed() { "Reverted" } else { "" },
                 })),
                 Err(err) => err_resp(&err),

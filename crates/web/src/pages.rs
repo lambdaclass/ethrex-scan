@@ -104,8 +104,8 @@ pub fn home_page(stats: &ChainStats, blocks: &[Block], txs: &[Transaction]) -> H
                 div class="bento-cell" {
                     div class="bento-top" {
                         span class="stat-label" { "Finalized Block" }
-                        @if stats.beacon_connected {
-                            a href="/beacon" class="pill" { "Epoch " (format_u64_commas(stats.beacon_head_epoch)) }
+                        @if let Some(beacon) = &stats.beacon {
+                            a href="/beacon" class="pill" { "Epoch " (format_u64_commas(beacon.head_epoch)) }
                         }
                     }
                     div class="bento-big" {
@@ -120,8 +120,8 @@ pub fn home_page(stats: &ChainStats, blocks: &[Block], txs: &[Transaction]) -> H
                         @if let Some(number) = stats.safe_block {
                             span { "Safe #" (format_u64_commas(number)) }
                         }
-                        @if stats.beacon_connected {
-                            span { "Slot " (format_u64_commas(stats.beacon_head_slot)) }
+                        @if let Some(beacon) = &stats.beacon {
+                            span { "Slot " (format_u64_commas(beacon.head_slot)) }
                         }
                     }
                 }
@@ -140,8 +140,8 @@ pub fn home_page(stats: &ChainStats, blocks: &[Block], txs: &[Transaction]) -> H
                 div class="card" {
                     div class="card-header" {
                         span { "Latest Blocks" }
-                        @if stats.beacon_connected {
-                            a href="/beacon" class="xsmall muted" { "Slot #" (format_u64_commas(stats.beacon_head_slot)) }
+                        @if let Some(beacon) = &stats.beacon {
+                            a href="/beacon" class="xsmall muted" { "Slot #" (format_u64_commas(beacon.head_slot)) }
                         }
                     }
                     div {
@@ -363,21 +363,23 @@ pub fn block_detail_page(
                         div class="kv-row" {
                             div class="kv-label" { (help_q("Consensus client serving Beacon Chain data")) "Consensus Client:" }
                             div class="kv-val" {
-                                strong { (stats.ethlambda_client_version) }
-                                " "
-                                @if stats.beacon_connected {
+                                @if let Some(beacon) = &stats.beacon {
+                                    strong { (beacon.client_version) }
+                                    " "
                                     span class="pill pill-success" { "Connected" }
                                 } @else {
-                                    span class="pill" { "Standby (configure ETHLAMBDA_BEACON_URL)" }
+                                    span class="pill" { "Not connected (set --ethlambda-beacon)" }
                                 }
                             }
                         }
+                        @if let Some(beacon) = &stats.beacon {
                         div class="kv-row" {
                             div class="kv-label" { (help_q("Latest finalized epoch verified by ethlambda")) "Finalized / Justified Epoch:" }
                             div class="kv-val" {
-                                "Finalized Epoch " strong { (stats.beacon_finalized_epoch) }
-                                " • Justified Epoch " strong { (stats.beacon_justified_epoch) }
+                                "Finalized Epoch " strong { (beacon.finalized_epoch) }
+                                " • Justified Epoch " strong { (beacon.justified_epoch) }
                             }
+                        }
                         }
                         @if let Some(c) = consensus {
                             div class="kv-sep" {}
@@ -1942,31 +1944,31 @@ pub fn beacon_page(stats: &ChainStats, head: Option<&ConsensusBlockInfo>) -> Htm
         div class="container" {
             div class="page-header" {
                 h1 class="page-title" { "Beacon Chain Consensus (ethlambda)" }
-                @if stats.beacon_connected {
-                    span class="pill pill-success" { "Connected • " (stats.ethlambda_client_version) }
+                @if let Some(beacon) = &stats.beacon {
+                    span class="pill pill-success" { "Connected • " (beacon.client_version) }
                 } @else {
                     span class="pill" { "Waiting for ethlambda on :5052" }
                 }
             }
-            @if stats.beacon_connected {
+            @if let Some(beacon) = &stats.beacon {
             div class="summary-grid-3" {
                 div class="card card-body" {
                     div class="stat-label" { "Current Slot / Epoch" }
                     div class="stat-value" {
-                        "Slot " (format_u64_commas(stats.beacon_head_slot))
-                        " (Epoch " (format_u64_commas(stats.beacon_head_epoch)) ")"
+                        "Slot " (format_u64_commas(beacon.head_slot))
+                        " (Epoch " (format_u64_commas(beacon.head_epoch)) ")"
                     }
                 }
                 div class="card card-body" {
                     div class="stat-label" { "Finalized / Justified Epoch" }
                     div class="stat-value" {
-                        "Finalized: " (format_u64_commas(stats.beacon_finalized_epoch))
-                        " • Justified: " (format_u64_commas(stats.beacon_justified_epoch))
+                        "Finalized: " (format_u64_commas(beacon.finalized_epoch))
+                        " • Justified: " (format_u64_commas(beacon.justified_epoch))
                     }
                 }
                 div class="card card-body" {
                     div class="stat-label" { "Sync Distance" }
-                    div class="stat-value" { (format_u64_commas(stats.beacon_sync_distance)) " slots" }
+                    div class="stat-value" { (format_u64_commas(beacon.sync_distance)) " slots" }
                 }
             }
             } @else {
@@ -1981,7 +1983,7 @@ pub fn beacon_page(stats: &ChainStats, head: Option<&ConsensusBlockInfo>) -> Htm
                     }
                     div class="kv-row" {
                         div class="kv-label" { "Consensus Layer (CL):" }
-                        div class="kv-val" { strong { (if stats.beacon_connected { stats.ethlambda_client_version.as_str() } else { "Not connected" }) } }
+                        div class="kv-val" { strong { (stats.beacon.as_ref().map_or("Not connected", |b| b.client_version.as_str())) } }
                     }
                     @if let Some(h) = head {
                         div class="kv-sep" {}

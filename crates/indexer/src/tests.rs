@@ -2,7 +2,9 @@
 
 use super::*;
 use axum::{Json, Router, extract::State, routing::post};
+use ethrex_scan_primitives::{ContractInfo, TokenHolder, TokenTransfer};
 use ethrex_scan_storage::memory::MemoryStore;
+use ethrex_scan_storage::{DurableTail, PageResult, StatsUpdate};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 
@@ -12,6 +14,8 @@ struct Node {
     blocks: Vec<Value>,
     /// Heights whose receipts the node refuses to return.
     no_receipts: Vec<usize>,
+    /// Heights whose blocks the node does not find, though its head is higher.
+    no_headers: Vec<usize>,
     /// Replaces the receipts of a height.
     receipts: Option<(usize, Value)>,
     /// Swaps the chain for this one when the block at the height is read.
@@ -85,7 +89,11 @@ async fn answer(State(node): State<Arc<Mutex<Node>>>, Json(req): Json<Value>) ->
             if let Some((_, new)) = node.reorg_when_read.take_if(|(at, _)| *at == number) {
                 node.blocks = new;
             }
-            node.blocks.get(number).cloned().unwrap_or(Value::Null)
+            if node.no_headers.contains(&number) {
+                Value::Null
+            } else {
+                node.blocks.get(number).cloned().unwrap_or(Value::Null)
+            }
         }
         "eth_getBlockReceipts" if node.no_receipts.contains(&number) => Value::Null,
         "eth_getBlockReceipts" => match &node.receipts {
@@ -99,7 +107,7 @@ async fn answer(State(node): State<Arc<Mutex<Node>>>, Json(req): Json<Value>) ->
 
 struct Setup {
     node: Arc<Mutex<Node>>,
-    store: Arc<MemoryStore>,
+    store: Arc<Disk>,
     indexer: Indexer,
     indexed: IndexedChain,
 }
@@ -116,23 +124,33 @@ impl Setup {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let store = Arc::new(MemoryStore::new());
-        let indexer = Indexer::new(
-            Arc::new(EthrexClient::from_url_or_ipc(&url)),
-            None,
-            store.clone(),
-            broadcast::channel(16).0,
-            IndexerConfig {
-                initial_backfill_blocks: backfill,
-                ..Default::default()
-            },
-        );
+        let store = Arc::new(Disk::default());
+        let client = Arc::new(EthrexClient::from_url_or_ipc(&url));
+        let indexer = Self::indexer(client, store.clone(), backfill);
         Self {
             node,
             store,
             indexer,
             indexed: IndexedChain::default(),
         }
+    }
+
+    fn indexer(client: Arc<EthrexClient>, store: Arc<Disk>, backfill: u64) -> Indexer {
+        let config = IndexerConfig {
+            initial_backfill_blocks: backfill,
+            ..Default::default()
+        };
+        Indexer::new(client, None, store, broadcast::channel(16).0, config)
+    }
+
+    /// Forgets everything but the store.
+    fn restart(&mut self) {
+        self.indexed = IndexedChain::default();
+        self.indexer = Self::indexer(self.indexer.client.clone(), self.store.clone(), 1);
+    }
+
+    fn numbers(&self) -> Vec<u64> {
+        self.indexed.blocks.iter().map(|b| b.0).collect()
     }
 
     async fn advance(&mut self) -> Result<()> {
@@ -151,12 +169,136 @@ impl Setup {
         let stats = self.store.get_stats().await.unwrap();
         assert_eq!(stats.head_block as usize, blocks.len() - 1);
         assert_eq!(stats.indexed_txs as usize, transfers);
-        assert_eq!(stats.indexed_token_transfers as usize, transfers);
+        assert_eq!(stats.indexed_token_transfers, Some(transfers as u64));
         let token = format!("0x{:040x}", 7).parse().unwrap();
         let holders = self.store.list_token_holders(token, 10).await.unwrap();
         assert_eq!(holders[0].balance_raw, transfers as u128);
         let info = self.store.get_token_info(token).await.unwrap().unwrap();
         assert_eq!(info.transfers_count as usize, transfers);
+    }
+}
+
+/// A durable ledger that can fail halfway through a write or a rollback.
+#[derive(Default)]
+struct Disk {
+    memory: MemoryStore,
+    /// Stores the next block, but reports an error and does not count it as complete.
+    interrupt_insert: Mutex<bool>,
+    /// Reports an error without deleting anything.
+    interrupt_rollback: Mutex<bool>,
+    incomplete: Mutex<Option<u64>>,
+}
+
+#[async_trait::async_trait]
+impl ExplorerStore for Disk {
+    async fn insert_block_with_txs(&self, block: Block, txs: Vec<Transaction>) -> Result<()> {
+        let number = block.number;
+        self.memory.insert_block_with_txs(block, txs).await?;
+        if std::mem::take(&mut *self.interrupt_insert.lock()) {
+            *self.incomplete.lock() = Some(number);
+            bail!("disk full");
+        }
+        Ok(())
+    }
+    async fn rollback_from_block(&self, number: u64) -> Result<()> {
+        if std::mem::take(&mut *self.interrupt_rollback.lock()) {
+            bail!("connection lost");
+        }
+        self.incomplete.lock().take_if(|n| *n >= number);
+        self.memory.rollback_from_block(number).await
+    }
+    async fn durable_tail(&self, limit: usize) -> Result<DurableTail> {
+        let incomplete = *self.incomplete.lock();
+        let page = self.memory.list_blocks(1, limit).await?;
+        let complete = page
+            .items
+            .iter()
+            .rev()
+            .filter(|b| Some(b.number) != incomplete);
+        Ok(DurableTail {
+            blocks: complete.map(|b| (b.number, b.hash)).collect(),
+            durable: true,
+            ledger: true,
+        })
+    }
+    async fn get_block_by_number(&self, number: u64) -> Result<Option<Block>> {
+        self.memory.get_block_by_number(number).await
+    }
+    async fn get_block_by_hash(&self, hash: H256) -> Result<Option<Block>> {
+        self.memory.get_block_by_hash(hash).await
+    }
+    async fn list_blocks(&self, page: usize, size: usize) -> Result<PageResult<Block>> {
+        self.memory.list_blocks(page, size).await
+    }
+    async fn get_tx(&self, hash: H256) -> Result<Option<Transaction>> {
+        self.memory.get_tx(hash).await
+    }
+    async fn list_txs(
+        &self,
+        block: Option<u64>,
+        address: Option<Address>,
+        page: usize,
+        size: usize,
+    ) -> Result<PageResult<Transaction>> {
+        self.memory.list_txs(block, address, page, size).await
+    }
+    async fn list_token_transfers(
+        &self,
+        token: Option<Address>,
+        address: Option<Address>,
+        page: usize,
+        size: usize,
+    ) -> Result<PageResult<TokenTransfer>> {
+        self.memory
+            .list_token_transfers(token, address, page, size)
+            .await
+    }
+    async fn insert_internal_txs(&self, txs: Vec<InternalTx>) -> Result<()> {
+        self.memory.insert_internal_txs(txs).await
+    }
+    async fn list_internal_txs(
+        &self,
+        tx: Option<H256>,
+        address: Option<Address>,
+        page: usize,
+        size: usize,
+    ) -> Result<PageResult<InternalTx>> {
+        self.memory.list_internal_txs(tx, address, page, size).await
+    }
+    async fn list_token_holders(&self, token: Address, limit: usize) -> Result<Vec<TokenHolder>> {
+        self.memory.list_token_holders(token, limit).await
+    }
+    async fn list_logs(
+        &self,
+        address: Option<Address>,
+        topic0: Option<H256>,
+        limit: usize,
+    ) -> Result<Vec<LogEntry>> {
+        self.memory.list_logs(address, topic0, limit).await
+    }
+    async fn get_token_info(&self, address: Address) -> Result<Option<TokenInfo>> {
+        self.memory.get_token_info(address).await
+    }
+    async fn upsert_token_info(&self, info: TokenInfo) -> Result<()> {
+        self.memory.upsert_token_info(info).await
+    }
+    async fn list_tokens(&self, limit: usize) -> Result<Vec<TokenInfo>> {
+        self.memory.list_tokens(limit).await
+    }
+    async fn get_contract(&self, address: Address) -> Result<Option<ContractInfo>> {
+        self.memory.get_contract(address).await
+    }
+    async fn upsert_contract(&self, info: ContractInfo) -> Result<()> {
+        self.memory.upsert_contract(info).await
+    }
+    async fn list_verified_contracts(&self, limit: usize) -> Result<Vec<ContractInfo>> {
+        self.memory.list_verified_contracts(limit).await
+    }
+    async fn get_stats(&self) -> Result<ChainStats> {
+        self.memory.get_stats().await
+    }
+    async fn update_stats(&self, update: StatsUpdate) -> Result<()> {
+        self.memory.update_stats(update).await
     }
 }
 
@@ -244,4 +386,91 @@ async fn a_status_that_is_not_known_is_not_success() {
         .unwrap();
     assert_eq!(txs[0].status, None);
     assert_eq!(txs[1].status, Some(true));
+}
+
+#[tokio::test]
+async fn the_first_block_is_not_skipped_when_the_head_moves_on() {
+    let mut s = Setup::new(chain(5, NO_FORK), 3).await;
+    s.node.lock().no_receipts = vec![3];
+    assert!(s.advance().await.is_err());
+    s.node.lock().blocks = chain(9, NO_FORK);
+    assert!(s.advance().await.is_err());
+    s.node.lock().no_receipts.clear();
+    s.advance().await.unwrap();
+    assert_eq!(s.numbers(), (3..=9).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn a_missing_header_does_not_delete_anything() {
+    let mut s = Setup::new(chain(5, NO_FORK), 100).await;
+    s.advance().await.unwrap();
+    s.node.lock().no_headers = (0..=5).collect();
+    assert!(s.advance().await.is_err());
+    s.assert_follows_node().await;
+}
+
+#[tokio::test]
+async fn an_interrupted_write_does_not_mix_forks() {
+    let mut s = Setup::new(chain(4, NO_FORK), 100).await;
+    s.advance().await.unwrap();
+    s.node.lock().blocks = chain(5, NO_FORK);
+    *s.store.interrupt_insert.lock() = true;
+    assert!(s.advance().await.is_err());
+    // The parent stays the same, only the interrupted block is replaced.
+    s.node.lock().blocks = chain(5, 5);
+    s.advance().await.unwrap();
+    s.assert_follows_node().await;
+}
+
+#[tokio::test]
+async fn an_interrupted_rollback_is_finished_even_if_the_old_fork_returns() {
+    let mut s = Setup::new(chain(5, NO_FORK), 100).await;
+    s.advance().await.unwrap();
+    s.node.lock().blocks = chain(5, 3);
+    *s.store.interrupt_rollback.lock() = true;
+    assert!(s.advance().await.is_err());
+    assert_eq!(s.indexed.rollback_from, Some(3));
+    s.node.lock().blocks = chain(5, NO_FORK);
+    s.advance().await.unwrap();
+    assert_eq!(s.indexed.rollback_from, None);
+    s.assert_follows_node().await;
+}
+
+#[tokio::test]
+async fn a_restart_goes_on_from_the_common_ancestor() {
+    // The chain while the explorer was off: grown, forked, or gone back.
+    for new in [chain(9, NO_FORK), chain(7, 4), chain(2, NO_FORK)] {
+        let mut s = Setup::new(chain(5, NO_FORK), 100).await;
+        s.advance().await.unwrap();
+        s.node.lock().blocks = new;
+        s.restart();
+        s.advance().await.unwrap();
+        s.assert_follows_node().await;
+    }
+}
+
+#[tokio::test]
+async fn a_restart_removes_a_block_that_was_not_finished() {
+    let mut s = Setup::new(chain(4, NO_FORK), 100).await;
+    s.advance().await.unwrap();
+    s.node.lock().blocks = chain(5, NO_FORK);
+    *s.store.interrupt_insert.lock() = true;
+    assert!(s.advance().await.is_err());
+    s.node.lock().blocks = chain(5, 5);
+    s.restart();
+    s.advance().await.unwrap();
+    s.assert_follows_node().await;
+}
+
+#[tokio::test]
+async fn stored_blocks_of_another_chain_are_not_deleted() {
+    let mut s = Setup::new(chain(5, NO_FORK), 100).await;
+    s.advance().await.unwrap();
+    s.node.lock().blocks = chain(5, 0);
+    s.restart();
+    for _ in 0..2 {
+        let err = s.advance().await.unwrap_err();
+        assert!(format!("{err:#}").contains("use an empty database"));
+    }
+    assert_eq!(s.store.get_stats().await.unwrap().indexed_blocks, 6);
 }

@@ -1,7 +1,7 @@
 use crate::clickhouse::ClickHouseStore;
 use crate::memory::MemoryStore;
 use crate::postgres::PostgresStore;
-use crate::{ExplorerStore, PageResult, StatsUpdate};
+use crate::{DurableTail, ExplorerStore, PageResult, StatsUpdate};
 use anyhow::Result;
 use async_trait::async_trait;
 use ethrex_scan_primitives::{
@@ -78,45 +78,59 @@ impl ExplorerStore for HybridStore {
         self.hot.rollback_from_block(block_number).await
     }
 
+    async fn durable_tail(&self, limit: usize) -> Result<DurableTail> {
+        let ledger = match &self.clickhouse {
+            Some(ch) => Some(ch.newest_blocks(limit).await?),
+            None => None,
+        };
+        let recorded = match &self.postgres {
+            Some(pg) => pg.newest_blocks(limit).await?,
+            None => Vec::new(),
+        };
+        let has_ledger = ledger.is_some();
+        let blocks = match ledger {
+            // PostgreSQL is written last, so a block it does not have is not complete. When it
+            // has none at all, it was added to an existing ledger.
+            Some(mut blocks) if !recorded.is_empty() => {
+                blocks.retain(|block| recorded.contains(block));
+                blocks
+            }
+            Some(blocks) => blocks,
+            None => recorded,
+        };
+        Ok(DurableTail {
+            blocks,
+            durable: has_ledger || self.postgres.is_some(),
+            ledger: has_ledger,
+        })
+    }
+
     async fn get_block_by_number(&self, number: u64) -> Result<Option<Block>> {
-        if let Some(b) = self.hot.get_block_by_number(number).await? {
-            return Ok(Some(b));
-        }
-        if let Some(ch) = &self.clickhouse {
-            return ch.get_block_by_number(number).await;
-        }
-        Ok(None)
+        self.hot.get_block_by_number(number).await
     }
 
     async fn get_block_by_hash(&self, hash: H256) -> Result<Option<Block>> {
-        if let Some(b) = self.hot.get_block_by_hash(hash).await? {
-            return Ok(Some(b));
-        }
-        if let Some(ch) = &self.clickhouse {
-            return ch.get_block_by_hash(hash).await;
-        }
-        Ok(None)
+        self.hot.get_block_by_hash(hash).await
     }
 
+    // Lists come from the ledger if there is one, because memory only has the blocks of this run.
+    // Rows that memory also has are replaced by the complete record.
+
     async fn list_blocks(&self, page: usize, page_size: usize) -> Result<PageResult<Block>> {
-        let hot = self.hot.list_blocks(page, page_size).await?;
-        if !hot.items.is_empty() {
-            return Ok(hot);
+        let Some(ch) = &self.clickhouse else {
+            return self.hot.list_blocks(page, page_size).await;
+        };
+        let mut result = ch.query_blocks(page, page_size).await?;
+        for item in &mut result.items {
+            if let Some(full) = self.hot.get_block_by_hash(item.hash).await? {
+                *item = full;
+            }
         }
-        if let Some(ch) = &self.clickhouse {
-            return ch.list_blocks(page, page_size).await;
-        }
-        Ok(hot)
+        Ok(result)
     }
 
     async fn get_tx(&self, hash: H256) -> Result<Option<Transaction>> {
-        if let Some(t) = self.hot.get_tx(hash).await? {
-            return Ok(Some(t));
-        }
-        if let Some(ch) = &self.clickhouse {
-            return ch.get_tx(hash).await;
-        }
-        Ok(None)
+        self.hot.get_tx(hash).await
     }
 
     async fn list_txs(
@@ -126,19 +140,21 @@ impl ExplorerStore for HybridStore {
         page: usize,
         page_size: usize,
     ) -> Result<PageResult<Transaction>> {
-        let hot = self
-            .hot
-            .list_txs(block_filter, address_filter, page, page_size)
-            .await?;
-        if !hot.items.is_empty() {
-            return Ok(hot);
-        }
-        if let Some(ch) = &self.clickhouse {
-            return ch
+        let Some(ch) = &self.clickhouse else {
+            return self
+                .hot
                 .list_txs(block_filter, address_filter, page, page_size)
                 .await;
+        };
+        let mut result = ch
+            .query_txs(block_filter, address_filter, page, page_size)
+            .await?;
+        for item in &mut result.items {
+            if let Some(full) = self.hot.get_tx(item.hash).await? {
+                *item = full;
+            }
         }
-        Ok(hot)
+        Ok(result)
     }
 
     async fn list_token_transfers(
@@ -148,28 +164,22 @@ impl ExplorerStore for HybridStore {
         page: usize,
         page_size: usize,
     ) -> Result<PageResult<TokenTransfer>> {
-        let hot = self
-            .hot
-            .list_token_transfers(token_filter, address_filter, page, page_size)
-            .await?;
-        if !hot.items.is_empty() {
-            return Ok(hot);
+        match &self.clickhouse {
+            Some(ch) => {
+                ch.query_token_transfers(token_filter, address_filter, page, page_size)
+                    .await
+            }
+            None => {
+                self.hot
+                    .list_token_transfers(token_filter, address_filter, page, page_size)
+                    .await
+            }
         }
-        if let Some(ch) = &self.clickhouse
-            && let Ok(res) = ch
-                .query_token_transfers(token_filter, address_filter, page, page_size)
-                .await
-        {
-            return Ok(res);
-        }
-        Ok(hot)
     }
 
     async fn insert_internal_txs(&self, txs: Vec<InternalTx>) -> Result<()> {
-        if let Some(ch) = &self.clickhouse
-            && let Err(e) = ch.write_internal_traces(&txs).await
-        {
-            warn!("ClickHouse internal_traces write warning: {e}");
+        if let Some(ch) = &self.clickhouse {
+            ch.write_internal_traces(&txs).await?;
         }
         self.hot.insert_internal_txs(txs).await
     }
@@ -181,34 +191,24 @@ impl ExplorerStore for HybridStore {
         page: usize,
         page_size: usize,
     ) -> Result<PageResult<InternalTx>> {
-        let hot = self
-            .hot
-            .list_internal_txs(tx_filter, address_filter, page, page_size)
-            .await?;
-        if !hot.items.is_empty() {
-            return Ok(hot);
+        match &self.clickhouse {
+            Some(ch) => {
+                ch.query_internal_txs(tx_filter, address_filter, page, page_size)
+                    .await
+            }
+            None => {
+                self.hot
+                    .list_internal_txs(tx_filter, address_filter, page, page_size)
+                    .await
+            }
         }
-        if let Some(ch) = &self.clickhouse
-            && let Ok(res) = ch
-                .query_internal_txs(tx_filter, address_filter, page, page_size)
-                .await
-        {
-            return Ok(res);
-        }
-        Ok(hot)
     }
 
     async fn list_token_holders(&self, token: Address, limit: usize) -> Result<Vec<TokenHolder>> {
-        let hot = self.hot.list_token_holders(token, limit).await?;
-        if !hot.is_empty() {
-            return Ok(hot);
+        match &self.clickhouse {
+            Some(ch) => ch.query_token_holders(token, limit).await,
+            None => self.hot.list_token_holders(token, limit).await,
         }
-        if let Some(ch) = &self.clickhouse
-            && let Ok(holders) = ch.query_token_holders(token, limit).await
-        {
-            return Ok(holders);
-        }
-        Ok(hot)
     }
 
     async fn list_logs(
@@ -217,19 +217,14 @@ impl ExplorerStore for HybridStore {
         topic0_filter: Option<H256>,
         limit: usize,
     ) -> Result<Vec<LogEntry>> {
-        let hot = self
-            .hot
-            .list_logs(address_filter, topic0_filter, limit)
-            .await?;
-        if !hot.is_empty() {
-            return Ok(hot);
+        match &self.clickhouse {
+            Some(ch) => ch.query_logs(address_filter, topic0_filter, limit).await,
+            None => {
+                self.hot
+                    .list_logs(address_filter, topic0_filter, limit)
+                    .await
+            }
         }
-        if let Some(ch) = &self.clickhouse
-            && let Ok(logs) = ch.query_logs(address_filter, topic0_filter, limit).await
-        {
-            return Ok(logs);
-        }
-        Ok(hot)
     }
 
     async fn get_token_info(&self, address: Address) -> Result<Option<TokenInfo>> {
@@ -315,11 +310,17 @@ impl ExplorerStore for HybridStore {
 
     async fn get_stats(&self) -> Result<ChainStats> {
         let mut stats = self.hot.get_stats().await?;
-        if let Some(ch) = &self.clickhouse
-            && let Ok(daily) = ch.list_daily_stats(14).await
-            && !daily.is_empty()
-        {
-            stats.daily_tx_history = daily;
+        if let Some(ch) = &self.clickhouse {
+            match ch.summary().await {
+                Ok(ledger) => {
+                    stats.daily_tx_history = ledger.daily;
+                    stats.indexed_blocks = ledger.blocks;
+                    stats.indexed_txs = ledger.txs;
+                }
+                Err(err) => warn!("ClickHouse totals are not available: {err:#}"),
+            }
+            // Counting the transfers of a whole ledger takes too long.
+            stats.indexed_token_transfers = None;
             return Ok(stats);
         }
         if let Some(pg) = &self.postgres

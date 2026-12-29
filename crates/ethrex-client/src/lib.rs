@@ -1,5 +1,5 @@
 pub mod beacon;
-pub use beacon::{BeaconError, BeaconStatus, ConsensusBlockInfo, EthlambdaClient};
+pub use beacon::{BeaconError, ConsensusBlockInfo, EthlambdaClient};
 
 use ethrex_scan_primitives::{Address, CallTrace, H256, parse_hex_u64, parse_hex_u128};
 use parking_lot::Mutex;
@@ -82,15 +82,16 @@ impl<T> JsonRpcResponse<T> {
     /// The result of the request with this `id`, `None` for `null`.
     fn into_result(self, id: u64) -> Result<Option<T>, RpcError> {
         // A node that could not read the request answers with an error and a null ID.
+        let answers_this = self.id == Some(id) || (self.id.is_none() && self.error.is_some());
+        if !answers_this {
+            return Err(RpcError::WrongId);
+        }
         if let Some(err) = self.error {
             return Err(RpcError::Rpc {
                 code: err.code,
                 message: err.message,
                 data: err.data,
             });
-        }
-        if self.id != Some(id) {
-            return Err(RpcError::WrongId);
         }
         self.result.ok_or(RpcError::MissingResult)
     }
@@ -266,6 +267,18 @@ impl From<RawCallTrace> for CallTrace {
     }
 }
 
+/// Parses a hex quantity. Values that decide what is indexed must not turn into 0 when they
+/// are malformed.
+pub fn quantity(hex: &str) -> Result<u128, RpcError> {
+    hex.strip_prefix("0x")
+        .and_then(|digits| u128::from_str_radix(digits, 16).ok())
+        .ok_or_else(|| RpcError::InvalidQuantity(hex.to_string()))
+}
+
+pub fn quantity_u64(hex: &str) -> Result<u64, RpcError> {
+    u64::try_from(quantity(hex)?).map_err(|_| RpcError::InvalidQuantity(hex.to_string()))
+}
+
 pub fn decode_hex_bytes(s: &str) -> Vec<u8> {
     let stripped = s
         .strip_prefix("0x")
@@ -410,12 +423,12 @@ impl EthrexClient {
 
     pub async fn chain_id(&self) -> Result<u64, RpcError> {
         let hex: String = self.call("eth_chainId", json!([])).await?;
-        Ok(parse_hex_u64(&hex))
+        quantity_u64(&hex)
     }
 
     pub async fn block_number(&self) -> Result<u64, RpcError> {
         let hex: String = self.call("eth_blockNumber", json!([])).await?;
-        Ok(parse_hex_u64(&hex))
+        quantity_u64(&hex)
     }
 
     pub async fn gas_price(&self) -> Result<u128, RpcError> {
@@ -437,7 +450,7 @@ impl EthrexClient {
     pub async fn oldest_receipts(&self) -> Option<u64> {
         let capabilities = self.call_raw("eth_capabilities", json!([])).await.ok()?;
         let oldest = capabilities.pointer("/receipts/oldestBlock")?.as_str()?;
-        Some(parse_hex_u64(oldest))
+        quantity_u64(oldest).ok()
     }
 
     /// The hash of the canonical block at `number`.
@@ -475,7 +488,7 @@ impl EthrexClient {
         let header: Option<Header> = self
             .call_nullable("eth_getBlockByNumber", json!([tag, false]))
             .await?;
-        Ok(header.map(|h| parse_hex_u64(&h.number)))
+        header.map(|h| quantity_u64(&h.number)).transpose()
     }
 
     pub async fn get_block_by_hash(&self, hash: H256) -> Result<Option<RpcBlock>, RpcError> {
@@ -513,8 +526,7 @@ impl EthrexClient {
             .call("eth_getBalance", json!([address.to_hex_lower(), "latest"]))
             .await?;
         // Development networks can have balances that do not fit.
-        u128::from_str_radix(hex.trim_start_matches("0x"), 16)
-            .map_err(|_| RpcError::InvalidQuantity(hex))
+        quantity(&hex)
     }
 
     pub async fn get_code(&self, address: Address) -> Result<Vec<u8>, RpcError> {
@@ -693,6 +705,14 @@ mod tests {
             parse(r#"{"id":2,"result":"a"}"#),
             Err(RpcError::WrongId)
         ));
+        assert!(matches!(
+            parse(r#"{"id":2,"error":{"code":1,"message":"m"}}"#),
+            Err(RpcError::WrongId)
+        ));
+        assert!(matches!(
+            parse(r#"{"id":null,"error":{"code":-32700,"message":"parse error"}}"#),
+            Err(RpcError::Rpc { code: -32700, .. })
+        ));
         let swapped = r#"[{"id":1,"result":null},{"id":0,"result":"a"}]"#;
         assert_eq!(
             parse_batch(swapped, 2).unwrap(),
@@ -765,5 +785,13 @@ mod tests {
         let requests = server.await.unwrap();
         let sent = requests.iter().filter(|r| r.contains("sendRaw")).count();
         assert_eq!(sent, 1);
+    }
+
+    #[test]
+    fn a_malformed_quantity_is_not_zero() {
+        assert_eq!(quantity_u64("0x10").unwrap(), 16);
+        for bad in ["", "0x", "10", "0xzz", "0x10000000000000000"] {
+            assert!(quantity_u64(bad).is_err(), "{bad}");
+        }
     }
 }
