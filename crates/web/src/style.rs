@@ -1131,6 +1131,21 @@ table.data-table tr:hover td { background: var(--bg-hover); }
 
 pub const INLINE_JS: &str = r##"
 (function(){
+  // Escapes every string in a value from the API. Names, symbols and revert reasons come from
+  // contracts, so anyone can put markup into them.
+  function escapeHtml(value) {
+    if (typeof value === 'string') {
+      return value.replace(/[&<>"']/g, function(c) { return '&#' + c.charCodeAt(0) + ';'; });
+    }
+    if (Array.isArray(value)) return value.map(escapeHtml);
+    if (value && typeof value === 'object') {
+      var out = {};
+      Object.keys(value).forEach(function(key) { out[key] = escapeHtml(value[key]); });
+      return out;
+    }
+    return value;
+  }
+
   window.toggleTheme = function() {
     var cur = document.documentElement.getAttribute('data-theme') || 'light';
     var next = cur === 'dark' ? 'light' : 'dark';
@@ -1173,18 +1188,19 @@ pub const INLINE_JS: &str = r##"
     var pop = document.getElementById('tx-preview-popover');
     if (!pop) return;
     var rect = btn.getBoundingClientRect();
+    var data = escapeHtml(Object.assign({}, btn.dataset));
     pop.innerHTML =
       '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">' +
         '<strong>Transaction Preview</strong>' +
         '<button type="button" class="copy-btn" onclick="closeTxPreview()">✕</button>' +
       '</div>' +
-      '<div class="popover-row"><span class="muted">Status:</span><strong>' + btn.dataset.status + '</strong></div>' +
-      '<div class="popover-row"><span class="muted">Method:</span><span class="pill">' + btn.dataset.method + '</span></div>' +
-      '<div class="popover-row"><span class="muted">Transaction Fee:</span><span class="num">' + btn.dataset.fee + ' ETH</span></div>' +
-      '<div class="popover-row"><span class="muted">Gas Info:</span><span class="num">' + btn.dataset.gas + '</span></div>' +
-      '<div class="popover-row"><span class="muted">Nonce:</span><span class="num">' + btn.dataset.nonce + ' (Pos ' + btn.dataset.pos + ')</span></div>' +
-      (btn.dataset.action ? '<div style="margin-top:8px;padding-top:6px;border-top:1px solid var(--border-color);"><div class="muted xsmall">Action</div><div>' + btn.dataset.action + '</div></div>' : '') +
-      '<div style="margin-top:10px;"><a href="/tx/' + btn.dataset.hash + '">See full details →</a></div>';
+      '<div class="popover-row"><span class="muted">Status:</span><strong>' + data.status + '</strong></div>' +
+      '<div class="popover-row"><span class="muted">Method:</span><span class="pill">' + data.method + '</span></div>' +
+      '<div class="popover-row"><span class="muted">Transaction Fee:</span><span class="num">' + data.fee + ' ETH</span></div>' +
+      '<div class="popover-row"><span class="muted">Gas Info:</span><span class="num">' + data.gas + '</span></div>' +
+      '<div class="popover-row"><span class="muted">Nonce:</span><span class="num">' + data.nonce + ' (Pos ' + data.pos + ')</span></div>' +
+      (data.action ? '<div style="margin-top:8px;padding-top:6px;border-top:1px solid var(--border-color);"><div class="muted xsmall">Action</div><div>' + data.action + '</div></div>' : '') +
+      '<div style="margin-top:10px;"><a href="/tx/' + data.hash + '">See full details →</a></div>';
     pop.style.left = Math.min(rect.right + 8, window.innerWidth - 365) + 'px';
     pop.style.top = Math.min(rect.top, window.innerHeight - 250) + 'px';
     pop.classList.add('open');
@@ -1322,7 +1338,7 @@ pub const INLINE_JS: &str = r##"
       }
       out.textContent = 'Waiting for wallet signature...';
       var txHash = await window.ethereum.request({ method: 'eth_sendTransaction', params: [txParams] });
-      out.innerHTML = 'Broadcasted: <a href="/tx/' + txHash + '">' + txHash + '</a>';
+      out.innerHTML = 'Broadcasted: <a href="/tx/' + escapeHtml(txHash) + '">' + escapeHtml(txHash) + '</a>';
     } catch(err) {
       out.textContent = 'Wallet error: ' + (err.message || err);
     }
@@ -1345,7 +1361,7 @@ pub const INLINE_JS: &str = r##"
           block_tag: form.block_tag.value
         })
       });
-      var d = await res.json();
+      var d = escapeHtml(await res.json());
       if (lat) lat.textContent = d.elapsed_ms + ' ms';
       var badge = d.ok
         ? '<span class="pill pill-success">✓ Success</span>'
@@ -1363,7 +1379,7 @@ pub const INLINE_JS: &str = r##"
       }
       if (out) out.innerHTML = html;
     } catch(err) {
-      if (out) out.innerHTML = '<div class="warning-banner">Simulation request failed: ' + err + '</div>';
+      if (out) out.innerHTML = '<div class="warning-banner">Simulation request failed: ' + escapeHtml(String(err)) + '</div>';
     }
     return false;
   };
@@ -1387,16 +1403,16 @@ pub const INLINE_JS: &str = r##"
         headers: { 'content-type': 'application/x-www-form-urlencoded' },
         body: body.toString()
       });
-      var d = await res.json();
+      var d = escapeHtml(await res.json());
       if (d.status === '1') {
-        var addr = form.contractaddress.value.trim();
+        var addr = escapeHtml(form.contractaddress.value.trim());
         out.innerHTML = '<div class="action-banner"><strong>✓ Verified!</strong> GUID: <code>' + d.result +
           '</code> — <a href="/address/' + addr + '?tab=code">View Verified Contract →</a></div>';
       } else {
         out.innerHTML = '<div class="warning-banner">Verification failed: ' + d.result + '</div>';
       }
     } catch(err) {
-      out.innerHTML = '<div class="warning-banner">Request error: ' + err + '</div>';
+      out.innerHTML = '<div class="warning-banner">Request error: ' + escapeHtml(String(err)) + '</div>';
     }
     return false;
   };
@@ -1411,14 +1427,14 @@ pub const INLINE_JS: &str = r##"
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ raw_tx: form.raw_tx.value.trim() })
       });
-      var d = await res.json();
+      var d = escapeHtml(await res.json());
       if (d.ok) {
         out.innerHTML = '<div class="action-banner"><strong>✓ Broadcasted!</strong> Tx Hash: <a class="mono" href="/tx/' + d.tx_hash + '">' + d.tx_hash + '</a></div>';
       } else {
         out.innerHTML = '<div class="warning-banner">Broadcast failed: ' + d.error + '</div>';
       }
     } catch(err) {
-      out.innerHTML = '<div class="warning-banner">Network error: ' + err + '</div>';
+      out.innerHTML = '<div class="warning-banner">Network error: ' + escapeHtml(String(err)) + '</div>';
     }
     return false;
   };
@@ -1436,7 +1452,7 @@ pub const INLINE_JS: &str = r##"
           bytecode: form.bytecode ? form.bytecode.value.trim() : ''
         })
       });
-      var d = await res.json();
+      var d = escapeHtml(await res.json());
       if (!d.ok) {
         out.innerHTML = '<div class="warning-banner">' + d.error + '</div>';
         return false;
@@ -1452,7 +1468,7 @@ pub const INLINE_JS: &str = r##"
         '</div>' +
         '<div class="code-box" style="max-height:520px;">' + lines + '</div>';
     } catch(err) {
-      out.innerHTML = '<div class="warning-banner">Request error: ' + err + '</div>';
+      out.innerHTML = '<div class="warning-banner">Request error: ' + escapeHtml(String(err)) + '</div>';
     }
     return false;
   };
@@ -1465,7 +1481,7 @@ pub const INLINE_JS: &str = r##"
     if (out) out.innerHTML = '<p class="muted small">Scanning Approval logs and verifying live on-chain allowances via ethrex...</p>';
     try {
       var res = await fetch('/api/v1/approvals/' + encodeURIComponent(addr));
-      var d = await res.json();
+      var d = escapeHtml(await res.json());
       if (!d.ok) {
         out.innerHTML = '<div class="warning-banner">' + d.error + '</div>';
         return false;
@@ -1492,7 +1508,7 @@ pub const INLINE_JS: &str = r##"
         '<div class="table-wrap"><table class="data-table"><thead><tr><th>Token</th><th>Approved Spender</th><th>Allowance</th><th>Updated Block</th><th>Action</th></tr></thead><tbody>' +
         rows + '</tbody></table></div></div>';
     } catch(err) {
-      out.innerHTML = '<div class="warning-banner">Scan failed: ' + err + '</div>';
+      out.innerHTML = '<div class="warning-banner">Scan failed: ' + escapeHtml(String(err)) + '</div>';
     }
     return false;
   };

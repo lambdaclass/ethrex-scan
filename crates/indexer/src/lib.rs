@@ -129,9 +129,8 @@ impl Indexer {
             }
             let latest_txs = txs.iter().take(6).cloned().collect();
             if let Err(err) = self.store.insert_block_with_txs(block.clone(), txs).await {
-                // Some of the block may be stored. By the next pass the node can have another
-                // block at this height, so what is there has to go first.
-                indexed.rollback_from = Some(number);
+                // Some or all of the block may be stored, and only the ledger can say.
+                indexed.restored = false;
                 return Err(err).with_context(|| format!("storing block {number}"));
             }
             indexed.push(number, block.hash);
@@ -164,14 +163,16 @@ impl Indexer {
         start
     }
 
-    /// Picks up what an earlier run has stored. Deletes nothing: what has to go is only known
-    /// once the blocks are compared with the node.
+    /// Reads from the ledger what is stored, after a start and after a write that may or may not
+    /// have succeeded. Deletes nothing: what has to go is only known once the blocks are compared
+    /// with the node.
     async fn restore(&self, indexed: &mut IndexedChain) -> Result<()> {
         let tail = self
             .store
             .ledger_tail(IndexedChain::DEPTH)
             .await
             .context("reading the stored blocks")?;
+        indexed.fresh = true;
         let Some(tail) = tail else {
             indexed.restored = true;
             return Ok(());
@@ -215,6 +216,11 @@ impl Indexer {
             if comparable < blocks.len() && !diverged && !started_over {
                 bail!("the node is at block {head}, behind the index at {tip}. Waiting for it");
             }
+            // A backfill may have added older blocks since the ledger was read.
+            if kept == 0 && indexed.durable && !indexed.fresh {
+                self.restore(indexed).await?;
+                return Box::pin(self.take_back_reorged_blocks(indexed, head)).await;
+            }
             // More likely another chain than such a deep reorg.
             ensure!(
                 kept > 0 || !indexed.durable,
@@ -228,17 +234,18 @@ impl Indexer {
             }
         }
 
-        // Stays set until the rollback succeeds. An interrupted one has to be repeated, even if
-        // the old fork is canonical again by then.
-        let Some(from) = indexed.rollback_from else {
-            return Ok(());
-        };
-        indexed.blocks.retain(|(number, _)| *number < from);
-        self.store
-            .rollback_from_block(from)
-            .await
-            .with_context(|| format!("rolling back from block {from}"))?;
-        indexed.rollback_from = None;
+        if let Some(from) = indexed.rollback_from {
+            indexed.blocks.retain(|(number, _)| *number < from);
+            // After an error, some of it may be gone.
+            indexed.restored = false;
+            self.store
+                .rollback_from_block(from)
+                .await
+                .with_context(|| format!("rolling back from block {from}"))?;
+            indexed.restored = true;
+            indexed.rollback_from = None;
+        }
+        indexed.fresh = false;
         Ok(())
     }
 
@@ -327,8 +334,10 @@ struct IndexedChain {
     rollback_from: Option<u64>,
     /// First block of a new index.
     start: Option<u64>,
-    /// The state of an earlier run has been read.
+    /// The blocks here are those of the ledger.
     restored: bool,
+    /// The ledger was read in this pass.
+    fresh: bool,
     /// The index outlives this process.
     durable: bool,
 }
@@ -492,55 +501,44 @@ pub fn decode_decimals(answer: &[u8]) -> Option<u8> {
     word[..31].iter().all(|&b| b == 0).then_some(word[31])
 }
 
-/// On-chain ERC-20 token metadata enricher (`name()`, `symbol()`, `decimals()`, `totalSupply()`).
+/// Reads the metadata of an ERC-20 token from its contract, and remembers it.
+///
+/// Decimals and supply are always those of now, and `None` if the contract does not say. They
+/// are shown next to live balances, and an upgrade of the contract can change them.
 pub async fn enrich_token_metadata(
     client: &EthrexClient,
     store: &dyn ExplorerStore,
     token_addr: Address,
 ) -> Option<TokenInfo> {
-    if let Ok(Some(existing)) = store.get_token_info(token_addr).await
-        && existing.symbol != "TOKEN"
-    {
-        return Some(existing);
-    }
-    let (name_res, sym_res, dec_res, sup_res) = tokio::join!(
+    let known = store.get_token_info(token_addr).await.ok().flatten();
+    let known = known.unwrap_or_else(|| TokenInfo::unknown(token_addr, TokenStandard::Erc20));
+    let (name, symbol, decimals, supply) = tokio::join!(
         client.eth_call(token_addr, &[0x06, 0xfd, 0xde, 0x03]), // name()
         client.eth_call(token_addr, &[0x95, 0xd8, 0x9b, 0x41]), // symbol()
         client.eth_call(token_addr, &[0x31, 0x3c, 0xe5, 0x67]), // decimals()
         client.eth_call(token_addr, &[0x18, 0x16, 0x0d, 0xdd]), // totalSupply()
     );
-    let name = name_res
-        .ok()
-        .and_then(|b| decode_abi_string_or_bytes32(&b))
-        .unwrap_or_else(|| format!("Token {}", token_addr.short()));
-    let symbol = sym_res
-        .ok()
-        .and_then(|b| decode_abi_string_or_bytes32(&b))
-        .unwrap_or_else(|| "TOKEN".to_string());
-    let decimals = dec_res.ok().and_then(|b| decode_decimals(&b));
-    let total_supply_hex = sup_res
-        .ok()
-        .filter(|b| b.len() >= 32)
-        .map(|b| format!("0x{}", hex::encode(&b[..32])));
-
-    let existing_transfers = store
-        .get_token_info(token_addr)
-        .await
-        .ok()
-        .flatten()
-        .map(|t| t.transfers_count)
-        .unwrap_or(0);
-
-    let info = TokenInfo {
-        address: token_addr,
-        standard: TokenStandard::Erc20,
-        name,
-        symbol,
-        decimals,
-        total_supply_hex,
-        transfers_count: existing_transfers,
+    let text = |answer: Result<Vec<u8>, _>| {
+        let answer = answer.ok()?;
+        decode_abi_string_or_bytes32(&answer)
     };
-    let _ = store.upsert_token_info(info.clone()).await;
+    let info = TokenInfo {
+        name: text(name).unwrap_or_else(|| known.name.clone()),
+        symbol: text(symbol).unwrap_or_else(|| known.symbol.clone()),
+        decimals: decimals.ok().and_then(|b| decode_decimals(&b)),
+        total_supply_hex: supply
+            .ok()
+            .filter(|b| b.len() >= 32)
+            .map(|b| format!("0x{}", hex::encode(&b[..32]))),
+        ..known.clone()
+    };
+    // The list of tokens keeps the last known values when the node does not answer.
+    let remembered = TokenInfo {
+        decimals: info.decimals.or(known.decimals),
+        total_supply_hex: info.total_supply_hex.clone().or(known.total_supply_hex),
+        ..info.clone()
+    };
+    let _ = store.upsert_token_info(remembered).await;
     Some(info)
 }
 

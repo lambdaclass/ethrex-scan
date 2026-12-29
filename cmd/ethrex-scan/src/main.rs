@@ -177,12 +177,15 @@ async fn main() -> Result<()> {
     let store: Arc<dyn ExplorerStore> = hybrid.clone();
 
     let _lock = match &args.command {
-        None => lock_ledger(&args, "explorer")?,
-        Some(Command::Backfill { .. }) => lock_ledger(&args, "backfill")?,
+        None => lock_ledger(&hybrid, "explorer").await?,
+        Some(Command::Backfill { .. }) => lock_ledger(&hybrid, "backfill").await?,
         Some(_) => None,
     };
     if let Some(cmd) = args.command {
         return run_subcommand(cmd, client, store).await;
+    }
+    if hybrid.clickhouse().is_some() {
+        store.check_ledger().await.context("checking the ledger")?;
     }
 
     let beacon = if args.ethlambda_beacon.trim().is_empty() {
@@ -244,25 +247,37 @@ async fn main() -> Result<()> {
 }
 
 /// Makes sure that only one process on this machine writes to one end of a ledger: the explorer
-/// adds blocks at the top, a backfill at the bottom.
-fn lock_ledger(args: &Args, end: &str) -> Result<Option<std::fs::File>> {
-    let Some(url) = args
-        .clickhouse_url
-        .as_deref()
-        .filter(|u| !u.trim().is_empty())
-    else {
+/// adds blocks at the top, a backfill at the bottom. The lock is held until the result is dropped
+/// or the process ends.
+async fn lock_ledger(store: &HybridStore, end: &str) -> Result<Option<LedgerLock>> {
+    let Some(ledger) = store.clickhouse() else {
         return Ok(None);
     };
-    let ledger: String = format!("{url}-{}", args.clickhouse_db)
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect();
-    let path = std::env::temp_dir().join(format!("ethrex-scan-{end}-{ledger}.lock"));
-    let file = std::fs::File::create(&path)
-        .with_context(|| format!("creating the lock file {}", path.display()))?;
-    file.try_lock()
-        .map_err(|_| anyhow::anyhow!("another ethrex-scan is writing to this ledger"))?;
-    Ok(Some(file))
+    let name = format!("ethrex-scan-{end}-{}", ledger.ledger_id().await?);
+    let lock = take_lock(&name).context("another ethrex-scan is writing to this ledger")?;
+    Ok(Some(lock))
+}
+
+/// A socket name that the kernel gives to one process at a time. Unlike a file, it does not
+/// depend on a directory that processes may not share, such as `TMPDIR`.
+#[cfg(target_os = "linux")]
+type LedgerLock = std::os::unix::net::UnixListener;
+
+#[cfg(target_os = "linux")]
+fn take_lock(name: &str) -> std::io::Result<LedgerLock> {
+    use std::os::linux::net::SocketAddrExt;
+    let address = std::os::unix::net::SocketAddr::from_abstract_name(name)?;
+    LedgerLock::bind_addr(&address)
+}
+
+#[cfg(not(target_os = "linux"))]
+type LedgerLock = std::fs::File;
+
+#[cfg(not(target_os = "linux"))]
+fn take_lock(name: &str) -> std::io::Result<LedgerLock> {
+    let file = std::fs::File::create(std::path::Path::new("/tmp").join(name))?;
+    file.try_lock()?;
+    Ok(file)
 }
 
 async fn run_subcommand(

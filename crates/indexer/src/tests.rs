@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 struct Node {
     /// Block `i` has number `i`. The fork is part of its hash.
     blocks: Vec<Value>,
+    decimals: Option<u8>,
     /// Heights whose receipts the node refuses to return.
     no_receipts: Vec<usize>,
     /// Heights whose blocks the node does not find, though its head is higher.
@@ -99,6 +100,11 @@ async fn answer(State(node): State<Arc<Mutex<Node>>>, Json(req): Json<Value>) ->
         "eth_getBlockReceipts" => match &node.receipts {
             Some((at, receipts)) if *at == number => receipts.clone(),
             _ => node.blocks.get(number).map_or(Value::Null, receipts),
+        },
+        // Every contract answers `decimals()`, and nothing else.
+        "eth_call" => match (node.decimals, req["params"][0]["data"].as_str()) {
+            (Some(decimals), Some("0x313ce567")) => json!(format!("0x{decimals:064x}")),
+            _ => Value::Null,
         },
         _ => Value::Null,
     };
@@ -193,6 +199,8 @@ struct Disk {
     memory: MemoryStore,
     /// Stores the next block, but reports an error and does not count it as complete.
     interrupt_insert: Mutex<bool>,
+    /// Stores the next block completely, but reports an error.
+    lose_answer: Mutex<bool>,
     /// Reports an error without deleting anything.
     interrupt_rollback: Mutex<bool>,
     incomplete: Mutex<Option<u64>>,
@@ -206,6 +214,9 @@ impl ExplorerStore for Disk {
         if std::mem::take(&mut *self.interrupt_insert.lock()) {
             *self.incomplete.lock() = Some(number);
             bail!("disk full");
+        }
+        if std::mem::take(&mut *self.lose_answer.lock()) {
+            bail!("connection lost");
         }
         Ok(())
     }
@@ -470,11 +481,38 @@ async fn an_interrupted_rollback_is_finished_even_if_the_old_fork_returns() {
     s.node.lock().blocks = chain(5, 3);
     *s.store.interrupt_rollback.lock() = true;
     assert!(s.advance().await.is_err());
-    assert_eq!(s.indexed.rollback_from, Some(3));
     s.node.lock().blocks = chain(5, NO_FORK);
     s.advance().await.unwrap();
     assert_eq!(s.indexed.rollback_from, None);
     s.assert_follows_node().await;
+}
+
+#[tokio::test]
+async fn a_block_that_was_stored_despite_an_error_is_kept() {
+    let mut s = Setup::new(chain(6, NO_FORK), 1).await;
+    *s.store.lose_answer.lock() = true;
+    assert!(s.advance().await.is_err());
+    // The node restarts with an older head.
+    s.node.lock().blocks = chain(4, NO_FORK);
+    assert!(s.advance().await.is_err());
+    assert_eq!(s.store.get_stats().await.unwrap().indexed_blocks, 1);
+    s.node.lock().blocks = chain(7, NO_FORK);
+    s.advance().await.unwrap();
+    assert_eq!(s.numbers(), [6, 7]);
+}
+
+#[tokio::test]
+async fn a_reorg_below_the_first_block_finds_what_a_backfill_has_added() {
+    for lose_answer in [true, false] {
+        let mut s = Setup::new(chain(6, NO_FORK), 1).await;
+        *s.store.lose_answer.lock() = lose_answer;
+        assert_eq!(s.advance().await.is_err(), lose_answer);
+        s.store_directly(2..=5).await;
+        s.node.lock().blocks = chain(6, 5);
+        s.advance().await.unwrap();
+        assert_eq!(s.numbers(), [2, 3, 4, 5, 6]);
+        s.store.check_ledger().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -572,4 +610,23 @@ async fn amounts_above_64_bits_survive_json() {
     assert_eq!(value[0]["value_wei"], "20000000000000000000");
     let back: Vec<Transaction> = serde_json::from_value(value).unwrap();
     assert_eq!(back[0].value_wei, 20_000_000_000_000_000_000);
+}
+
+#[tokio::test]
+async fn token_units_are_those_of_now_and_not_remembered_ones() {
+    let s = Setup::new(chain(1, NO_FORK), 100).await;
+    let token = Address([7; 20]);
+    let decimals = async || {
+        let info = enrich_token_metadata(&s.indexer.client, &*s.store, token).await;
+        info.unwrap().decimals
+    };
+    s.node.lock().decimals = Some(6);
+    assert_eq!(decimals().await, Some(6));
+    // The contract was upgraded.
+    s.node.lock().decimals = Some(18);
+    assert_eq!(decimals().await, Some(18));
+    s.node.lock().decimals = None;
+    assert_eq!(decimals().await, None);
+    let remembered = s.store.get_token_info(token).await.unwrap().unwrap();
+    assert_eq!(remembered.decimals, Some(18));
 }

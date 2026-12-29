@@ -108,7 +108,9 @@ fn receipt_status(status: Option<bool>) -> &'static str {
 
 /// Healthy means that the node answers and that the index follows its head.
 async fn healthz(State(state): State<ApiState>) -> (StatusCode, Json<Value>) {
-    let stats = state.store.get_stats().await.ok();
+    let stats = state.store.get_stats().await;
+    let store_error = stats.as_ref().err().map(|err| format!("{err:#}"));
+    let stats = stats.ok();
     let node_head = state.client.block_number().await;
     let indexed_head = stats.as_ref().map(|s| s.head_block).unwrap_or(0);
     let lag = node_head
@@ -117,6 +119,7 @@ async fn healthz(State(state): State<ApiState>) -> (StatusCode, Json<Value>) {
         .map(|h| h.saturating_sub(indexed_head));
     let index_error = stats.as_ref().and_then(|s| s.index_error.clone());
     let status = match lag {
+        _ if store_error.is_some() => "store_error",
         None => "node_unreachable",
         Some(_) if index_error.is_some() => "index_error",
         Some(lag) if lag > 5 => "behind",
@@ -131,8 +134,9 @@ async fn healthz(State(state): State<ApiState>) -> (StatusCode, Json<Value>) {
         "status": status,
         "node_error": node_head.as_ref().err().map(|e| e.to_string()),
         "node_head": node_head.ok(),
-        "head_block": indexed_head,
-        "lag_blocks": lag,
+        "store_error": store_error,
+        "head_block": stats.as_ref().map(|s| s.head_block),
+        "lag_blocks": lag.filter(|_| stats.is_some()),
         "index_error": index_error,
         "finalized_block": stats.as_ref().map(|s| s.finalized_block),
         "indexed_blocks": stats.as_ref().map(|s| s.indexed_blocks),
@@ -650,7 +654,10 @@ async fn etherscan_compat_get(
             }
         }
         ("gastracker", "gasoracle") | ("stats", "gasoracle") => {
-            let stats = state.store.get_stats().await.ok();
+            let stats = match state.store.get_stats().await {
+                Ok(stats) => Some(stats),
+                Err(err) => return err_resp(&format!("{err:#}")),
+            };
             let base = stats.as_ref().map(|s| s.base_fee_wei).unwrap_or(0) / WEI_PER_GWEI;
             let prio = stats
                 .as_ref()
@@ -991,7 +998,10 @@ async fn api_address_summary(
 }
 
 async fn api_charts(State(state): State<ApiState>) -> Json<Value> {
-    let stats = state.store.get_stats().await.ok();
+    let stats = match state.store.get_stats().await {
+        Ok(stats) => Some(stats),
+        Err(err) => return Json(json!({ "error": format!("{err:#}") })),
+    };
     Json(json!({
         "storage": state.store.backend_name(),
         "daily_tx_history": stats.as_ref().map(|s| &s.daily_tx_history),
@@ -1014,7 +1024,10 @@ async fn api_forked_blocks(State(state): State<ApiState>) -> Json<Value> {
 }
 
 async fn api_blobs(State(state): State<ApiState>) -> Json<Value> {
-    let stats = state.store.get_stats().await.ok();
+    let stats = match state.store.get_stats().await {
+        Ok(stats) => Some(stats),
+        Err(err) => return Json(json!({ "error": format!("{err:#}") })),
+    };
     let txs = match state.store.list_txs(None, None, 1, 500).await {
         Ok(page) => page.items,
         Err(err) => return Json(json!({ "error": format!("{err:#}") })),

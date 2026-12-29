@@ -2,13 +2,14 @@ use crate::clickhouse::ClickHouseStore;
 use crate::memory::MemoryStore;
 use crate::postgres::PostgresStore;
 use crate::{ExplorerStore, LedgerRange, PageResult, StatsUpdate, StoredBlock};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use ethrex_scan_primitives::{
     Address, AddressLabelRecord, Block, ChainStats, ContractInfo, ForkedBlock, H256, InternalTx,
     LogEntry, TokenHolder, TokenInfo, TokenTransfer, Transaction, lookup_label_record,
     register_labels,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::warn;
 
 /// Production 3-tier storage router:
@@ -19,6 +20,8 @@ pub struct HybridStore {
     hot: MemoryStore,
     postgres: Option<PostgresStore>,
     clickhouse: Option<ClickHouseStore>,
+    /// The ledger has passed its last check. Nothing is read from it otherwise.
+    ledger_is_good: AtomicBool,
 }
 
 impl HybridStore {
@@ -27,6 +30,7 @@ impl HybridStore {
             hot: MemoryStore::new(),
             postgres,
             clickhouse,
+            ledger_is_good: AtomicBool::new(false),
         }
     }
 
@@ -43,6 +47,16 @@ impl HybridStore {
 
     pub fn postgres(&self) -> Option<&PostgresStore> {
         self.postgres.as_ref()
+    }
+
+    /// The ledger for reading, `None` if there is none.
+    fn readable_ledger(&self) -> Result<Option<&ClickHouseStore>> {
+        let good = self.ledger_is_good.load(Ordering::Acquire);
+        ensure!(
+            self.clickhouse.is_none() || good,
+            "the ledger has not passed its check, see /healthz"
+        );
+        Ok(self.clickhouse.as_ref())
     }
 
     fn ledger(&self) -> Result<&ClickHouseStore> {
@@ -83,7 +97,9 @@ impl ExplorerStore for HybridStore {
     }
 
     async fn check_ledger(&self) -> Result<Option<LedgerRange>> {
-        self.ledger()?.check_ledger().await
+        let result = self.ledger()?.check_ledger().await;
+        self.ledger_is_good.store(result.is_ok(), Ordering::Release);
+        result
     }
 
     async fn prepend_blocks(&self, blocks: Vec<(Block, Vec<Transaction>)>) -> Result<()> {
@@ -113,7 +129,7 @@ impl ExplorerStore for HybridStore {
     // Rows that memory also has are replaced by the complete record.
 
     async fn list_blocks(&self, page: usize, page_size: usize) -> Result<PageResult<Block>> {
-        let Some(ch) = &self.clickhouse else {
+        let Some(ch) = self.readable_ledger()? else {
             return self.hot.list_blocks(page, page_size).await;
         };
         let mut result = ch.query_blocks(page, page_size).await?;
@@ -136,7 +152,7 @@ impl ExplorerStore for HybridStore {
         page: usize,
         page_size: usize,
     ) -> Result<PageResult<Transaction>> {
-        let Some(ch) = &self.clickhouse else {
+        let Some(ch) = self.readable_ledger()? else {
             return self
                 .hot
                 .list_txs(block_filter, address_filter, page, page_size)
@@ -160,7 +176,7 @@ impl ExplorerStore for HybridStore {
         page: usize,
         page_size: usize,
     ) -> Result<PageResult<TokenTransfer>> {
-        match &self.clickhouse {
+        match self.readable_ledger()? {
             Some(ch) => {
                 ch.query_token_transfers(token_filter, address_filter, page, page_size)
                     .await
@@ -187,7 +203,7 @@ impl ExplorerStore for HybridStore {
         page: usize,
         page_size: usize,
     ) -> Result<PageResult<InternalTx>> {
-        match &self.clickhouse {
+        match self.readable_ledger()? {
             Some(ch) => {
                 ch.query_internal_txs(tx_filter, address_filter, page, page_size)
                     .await
@@ -201,7 +217,7 @@ impl ExplorerStore for HybridStore {
     }
 
     async fn list_token_holders(&self, token: Address, limit: usize) -> Result<Vec<TokenHolder>> {
-        match &self.clickhouse {
+        match self.readable_ledger()? {
             Some(ch) => ch.query_token_holders(token, limit).await,
             None => self.hot.list_token_holders(token, limit).await,
         }
@@ -213,7 +229,7 @@ impl ExplorerStore for HybridStore {
         topic0_filter: Option<H256>,
         limit: usize,
     ) -> Result<Vec<LogEntry>> {
-        match &self.clickhouse {
+        match self.readable_ledger()? {
             Some(ch) => ch.query_logs(address_filter, topic0_filter, limit).await,
             None => {
                 self.hot
@@ -248,7 +264,7 @@ impl ExplorerStore for HybridStore {
     }
 
     async fn list_tokens(&self, limit: usize) -> Result<Vec<TokenInfo>> {
-        let Some(ch) = &self.clickhouse else {
+        let Some(ch) = self.readable_ledger()? else {
             return self.hot.list_tokens(limit).await;
         };
         let mut tokens = Vec::new();
@@ -308,7 +324,7 @@ impl ExplorerStore for HybridStore {
 
     async fn get_stats(&self) -> Result<ChainStats> {
         let mut stats = self.hot.get_stats().await?;
-        if let Some(ch) = &self.clickhouse {
+        if let Some(ch) = self.readable_ledger()? {
             let ledger = ch.summary().await?;
             stats.daily_tx_history = ledger.daily;
             stats.indexed_blocks = ledger.blocks;

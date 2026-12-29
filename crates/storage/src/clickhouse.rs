@@ -123,6 +123,11 @@ struct ChFormatRow {
 }
 
 #[derive(Deserialize)]
+struct ChIdRow {
+    id: String,
+}
+
+#[derive(Deserialize)]
 struct ChLinksRow {
     blocks: u64,
     broken: u64,
@@ -163,7 +168,7 @@ pub struct LedgerSummary {
 const SUMMARY_MAX_AGE: Duration = Duration::from_secs(5);
 
 /// The way blocks are written. Raise it when a ledger from before cannot be trusted any more.
-const LEDGER_FORMAT: u32 = 2;
+const LEDGER_FORMAT: u32 = 3;
 
 /// Blocks per partition of `blocks`, as in the migration.
 const PARTITION_BLOCKS: u64 = 1_000_000;
@@ -176,7 +181,7 @@ fn status_code(status: Option<bool>) -> u8 {
 impl ClickHouseStore {
     pub fn new(url: String, database: String) -> Self {
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(60))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("failed to build ClickHouse HTTP client");
@@ -207,7 +212,7 @@ impl ClickHouseStore {
     async fn check_format(&self) -> Result<()> {
         let db = &self.database;
         let sql = format!(
-            "SELECT (SELECT max(version) FROM {db}.ledger_format) AS version, \
+            "SELECT (SELECT max(version) FROM {db}.ledger_info) AS version, \
                     (SELECT count() FROM {db}.blocks) AS blocks"
         );
         let rows = self.select_json_each_row::<ChFormatRow>(&sql).await?;
@@ -221,9 +226,21 @@ impl ClickHouseStore {
              empty database with --clickhouse-db"
         );
         self.execute_ddl(&format!(
-            "INSERT INTO {db}.ledger_format VALUES ({LEDGER_FORMAT})"
+            "INSERT INTO {db}.ledger_info (version) VALUES ({LEDGER_FORMAT})"
         ))
         .await
+    }
+
+    /// What identifies this ledger, however its address is written.
+    pub async fn ledger_id(&self) -> Result<String> {
+        // Two processes that set up a new ledger at once can each have written a row.
+        let sql = format!(
+            "SELECT min(toString(id)) AS id FROM {}.ledger_info",
+            self.database
+        );
+        let rows = self.select_json_each_row::<ChIdRow>(&sql).await?;
+        let row = rows.into_iter().next().context("the ledger has no ID")?;
+        Ok(row.id)
     }
 
     pub async fn ping(&self) -> bool {
@@ -241,7 +258,8 @@ impl ClickHouseStore {
             .post(&self.url)
             .body(sql.to_string())
             .send()
-            .await?;
+            .await
+            .map_err(unreachable)?;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -267,10 +285,14 @@ impl ClickHouseStore {
                 ("query", query.as_str()),
                 // Newer servers collect inserts for a while by default, which only delays them.
                 ("async_insert", "0"),
+                // Shorter than the timeout of the client, so an insert that is given up here does
+                // not finish there later.
+                ("max_execution_time", "45"),
             ])
             .body(body)
             .send()
-            .await?;
+            .await
+            .map_err(unreachable)?;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -293,7 +315,8 @@ impl ClickHouseStore {
                 ("output_format_json_quote_64bit_integers", "0"),
             ])
             .send()
-            .await?;
+            .await
+            .map_err(unreachable)?;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -308,6 +331,16 @@ impl ClickHouseStore {
 
     pub async fn write_block_ledger(&self, block: &Block, txs: &[Transaction]) -> Result<()> {
         self.write_blocks([(block, txs)].into_iter()).await
+    }
+
+    /// The condition that a row belongs to a complete block. The rows of a block are written
+    /// before the block itself, and the ledger has no gaps.
+    fn is_complete(&self) -> String {
+        let db = &self.database;
+        format!(
+            "block_number BETWEEN (SELECT min(block_number) FROM {db}.blocks) \
+                              AND (SELECT max(block_number) FROM {db}.blocks)"
+        )
     }
 
     /// Writes blocks with everything that belongs to them. The rows in `blocks` go last, and in
@@ -446,6 +479,8 @@ impl ClickHouseStore {
             );
             self.execute_ddl(&sql).await?;
         }
+        *self.summary.lock() = None;
+        *self.activity.lock() = None;
         Ok(())
     }
 
@@ -480,7 +515,7 @@ impl ClickHouseStore {
     ) -> Result<PageResult<TokenTransfer>> {
         let (page, page_size) = page_bounds(page, page_size);
         let offset = (page - 1).saturating_mul(page_size);
-        let mut clauses = Vec::new();
+        let mut clauses = vec![self.is_complete()];
         if let Some(tok) = token_filter {
             clauses.push(format!("token_address = '{}'", tok.to_hex_lower()));
         }
@@ -488,11 +523,7 @@ impl ClickHouseStore {
             let a = addr.to_hex_lower();
             clauses.push(format!("(from_address = '{a}' OR to_address = '{a}')"));
         }
-        let where_sql = if clauses.is_empty() {
-            String::new()
-        } else {
-            format!("WHERE {}", clauses.join(" AND "))
-        };
+        let where_sql = format!("WHERE {}", clauses.join(" AND "));
         let sql = format!(
             "SELECT * FROM {}.token_transfers FINAL {where_sql} \
              ORDER BY block_number DESC, log_index DESC \
@@ -519,7 +550,7 @@ impl ClickHouseStore {
     ) -> Result<PageResult<InternalTx>> {
         let (page, page_size) = page_bounds(page, page_size);
         let offset = (page - 1).saturating_mul(page_size);
-        let mut clauses = Vec::new();
+        let mut clauses = vec![self.is_complete()];
         if let Some(tx) = tx_filter {
             clauses.push(format!("tx_hash = '{}'", tx.to_hex()));
         }
@@ -527,11 +558,7 @@ impl ClickHouseStore {
             let a = addr.to_hex_lower();
             clauses.push(format!("(from_address = '{a}' OR to_address = '{a}')"));
         }
-        let where_sql = if clauses.is_empty() {
-            String::new()
-        } else {
-            format!("WHERE {}", clauses.join(" AND "))
-        };
+        let where_sql = format!("WHERE {}", clauses.join(" AND "));
         let sql = format!(
             "SELECT * FROM {}.internal_traces FINAL {where_sql} \
              ORDER BY block_number DESC, tx_hash DESC, \
@@ -556,18 +583,14 @@ impl ClickHouseStore {
         topic0_filter: Option<H256>,
         limit: usize,
     ) -> Result<Vec<LogEntry>> {
-        let mut clauses = Vec::new();
+        let mut clauses = vec![self.is_complete()];
         if let Some(addr) = address_filter {
             clauses.push(format!("address = '{}'", addr.to_hex_lower()));
         }
         if let Some(t0) = topic0_filter {
             clauses.push(format!("topic0 = '{}'", t0.to_hex()));
         }
-        let where_sql = if clauses.is_empty() {
-            String::new()
-        } else {
-            format!("WHERE {}", clauses.join(" AND "))
-        };
+        let where_sql = format!("WHERE {}", clauses.join(" AND "));
         let sql = format!(
             "SELECT * FROM {}.logs FINAL {where_sql} \
              ORDER BY block_number DESC, log_index DESC \
@@ -601,7 +624,8 @@ impl ClickHouseStore {
         ] {
             let db = &self.database;
             self.execute_ddl(&format!(
-                "DELETE FROM {db}.{table} WHERE block_number < {first_block}"
+                "DELETE FROM {db}.{table} WHERE block_number < {first_block} \
+                 AND block_number NOT IN (SELECT block_number FROM {db}.blocks)"
             ))
             .await?;
         }
@@ -658,9 +682,10 @@ impl ClickHouseStore {
         }
         let sql = format!(
             "SELECT token_address, any(standard) AS standard, count() AS transfers \
-             FROM {}.token_transfers FINAL GROUP BY token_address \
+             FROM {}.token_transfers FINAL WHERE {} GROUP BY token_address \
              ORDER BY transfers DESC, token_address LIMIT {limit}",
-            self.database
+            self.database,
+            self.is_complete()
         );
         let rows = self
             .select_json_each_row::<ChTokenActivityRow>(&sql)
@@ -714,19 +739,20 @@ impl ClickHouseStore {
         page_size: usize,
     ) -> Result<PageResult<Transaction>> {
         let db = &self.database;
+        let complete = self.is_complete();
         let (page, page_size) = page_bounds(page, page_size);
         let offset = (page - 1).saturating_mul(page_size);
         let limit = page_size + 1;
         let sql = match (block_filter, address_filter) {
             (Some(number), _) => format!(
-                "SELECT * FROM {db}.transactions FINAL WHERE block_number = {number} \
+                "SELECT * FROM {db}.transactions FINAL WHERE block_number = {number} AND {complete} \
                  ORDER BY tx_index ASC LIMIT {limit} OFFSET {offset}"
             ),
             // The block numbers of the page let ClickHouse skip all other transactions.
             (None, Some(address)) => {
                 let page_of_address = format!(
                     "SELECT block_number, tx_index FROM {db}.address_transactions FINAL \
-                     WHERE address = '{}' ORDER BY block_number DESC, tx_index DESC \
+                     WHERE address = '{}' AND {complete} ORDER BY block_number DESC, tx_index DESC \
                      LIMIT {limit} OFFSET {offset}",
                     address.to_hex_lower()
                 );
@@ -737,7 +763,7 @@ impl ClickHouseStore {
                 )
             }
             (None, None) => format!(
-                "SELECT * FROM {db}.transactions FINAL \
+                "SELECT * FROM {db}.transactions FINAL WHERE {complete} \
                  ORDER BY block_number DESC, tx_index DESC LIMIT {limit} OFFSET {offset}"
             ),
         };
@@ -780,9 +806,10 @@ impl ClickHouseStore {
         let t = token.to_hex_lower();
         let sql = format!(
             "SELECT * FROM {}.token_transfers FINAL \
-             WHERE token_address = '{t}' AND standard = 'erc20' \
+             WHERE token_address = '{t}' AND standard = 'erc20' AND {} \
              ORDER BY block_number ASC, log_index ASC LIMIT {}",
             self.database,
+            self.is_complete(),
             holders::MAX_TRANSFERS + 1
         );
         let rows = self
@@ -792,6 +819,11 @@ impl ClickHouseStore {
             rows.into_iter().map(ch_row_to_token_transfer).collect();
         holders::rank(transfers.iter(), limit)
     }
+}
+
+/// The error of a request, without its URL, which can have a password in it.
+fn unreachable(err: reqwest::Error) -> anyhow::Error {
+    anyhow::Error::new(err.without_url()).context("ClickHouse did not answer")
 }
 
 fn stored_block(row: &ChBlockRow) -> Result<StoredBlock> {
@@ -1194,7 +1226,21 @@ mod tests {
             .insert_json_each_row("token_transfers", &rows)
             .await
             .unwrap();
-        store.delete_unfinished_before(999_998).await.unwrap();
+        // They are not shown, and a cleanup does not touch complete blocks, even if it is told a
+        // boundary that is too high.
+        let shown = async || {
+            let page = store.query_token_transfers(None, None, 1, 25).await;
+            page.unwrap().total
+        };
+        assert_eq!(shown().await, Some(4));
+        assert_eq!(store.token_activity(5).await.unwrap()[0].transfers, 4);
+        let id = store.ledger_id().await.unwrap();
+        store.init_schema().await.unwrap();
+        assert_eq!(store.ledger_id().await.unwrap(), id);
+        store.delete_unfinished_before(1_000_001).await.unwrap();
+        let stored = "SELECT count() AS blocks, 0 AS version FROM scan_links.token_transfers";
+        let rows = store.select_json_each_row::<ChFormatRow>(stored).await;
+        assert_eq!(rows.unwrap()[0].blocks, 4);
         let transfers = store
             .query_token_transfers(None, None, 1, 25)
             .await
@@ -1210,7 +1256,7 @@ mod tests {
 
         store.init_schema().await.unwrap();
         store
-            .execute_ddl("TRUNCATE TABLE scan_links.ledger_format")
+            .execute_ddl("TRUNCATE TABLE scan_links.ledger_info")
             .await
             .unwrap();
         let err = store.init_schema().await.unwrap_err();
