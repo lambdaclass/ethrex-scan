@@ -188,6 +188,7 @@ pub struct Block {
     pub miner: Address,
     pub gas_limit: u64,
     pub gas_used: u64,
+    #[serde(with = "crate::amount::option")]
     pub base_fee_per_gas: Option<u128>,
     pub blob_gas_used: Option<u64>,
     pub excess_blob_gas: Option<u64>,
@@ -195,7 +196,9 @@ pub struct Block {
     pub extra_data: Vec<u8>,
     pub tx_count: u32,
     pub withdrawals_count: u32,
+    #[serde(with = "crate::amount")]
     pub total_fees_wei: u128,
+    #[serde(with = "crate::amount")]
     pub burnt_fees_wei: u128,
     pub tx_hashes: Vec<H256>,
 }
@@ -254,12 +257,17 @@ pub struct Transaction {
     pub from: Address,
     pub to: Option<Address>,
     pub created_contract: Option<Address>,
+    #[serde(with = "crate::amount")]
     pub value_wei: u128,
     pub gas_limit: u64,
     pub gas_used: u64,
+    #[serde(with = "crate::amount")]
     pub gas_price: u128,
+    #[serde(with = "crate::amount")]
     pub effective_gas_price: u128,
+    #[serde(with = "crate::amount::option")]
     pub max_fee_per_gas: Option<u128>,
+    #[serde(with = "crate::amount::option")]
     pub max_priority_fee_per_gas: Option<u128>,
     pub nonce: u64,
     pub input: Vec<u8>,
@@ -342,7 +350,8 @@ pub struct TokenInfo {
     pub standard: TokenStandard,
     pub name: String,
     pub symbol: String,
-    pub decimals: u8,
+    /// `None` if the contract does not say.
+    pub decimals: Option<u8>,
     pub total_supply_hex: Option<String>,
     pub transfers_count: u64,
 }
@@ -381,6 +390,7 @@ pub struct InternalTx {
     pub call_type: String,
     pub from: Address,
     pub to: Option<Address>,
+    #[serde(with = "crate::amount")]
     pub value_wei: u128,
     pub gas: u64,
     pub gas_used: u64,
@@ -392,6 +402,7 @@ pub struct InternalTx {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokenHolder {
     pub address: Address,
+    #[serde(with = "crate::amount")]
     pub balance_raw: u128,
     pub share_pct: f64,
 }
@@ -401,6 +412,7 @@ pub struct CallTrace {
     pub call_type: String,
     pub from: Address,
     pub to: Option<Address>,
+    #[serde(with = "crate::amount")]
     pub value_wei: u128,
     pub gas: u64,
     pub gas_used: u64,
@@ -459,8 +471,11 @@ pub struct ChainStats {
     pub indexed_txs: u64,
     /// `None` where the store cannot count them quickly.
     pub indexed_token_transfers: Option<u64>,
+    #[serde(with = "crate::amount")]
     pub base_fee_wei: u128,
+    #[serde(with = "crate::amount")]
     pub priority_fee_wei: u128,
+    #[serde(with = "crate::amount")]
     pub blob_base_fee_wei: u128,
     pub tps: f64,
     /// ETH/USD spot price, `None` until a price source has answered.

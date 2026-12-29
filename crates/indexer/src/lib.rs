@@ -8,8 +8,7 @@ use ethrex_scan_decoder::{
 };
 use ethrex_scan_primitives::{
     Address, AuthorizationItem, Block, CallTrace, ChainStats, H256, InternalTx, LiveEvent,
-    LogEntry, TokenInfo, TokenStandard, Transaction, external_lookups_enabled, parse_hex_u64,
-    set_chain_id,
+    LogEntry, TokenInfo, TokenStandard, Transaction, external_lookups_enabled, set_chain_id,
 };
 use ethrex_scan_storage::ExplorerStore;
 use std::sync::Arc;
@@ -110,9 +109,8 @@ impl Indexer {
     async fn advance(&self, indexed: &mut IndexedChain) -> Result<()> {
         let head = self.client.block_number().await?;
         if !indexed.restored {
-            self.restore(indexed, head).await?;
+            self.restore(indexed).await?;
         }
-        self.finish_rollback(indexed).await?;
         self.take_back_reorged_blocks(indexed, head).await?;
 
         let start = match indexed.tip() {
@@ -166,57 +164,80 @@ impl Indexer {
         start
     }
 
-    /// Picks up what an earlier run has stored.
-    async fn restore(&self, indexed: &mut IndexedChain, head: u64) -> Result<()> {
+    /// Picks up what an earlier run has stored. Deletes nothing: what has to go is only known
+    /// once the blocks are compared with the node.
+    async fn restore(&self, indexed: &mut IndexedChain) -> Result<()> {
         let tail = self
             .store
-            .durable_tail(IndexedChain::DEPTH)
+            .ledger_tail(IndexedChain::DEPTH)
             .await
             .context("reading the stored blocks")?;
-        indexed.durable = tail.durable;
-        // Only blocks without a gap between them are known to be one chain.
-        let gap = tail.blocks.windows(2).rposition(|w| w[1].0 != w[0].0 + 1);
-        indexed.blocks = tail.blocks[gap.map_or(0, |i| i + 1)..].to_vec();
-        // The run may have stopped in the middle of a block. Without any complete block, there
-        // is only the rest of one to delete.
-        indexed.rollback_from = match indexed.tip() {
-            Some((number, _)) => Some(number + 1),
-            None if tail.ledger => Some(0),
-            None => None,
-        };
-        self.finish_rollback(indexed).await?;
-        self.take_back_reorged_blocks(indexed, head).await?;
-        match indexed.tip() {
-            Some((number, _)) if tail.ledger => info!("Going on after stored block {number}"),
-            // The transactions of the stored blocks are gone, so index the recent ones again.
-            _ => indexed.blocks.clear(),
-        }
         indexed.restored = true;
+        let Some(tail) = tail else {
+            return Ok(());
+        };
+        indexed.durable = true;
+        // Two forks can be mixed in a ledger that an older version or a backfill wrote. From the
+        // first block that is not the child of the one before it, nothing can be relied on.
+        let broken = tail
+            .windows(2)
+            .find(|w| w[1].number == w[0].number + 1 && w[1].parent_hash != w[0].hash)
+            .map(|w| w[1].number);
+        if let Some(number) = broken {
+            warn!("Stored block {number} is not the child of the one before it");
+        }
+        indexed.blocks = tail.iter().map(|b| (b.number, b.hash)).collect();
+        // The run may have stopped in the middle of the block after the last one. Without any
+        // complete block, all there can be is the rest of the first one.
+        let unfinished = tail.last().map_or(0, |b| b.number + 1);
+        indexed.rollback_from = Some(broken.unwrap_or(unfinished));
+        if let Some(tip) = tail.last() {
+            info!("The ledger goes up to block {}", tip.number);
+        }
         Ok(())
     }
 
-    /// Goes back to the newest indexed block that is still canonical.
+    /// Goes back to the newest indexed block that is still canonical, and deletes everything after
+    /// it. Nothing is deleted before such a block is found.
     async fn take_back_reorged_blocks(&self, indexed: &mut IndexedChain, head: u64) -> Result<()> {
-        let mut kept = indexed.blocks.len();
-        while let Some(&(number, hash)) = kept.checked_sub(1).and_then(|i| indexed.blocks.get(i)) {
-            if number <= head {
-                let canonical = self.client.block_hash(number).await?;
-                // Not having the block says nothing about whether it is canonical.
-                let canonical = canonical.with_context(|| {
-                    format!("the node does not have the header of block {number}")
-                })?;
-                if canonical == hash {
-                    break;
+        // What has to go anyway says nothing about the chain.
+        let trusted = match indexed.rollback_from {
+            Some(from) => indexed.blocks.partition_point(|(number, _)| *number < from),
+            None => indexed.blocks.len(),
+        };
+        if let Some(&(tip, _)) = indexed.blocks[..trusted].last()
+            && tip > head
+        {
+            // A node that is starting can report an old head for a moment.
+            indexed.passes_behind += 1;
+            ensure!(
+                !indexed.durable || indexed.passes_behind > IndexedChain::PASSES_BEHIND,
+                "the node is at block {head}, behind the index at {tip}"
+            );
+        } else {
+            indexed.passes_behind = 0;
+        }
+
+        let mut kept = trusted;
+        while let Some(i) = kept.checked_sub(1) {
+            let (number, hash) = indexed.blocks[i];
+            if number <= head && self.canonical_hash(number).await? == hash {
+                // Blocks before a gap can be from another fork than those after it.
+                match self.fork_before_gap(&indexed.blocks[..kept]).await? {
+                    Some(bad) => {
+                        kept = bad;
+                        continue;
+                    }
+                    None => break,
                 }
             }
-            kept -= 1;
-        }
-        if kept == indexed.blocks.len() {
-            return Ok(());
+            kept = i;
         }
         let from = match kept.checked_sub(1) {
-            Some(i) => indexed.blocks[i].0 + 1,
-            None => {
+            Some(i) if kept < trusted => Some(indexed.blocks[i].0 + 1),
+            // Nothing was taken back, but there can be an unfinished block.
+            _ if kept == trusted => indexed.rollback_from,
+            _ => {
                 // More likely another chain, or a node that is behind, than such a deep reorg.
                 ensure!(
                     !indexed.durable,
@@ -224,27 +245,45 @@ impl Indexer {
                      is {head}. If this is intended, use an empty database",
                     indexed.blocks.len()
                 );
-                0
+                Some(0)
             }
         };
-        warn!("Reorg: taking back the indexed blocks from {from} on");
-        indexed.rollback_from = Some(from);
-        self.finish_rollback(indexed).await
-    }
-
-    /// Deletes what has to go before anything else is indexed. An interrupted rollback has left
-    /// the stores in different states, so it is repeated until it succeeds.
-    async fn finish_rollback(&self, indexed: &mut IndexedChain) -> Result<()> {
-        let Some(from) = indexed.rollback_from else {
+        let Some(from) = from else {
             return Ok(());
         };
-        indexed.blocks.retain(|(number, _)| *number < from);
+        // Stays set until the rollback succeeds. An interrupted one has to be repeated, even if
+        // the old fork is canonical again by then.
+        indexed.rollback_from = Some(from);
+        if kept < trusted {
+            warn!("Reorg: taking back the indexed blocks from {from} on");
+        }
         self.store
             .rollback_from_block(from)
             .await
             .with_context(|| format!("rolling back from block {from}"))?;
+        indexed.blocks.truncate(kept);
         indexed.rollback_from = None;
         Ok(())
+    }
+
+    /// The index of the first block that is right before a gap in `blocks` and not canonical.
+    async fn fork_before_gap(&self, blocks: &[(u64, H256)]) -> Result<Option<usize>> {
+        for (i, pair) in blocks.windows(2).enumerate() {
+            let ((number, hash), (next, _)) = (pair[0], pair[1]);
+            if next != number + 1 && self.canonical_hash(number).await? != hash {
+                return Ok(Some(i));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The hash that the node has at a height up to its head. Not having the block says nothing
+    /// about whether another one is canonical, so it is an error.
+    async fn canonical_hash(&self, number: u64) -> Result<H256> {
+        self.client
+            .block_hash(number)
+            .await?
+            .with_context(|| format!("the node does not have the header of block {number}"))
     }
 
     async fn refresh_chain_metadata(&self) -> Result<()> {
@@ -279,13 +318,6 @@ impl Indexer {
             self.store.list_blocks(1, 10),
         );
         let finalized = finalized.ok().flatten();
-        if let Some(number) = finalized {
-            match self.store.promote_finalized_up_to(number).await {
-                Ok(0) => {}
-                Ok(promoted) => debug!("Promoted {promoted} blocks up to #{number}"),
-                Err(err) => warn!("Finality promotion failed at #{number}: {err:#}"),
-            }
-        }
         let recent = recent.map(|page| page.items).unwrap_or_default();
         let base_fee = recent.first().and_then(|b| b.base_fee_per_gas);
         let tps = match (recent.first(), recent.last()) {
@@ -324,7 +356,7 @@ impl Indexer {
 /// What the indexer knows about its own progress.
 #[derive(Default)]
 struct IndexedChain {
-    /// Number and hash of the newest indexed blocks, oldest first and without gaps.
+    /// Number and hash of the newest indexed blocks, oldest first. Only a backfill leaves gaps.
     blocks: Vec<(u64, H256)>,
     /// Everything from this block on has to be deleted before indexing goes on.
     rollback_from: Option<u64>,
@@ -334,11 +366,16 @@ struct IndexedChain {
     restored: bool,
     /// The index outlives this process.
     durable: bool,
+    /// Passes in a row in which the node was behind the index.
+    passes_behind: u32,
 }
 
 impl IndexedChain {
     /// Blocks to remember, which is also the deepest reorg that can be followed.
     const DEPTH: usize = 1024;
+
+    /// Passes to wait for a node that is behind before its lower head is believed.
+    const PASSES_BEHIND: u32 = 10;
 
     fn tip(&self) -> Option<(u64, H256)> {
         self.blocks.last().copied()
@@ -422,7 +459,7 @@ pub async fn find_block_by_hash(
     let Some(rpc_block) = client.get_block_by_hash(hash).await? else {
         return Ok(None);
     };
-    let block = find_block(client, store, parse_hex_u64(&rpc_block.number)).await?;
+    let block = find_block(client, store, quantity_u64(&rpc_block.number)?).await?;
     Ok(block.filter(|b| b.hash == hash))
 }
 
@@ -447,7 +484,8 @@ pub async fn find_tx(
     let Some(rpc_tx) = client.get_transaction_by_hash(hash).await? else {
         return Ok(TxLookup::Unknown);
     };
-    let Some(number) = rpc_tx.block_number.as_deref().map(parse_hex_u64) else {
+    let number = rpc_tx.block_number.as_deref().map(quantity_u64);
+    let Some(number) = number.transpose()? else {
         return Ok(TxLookup::Pending);
     };
     let tx = fetch_block_from_node(client, number)
@@ -488,6 +526,12 @@ async fn fetch_live_eth_price(http: &reqwest::Client) -> Option<(f64, Option<f64
     None
 }
 
+/// Reads the answer of `decimals()`, `None` if it is not a number up to 255.
+pub fn decode_decimals(answer: &[u8]) -> Option<u8> {
+    let word: &[u8; 32] = answer.try_into().ok()?;
+    word[..31].iter().all(|&b| b == 0).then_some(word[31])
+}
+
 /// On-chain ERC-20 token metadata enricher (`name()`, `symbol()`, `decimals()`, `totalSupply()`).
 pub async fn enrich_token_metadata(
     client: &EthrexClient,
@@ -513,10 +557,7 @@ pub async fn enrich_token_metadata(
         .ok()
         .and_then(|b| decode_abi_string_or_bytes32(&b))
         .unwrap_or_else(|| "TOKEN".to_string());
-    let decimals = dec_res
-        .ok()
-        .and_then(|b| if b.len() >= 32 { Some(b[31]) } else { None })
-        .unwrap_or(18);
+    let decimals = dec_res.ok().and_then(|b| decode_decimals(&b));
     let total_supply_hex = sup_res
         .ok()
         .filter(|b| b.len() >= 32)
@@ -666,6 +707,7 @@ pub fn normalize_block(
     let mut txs = Vec::with_capacity(rpc_block.transactions.len());
     let mut tx_hashes = Vec::with_capacity(rpc_block.transactions.len());
     let mut total_fees_wei: u128 = 0;
+    let mut next_log_index: u32 = 0;
 
     for (idx, (rtx, receipt)) in rpc_block.transactions.into_iter().zip(receipts).enumerate() {
         let tx_hash = rtx.hash;
@@ -718,12 +760,16 @@ pub fn normalize_block(
         let logs: Vec<LogEntry> = receipt
             .logs
             .iter()
-            .enumerate()
-            .map(|(li, rl)| {
-                let log_index = match rl.log_index.as_deref() {
-                    Some(s) => u32::try_from(quantity_u64(s)?)?,
-                    None => li as u32,
-                };
+            .map(|rl| {
+                // Logs are numbered through the whole block, and stores tell them apart by that.
+                let log_index = next_log_index;
+                next_log_index += 1;
+                if let Some(given) = rl.log_index.as_deref() {
+                    ensure!(
+                        quantity_u64(given)? == u64::from(log_index),
+                        "log {log_index} of block {number} has the index {given}"
+                    );
+                }
                 Ok(LogEntry {
                     address: rl.address,
                     topics: rl.topics.clone(),

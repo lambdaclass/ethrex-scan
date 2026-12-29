@@ -11,7 +11,7 @@ pub use signatures::known_function_signature;
 pub use value::DecodeBudget;
 
 use ethrex_scan_primitives::{
-    Address, H256, LogEntry, TokenStandard, TokenTransfer, format_eth, format_token_amount,
+    Address, H256, LogEntry, TokenStandard, TokenTransfer, format_eth, format_token_units,
     lookup_known_token, lookup_label_record,
 };
 
@@ -375,17 +375,14 @@ pub fn synthesize_action_summary(
 }
 
 fn describe_transfer_amount(t: &TokenTransfer) -> (String, String) {
-    if let Some(info) = lookup_known_token(&t.token_address) {
-        (
-            format_token_amount(&t.amount_hex, info.decimals),
-            info.symbol.clone(),
-        )
-    } else {
-        (
-            format_token_amount(&t.amount_hex, 18),
-            t.token_address.short(),
-        )
-    }
+    let info = lookup_known_token(&t.token_address);
+    let decimals = match t.standard {
+        TokenStandard::Erc20 => info.and_then(|i| i.decimals),
+        // Whole pieces.
+        TokenStandard::Erc721 | TokenStandard::Erc1155 => Some(0),
+    };
+    let symbol = info.map_or_else(|| t.token_address.short(), |i| i.symbol.clone());
+    (format_token_units(&t.amount_hex, decimals), symbol)
 }
 
 /// Splits raw calldata into (selector, 32-byte parameter words) for Etherscan-style Input Data views.

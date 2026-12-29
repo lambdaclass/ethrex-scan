@@ -1,7 +1,7 @@
 use crate::clickhouse::ClickHouseStore;
 use crate::memory::MemoryStore;
 use crate::postgres::PostgresStore;
-use crate::{DurableTail, ExplorerStore, PageResult, StatsUpdate};
+use crate::{ExplorerStore, PageResult, StatsUpdate, StoredBlock};
 use anyhow::Result;
 use async_trait::async_trait;
 use ethrex_scan_primitives::{
@@ -57,20 +57,18 @@ impl ExplorerStore for HybridStore {
     }
 
     async fn insert_block_with_txs(&self, block: Block, txs: Vec<Transaction>) -> Result<()> {
-        // A block counts as indexed once every store has it. Writing it again is harmless, so
-        // the caller can retry after an error.
         if let Some(ch) = &self.clickhouse {
             ch.write_block_ledger(&block, &txs).await?;
-        }
-        if let Some(pg) = &self.postgres {
-            pg.record_block(&block).await?;
         }
         self.hot.insert_block_with_txs(block, txs).await
     }
 
     async fn rollback_from_block(&self, block_number: u64) -> Result<()> {
         if let Some(pg) = &self.postgres {
-            pg.rollback_from(block_number).await?;
+            let forked = self.hot.blocks_from(block_number);
+            if let Err(err) = pg.record_forked_blocks(&forked).await {
+                warn!("Forked blocks were not recorded: {err:#}");
+            }
         }
         if let Some(ch) = &self.clickhouse {
             ch.rollback_ledger_from(block_number).await?;
@@ -78,31 +76,11 @@ impl ExplorerStore for HybridStore {
         self.hot.rollback_from_block(block_number).await
     }
 
-    async fn durable_tail(&self, limit: usize) -> Result<DurableTail> {
-        let ledger = match &self.clickhouse {
-            Some(ch) => Some(ch.newest_blocks(limit).await?),
-            None => None,
-        };
-        let recorded = match &self.postgres {
-            Some(pg) => pg.newest_blocks(limit).await?,
-            None => Vec::new(),
-        };
-        let has_ledger = ledger.is_some();
-        let blocks = match ledger {
-            // PostgreSQL is written last, so a block it does not have is not complete. When it
-            // has none at all, it was added to an existing ledger.
-            Some(mut blocks) if !recorded.is_empty() => {
-                blocks.retain(|block| recorded.contains(block));
-                blocks
-            }
-            Some(blocks) => blocks,
-            None => recorded,
-        };
-        Ok(DurableTail {
-            blocks,
-            durable: has_ledger || self.postgres.is_some(),
-            ledger: has_ledger,
-        })
+    async fn ledger_tail(&self, limit: usize) -> Result<Option<Vec<StoredBlock>>> {
+        match &self.clickhouse {
+            Some(ch) => ch.newest_blocks(limit).await.map(Some),
+            None => Ok(None),
+        }
     }
 
     async fn get_block_by_number(&self, number: u64) -> Result<Option<Block>> {
@@ -323,24 +301,11 @@ impl ExplorerStore for HybridStore {
             stats.indexed_token_transfers = None;
             return Ok(stats);
         }
-        if let Some(pg) = &self.postgres
-            && let Ok(daily) = pg.list_daily_stats(14).await
-            && !daily.is_empty()
-        {
-            stats.daily_tx_history = daily;
-        }
         Ok(stats)
     }
 
     async fn update_stats(&self, update: StatsUpdate) -> Result<()> {
         self.hot.update_stats(update).await
-    }
-
-    async fn promote_finalized_up_to(&self, finalized_block: u64) -> Result<u64> {
-        if let Some(pg) = &self.postgres {
-            return pg.promote_finalized_up_to(finalized_block).await;
-        }
-        Ok(0)
     }
 
     async fn list_forked_blocks(&self, limit: usize) -> Result<Vec<ForkedBlock>> {

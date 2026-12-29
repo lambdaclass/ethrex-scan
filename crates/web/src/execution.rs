@@ -24,6 +24,8 @@ const MAX_CONTRACTS: usize = 256;
 const MAX_CALLS: usize = 2000;
 /// 32-byte words decoded for one trace.
 const MAX_WORDS: usize = 65_536;
+/// Storage slots of one transaction that are shown.
+const MAX_SLOTS: usize = 2000;
 
 type Selector = [u8; 4];
 
@@ -81,6 +83,7 @@ impl Functions {
         visit(trace, &mut |frame| {
             if let Some((_, selector)) = called_function(frame)
                 && functions.verified(frame).is_none()
+                && functions.of_implementation(frame).is_none()
             {
                 unknown.insert(selector);
             }
@@ -106,17 +109,27 @@ impl Functions {
         functions
     }
 
-    /// The function of a call according to the ABI of the called contract, or of the
-    /// implementation that it passed this very call on to.
+    /// The function of a call according to the ABI of the called contract.
     fn verified(&self, frame: &CallTrace) -> Option<&AbiFunction> {
-        let key = called_function(frame)?;
-        self.verified.get(&key).or_else(|| {
-            let passed_on = frame
-                .calls
-                .iter()
-                .find(|c| c.call_type == "DELEGATECALL" && c.input == frame.input)?;
-            self.verified(passed_on)
-        })
+        self.verified.get(&called_function(frame)?)
+    }
+
+    /// The function according to the ABI of an implementation, if the call did nothing but pass
+    /// itself on to it: the same input went in and the same answer came back out.
+    fn of_implementation(&self, frame: &CallTrace) -> Option<(Address, &AbiFunction)> {
+        let [only] = &frame.calls[..] else {
+            return None;
+        };
+        let passed_on = only.call_type == "DELEGATECALL"
+            && only.input == frame.input
+            && only.output == frame.output
+            && only.error.is_some() == frame.error.is_some();
+        if !passed_on {
+            return None;
+        }
+        self.verified(only)
+            .and_then(|function| Some((only.to?, function)))
+            .or_else(|| self.of_implementation(only))
     }
 }
 
@@ -208,7 +221,13 @@ fn call(
     remaining.calls = calls;
     let called = called_function(frame);
     let verified = functions.verified(frame);
-    let function = verified.or_else(|| functions.guessed.get(&called?.1));
+    let implementation = match verified {
+        Some(_) => None,
+        None => functions.of_implementation(frame),
+    };
+    let function = verified
+        .or(implementation.map(|(_, function)| function))
+        .or_else(|| functions.guessed.get(&called?.1));
     let mut decode = |data: &[u8], params: &[AbiParam]| {
         arguments(&decode_abi_values_within(
             data,
@@ -232,7 +251,12 @@ fn call(
                 }
                 @if let Some((name, inputs, outputs)) = signature {
                     " " strong { (name) }
-                    @if verified.is_none() {
+                    @if let Some((address, _)) = implementation {
+                        " " span class="muted xsmall" title="Decoded with the ABI of the implementation" {
+                            "via " (render_address_link(&address, false))
+                        }
+                        " "
+                    } @else if verified.is_none() {
                         span class="muted" title="Guessed from the selector. The contract is not verified." { "?" }
                     }
                     "(" (inputs) ")"
@@ -265,6 +289,15 @@ pub fn state_changes(accounts: &[AccountDiff]) -> Markup {
                 || !a.storage.is_empty()
         })
         .collect();
+    let total: usize = changed.iter().map(|a| a.storage.len()).sum();
+    // How many slots of each account are shown.
+    let mut left = MAX_SLOTS;
+    let changed = changed.into_iter().take(MAX_SLOTS).map(|account| {
+        let shown = account.storage.len().min(left);
+        left -= shown;
+        (account, &account.storage[..shown])
+    });
+    let changed: Vec<_> = changed.collect();
     html! {
         div class="card" style="margin-top:16px;" {
             div class="card-header" {
@@ -275,7 +308,13 @@ pub fn state_changes(accounts: &[AccountDiff]) -> Markup {
                 @if changed.is_empty() {
                     p class="muted" { "Nothing but balances changed." }
                 }
-                @for account in changed {
+                @if total > MAX_SLOTS {
+                    p class="muted small" {
+                        "Showing the first " (format_u64_commas(MAX_SLOTS as u64)) " of "
+                        (format_u64_commas(total as u64)) " storage changes. The API has all of them."
+                    }
+                }
+                @for (account, slots) in &changed {
                     div style="padding:8px 0;border-bottom:1px solid var(--border);" {
                         (render_address_link(&account.address, true))
                         @match account.lifecycle {
@@ -293,7 +332,7 @@ pub fn state_changes(accounts: &[AccountDiff]) -> Markup {
                                 @if code.before == code.after { ", replaced by other code of the same size" }
                             }
                         }
-                        @for change in &account.storage {
+                        @for change in *slots {
                             div class="mono xsmall" style="margin:6px 0 0 12px;overflow-wrap:anywhere;" {
                                 span class="muted" { "Slot " } (change.slot)
                                 div { (storage_word(&change.value.before.0)) " → " (storage_word(&change.value.after.0)) }
@@ -377,7 +416,9 @@ mod tests {
         let trace = frame("CALL", 1, 1, calls);
         let functions = Functions::resolve(&store, &trace).await;
         let shown = |f: &CallTrace| {
-            let function = functions.verified(f)?;
+            let function = functions
+                .verified(f)
+                .or(functions.of_implementation(f).map(|(_, function)| function))?;
             let values = ethrex_scan_decoder::decode_abi_values(&f.output, &function.outputs);
             Some(values[0].value.clone())
         };
@@ -385,6 +426,14 @@ mod tests {
         assert_eq!(shown(&trace.calls[0]).as_deref(), Some("42"));
         assert_eq!(shown(&trace.calls[1]).as_deref(), Some("43"));
         assert_eq!(shown(&trace.calls[2]), None);
+
+        // This one delegated the call too, but then answered something else.
+        let mut other = frame("CALL", 3, 1, vec![frame("DELEGATECALL", 2, 43, vec![])]);
+        assert_eq!(shown(&other), None);
+        other.output = other.calls[0].output.clone();
+        assert_eq!(shown(&other).as_deref(), Some("43"));
+        other.calls[0].error = Some("execution reverted".into());
+        assert_eq!(shown(&other), None);
     }
 
     #[test]

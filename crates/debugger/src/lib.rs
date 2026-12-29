@@ -1,7 +1,7 @@
 use ethrex_scan_client::{EthrexClient, RpcError, decode_hex_bytes};
 use ethrex_scan_decoder::decode_revert_reason;
 use ethrex_scan_primitives::{
-    AccountDiff, Address, CallTrace, H256, TokenStandard, Transaction, format_token_amount,
+    AccountDiff, Address, CallTrace, H256, TokenStandard, Transaction, format_units_exact,
 };
 use num_bigint::{BigInt, Sign};
 use serde::{Deserialize, Serialize};
@@ -100,7 +100,7 @@ pub fn compute_balance_changes(
                 token_address: None,
                 standard: "Native".to_string(),
                 is_positive: net.sign() == Sign::Plus,
-                formatted_amount: format_token_amount(&hex_amount(&net), 18),
+                formatted_amount: format_units_exact(&hex_amount(&net), 18),
             });
         }
     }
@@ -112,7 +112,7 @@ pub fn compute_balance_changes(
         let name = known.map_or_else(|| token.short(), |(symbol, _)| symbol.clone());
         let symbol = match (standard, id) {
             (TokenStandard::Erc20, _) if known.is_none() => format!("{name} (smallest units)"),
-            (_, Some(id)) => format!("{name} #{}", format_token_amount(id, 0)),
+            (_, Some(id)) => format!("{name} #{}", format_units_exact(id, 0)),
             _ => name,
         };
         // Only ERC-20 amounts have decimals.
@@ -125,7 +125,7 @@ pub fn compute_balance_changes(
             token_address: Some(token),
             standard: standard.to_string(),
             is_positive: net.sign() == Sign::Plus,
-            formatted_amount: format_token_amount(&hex_amount(&net), decimals),
+            formatted_amount: format_units_exact(&hex_amount(&net), decimals),
         });
     }
 

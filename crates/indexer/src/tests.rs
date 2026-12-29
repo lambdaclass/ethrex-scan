@@ -4,7 +4,7 @@ use super::*;
 use axum::{Json, Router, extract::State, routing::post};
 use ethrex_scan_primitives::{ContractInfo, TokenHolder, TokenTransfer};
 use ethrex_scan_storage::memory::MemoryStore;
-use ethrex_scan_storage::{DurableTail, PageResult, StatsUpdate};
+use ethrex_scan_storage::{PageResult, StatsUpdate, StoredBlock};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 
@@ -81,7 +81,7 @@ async fn answer(State(node): State<Arc<Mutex<Node>>>, Json(req): Json<Value>) ->
     let mut node = node.lock();
     let number = req["params"][0]
         .as_str()
-        .map(|s| parse_hex_u64(s) as usize)
+        .map(|s| quantity_u64(s).unwrap() as usize)
         .unwrap_or(0);
     let result = match req["method"].as_str().unwrap() {
         "eth_blockNumber" => json!(format!("0x{:x}", node.blocks.len() - 1)),
@@ -149,6 +149,25 @@ impl Setup {
         self.indexer = Self::indexer(self.indexer.client.clone(), self.store.clone(), 1);
     }
 
+    /// Advances until the node's lower head is believed.
+    async fn settle(&mut self) {
+        for _ in 0..IndexedChain::PASSES_BEHIND {
+            if self.advance().await.is_ok() {
+                return;
+            }
+        }
+        self.advance().await.unwrap();
+    }
+
+    /// Stores blocks of the node without the indexer, like a backfill.
+    async fn store_directly(&self, numbers: std::ops::RangeInclusive<u64>) {
+        for number in numbers {
+            let found = fetch_block_from_node(&self.indexer.client, number).await;
+            let (block, txs) = found.unwrap().unwrap();
+            self.store.insert_block_with_txs(block, txs).await.unwrap();
+        }
+    }
+
     fn numbers(&self) -> Vec<u64> {
         self.indexed.blocks.iter().map(|b| b.0).collect()
     }
@@ -207,7 +226,7 @@ impl ExplorerStore for Disk {
         self.incomplete.lock().take_if(|n| *n >= number);
         self.memory.rollback_from_block(number).await
     }
-    async fn durable_tail(&self, limit: usize) -> Result<DurableTail> {
+    async fn ledger_tail(&self, limit: usize) -> Result<Option<Vec<StoredBlock>>> {
         let incomplete = *self.incomplete.lock();
         let page = self.memory.list_blocks(1, limit).await?;
         let complete = page
@@ -215,11 +234,12 @@ impl ExplorerStore for Disk {
             .iter()
             .rev()
             .filter(|b| Some(b.number) != incomplete);
-        Ok(DurableTail {
-            blocks: complete.map(|b| (b.number, b.hash)).collect(),
-            durable: true,
-            ledger: true,
-        })
+        let stored = complete.map(|b| StoredBlock {
+            number: b.number,
+            hash: b.hash,
+            parent_hash: b.parent_hash,
+        });
+        Ok(Some(stored.collect()))
     }
     async fn get_block_by_number(&self, number: u64) -> Result<Option<Block>> {
         self.memory.get_block_by_number(number).await
@@ -320,7 +340,7 @@ async fn follows_reorgs_to_a_higher_equal_and_lower_head() {
         let mut s = Setup::new(chain(6, NO_FORK), 100).await;
         s.advance().await.unwrap();
         s.node.lock().blocks = chain(head, 3);
-        s.advance().await.unwrap();
+        s.settle().await;
         s.assert_follows_node().await;
     }
 }
@@ -330,7 +350,10 @@ async fn follows_a_node_that_went_back() {
     let mut s = Setup::new(chain(4, NO_FORK), 100).await;
     s.advance().await.unwrap();
     s.node.lock().blocks = chain(1, NO_FORK);
-    s.advance().await.unwrap();
+    // Nothing is deleted while the node may only be starting.
+    assert!(s.advance().await.is_err());
+    assert_eq!(s.store.get_stats().await.unwrap().indexed_blocks, 5);
+    s.settle().await;
     s.assert_follows_node().await;
 }
 
@@ -444,7 +467,7 @@ async fn a_restart_goes_on_from_the_common_ancestor() {
         s.advance().await.unwrap();
         s.node.lock().blocks = new;
         s.restart();
-        s.advance().await.unwrap();
+        s.settle().await;
         s.assert_follows_node().await;
     }
 }
@@ -473,4 +496,77 @@ async fn stored_blocks_of_another_chain_are_not_deleted() {
         assert!(format!("{err:#}").contains("use an empty database"));
     }
     assert_eq!(s.store.get_stats().await.unwrap().indexed_blocks, 6);
+}
+
+#[tokio::test]
+async fn a_restart_repairs_a_ledger_with_two_forks() {
+    let mut s = Setup::new(chain(2, NO_FORK), 100).await;
+    s.store_directly(0..=2).await;
+    // Block 3 is canonical, but not a child of the stored block 2.
+    s.node.lock().blocks = chain(5, 2);
+    s.store_directly(3..=3).await;
+    s.advance().await.unwrap();
+    s.assert_follows_node().await;
+}
+
+#[tokio::test]
+async fn a_restart_checks_the_blocks_before_a_gap() {
+    let mut s = Setup::new(chain(2, NO_FORK), 100).await;
+    s.store_directly(0..=2).await;
+    s.node.lock().blocks = chain(7, 2);
+    s.store_directly(5..=6).await;
+    s.advance().await.unwrap();
+    s.assert_follows_node().await;
+}
+
+#[tokio::test]
+async fn a_block_after_a_gap_can_be_reorganized() {
+    let mut s = Setup::new(chain(6, NO_FORK), 100).await;
+    s.store_directly(0..=2).await;
+    s.store_directly(6..=6).await;
+    s.node.lock().blocks = chain(6, 5);
+    // The newest stored block that is still canonical is before the gap.
+    s.advance().await.unwrap();
+    s.assert_follows_node().await;
+}
+
+#[tokio::test]
+async fn a_block_without_its_list_of_transactions_is_refused() {
+    let mut s = Setup::new(chain(2, NO_FORK), 100).await;
+    let removed = s.node.lock().blocks[1]
+        .as_object_mut()
+        .unwrap()
+        .remove("transactions");
+    assert!(removed.is_some());
+    assert!(s.advance().await.is_err());
+    assert_eq!(s.numbers(), [0]);
+}
+
+#[tokio::test]
+async fn logs_are_numbered_through_the_block() {
+    let s = Setup::new(chain(1, NO_FORK), 100).await;
+    let indices = async || {
+        let found = fetch_block_from_node(&s.indexer.client, 1).await?;
+        let (_, txs) = found.unwrap();
+        let logs = txs.iter().flat_map(|t| &t.logs);
+        Ok::<_, anyhow::Error>(logs.map(|l| l.log_index).collect::<Vec<_>>())
+    };
+    assert_eq!(indices().await.unwrap(), [0, 1]);
+    let mut wrong = receipts(&s.node.lock().blocks[1]);
+    wrong[1]["logs"][0]["logIndex"] = json!("0x0");
+    s.node.lock().receipts = Some((1, wrong));
+    assert!(indices().await.is_err());
+}
+
+#[tokio::test]
+async fn amounts_above_64_bits_survive_json() {
+    let mut blocks = chain(1, NO_FORK);
+    // 20 ETH.
+    blocks[1]["transactions"][0]["value"] = json!("0x1158e460913d00000");
+    let s = Setup::new(blocks, 100).await;
+    let found = fetch_block_from_node(&s.indexer.client, 1).await.unwrap();
+    let value = serde_json::to_value(found.unwrap().1).unwrap();
+    assert_eq!(value[0]["value_wei"], "20000000000000000000");
+    let back: Vec<Transaction> = serde_json::from_value(value).unwrap();
+    assert_eq!(back[0].value_wei, 20_000_000_000_000_000_000);
 }

@@ -16,7 +16,7 @@ use ethrex_scan_indexer::{
 };
 use ethrex_scan_primitives::{
     Address, ContractInfo, H256, LiveEvent, TokenStandard, Transaction, WEI_PER_GWEI,
-    format_token_amount, lookup_label_record, parse_hex_u128,
+    format_units_exact, lookup_label_record,
 };
 use ethrex_scan_storage::ExplorerStore;
 use ethrex_scan_verifier::{
@@ -425,7 +425,7 @@ async fn etherscan_compat_get(
                 return err_resp("Invalid address format");
             };
             match fetch_erc20_balance(&state.client, token, holder).await {
-                Some(hex_bal) => ok_resp(json!(format_token_amount(&hex_bal, 0).replace(',', ""))),
+                Some(hex_bal) => ok_resp(json!(format_units_exact(&hex_bal, 0).replace(',', ""))),
                 None => err_resp("Failed to fetch ERC-20 balance"),
             }
         }
@@ -889,7 +889,9 @@ async fn api_blocks(State(state): State<ApiState>, Query(q): Query<PageQuery>) -
         Ok(p) => Json(json!({
             "page": p.page,
             "page_size": p.page_size,
-            "total": p.total,
+            // `null` if there are more, but it is not known how many.
+            "total": p.exact_total(),
+            "has_more": p.page < p.total_pages(),
             "items": p.items,
         })),
         Err(e) => Json(json!({ "error": e.to_string() })),
@@ -914,7 +916,9 @@ async fn api_txs(State(state): State<ApiState>, Query(q): Query<PageQuery>) -> J
         Ok(p) => Json(json!({
             "page": p.page,
             "page_size": p.page_size,
-            "total": p.total,
+            // `null` if there are more, but it is not known how many.
+            "total": p.exact_total(),
+            "has_more": p.page < p.total_pages(),
             "items": p.items,
         })),
         Err(e) => Json(json!({ "error": e.to_string() })),
@@ -982,7 +986,7 @@ async fn api_address_summary(
         "balance_wei": balance.map(|b| b.to_string()),
         "nonce": nonce,
         "is_contract": is_contract,
-        "indexed_tx_count": txs.as_ref().map(|t| t.total).unwrap_or(0),
+        "indexed_tx_count": txs.as_ref().and_then(|t| t.exact_total()),
     }))
 }
 
@@ -999,7 +1003,10 @@ async fn api_charts(State(state): State<ApiState>) -> Json<Value> {
 }
 
 async fn api_forked_blocks(State(state): State<ApiState>) -> Json<Value> {
-    let blocks = state.store.list_forked_blocks(50).await.unwrap_or_default();
+    let blocks = match state.store.list_forked_blocks(50).await {
+        Ok(blocks) => blocks,
+        Err(err) => return Json(json!({ "error": format!("{err:#}") })),
+    };
     Json(json!({
         "count": blocks.len(),
         "items": blocks,
@@ -1008,12 +1015,10 @@ async fn api_forked_blocks(State(state): State<ApiState>) -> Json<Value> {
 
 async fn api_blobs(State(state): State<ApiState>) -> Json<Value> {
     let stats = state.store.get_stats().await.ok();
-    let txs = state
-        .store
-        .list_txs(None, None, 1, 500)
-        .await
-        .map(|p| p.items)
-        .unwrap_or_default();
+    let txs = match state.store.list_txs(None, None, 1, 500).await {
+        Ok(page) => page.items,
+        Err(err) => return Json(json!({ "error": format!("{err:#}") })),
+    };
     let blob_txs: Vec<_> = txs
         .into_iter()
         .filter(|t| t.tx_type == 3 || !t.blob_versioned_hashes.is_empty())
@@ -1191,7 +1196,7 @@ async fn api_token_approvals(
                     let bnum = rl
                         .block_number
                         .as_deref()
-                        .map(ethrex_scan_primitives::parse_hex_u64)
+                        .and_then(|n| ethrex_scan_client::quantity_u64(n).ok())
                         .unwrap_or(0);
                     pairs.insert((rl.address, spender), bnum);
                 }
@@ -1205,11 +1210,14 @@ async fn api_token_approvals(
         let Some(allow_hex) = state.client.erc20_allowance(token, owner, spender).await else {
             continue;
         };
-        let raw = parse_hex_u128(&allow_hex);
         let is_unlimited = allow_hex
             .trim_start_matches("0x")
             .starts_with("ffffffffffffffffffffffff");
-        if raw == 0 && !is_unlimited {
+        if allow_hex
+            .trim_start_matches("0x")
+            .bytes()
+            .all(|b| b == b'0')
+        {
             continue;
         }
         let info = enrich_token_metadata(&state.client, state.store.as_ref(), token).await;
@@ -1217,11 +1225,14 @@ async fn api_token_approvals(
             .as_ref()
             .map(|i| i.symbol.clone())
             .unwrap_or_else(|| "TOKEN".to_string());
-        let decimals = info.as_ref().map(|i| i.decimals).unwrap_or(18);
+        let decimals = info.as_ref().and_then(|i| i.decimals);
         let formatted = if is_unlimited {
             "Unlimited".to_string()
         } else {
-            format_token_amount(&allow_hex, decimals)
+            match decimals {
+                Some(decimals) => format_units_exact(&allow_hex, decimals),
+                None => format!("{} (smallest units)", format_units_exact(&allow_hex, 0)),
+            }
         };
         active.push(json!({
             "token": token.to_checksum(),
@@ -1280,12 +1291,10 @@ async fn api_advanced_filter(
         .filter(|s| !s.is_empty());
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
 
-    let raw = state
-        .store
-        .list_txs(None, addr_filter, 1, 500)
-        .await
-        .map(|p| p.items)
-        .unwrap_or_default();
+    let raw = match state.store.list_txs(None, addr_filter, 1, 500).await {
+        Ok(page) => page.items,
+        Err(err) => return Json(json!({ "error": format!("{err:#}") })),
+    };
 
     let filtered: Vec<_> = raw
         .into_iter()

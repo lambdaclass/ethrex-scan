@@ -68,14 +68,14 @@ We measure competitiveness objectively—not by guesswork:
 
 ### Milestone 2 — Production Storage, Historical Backfill & Verifier Alliance Sync (Weeks 1–4)
 *Goal: Eliminate cold-start gaps and handle full 22M+ block Ethereum Mainnet history durably.*
-- [x] **PostgreSQL Repository (`sqlx`)**: Persist `verified_contracts`, `tokens`, `address_labels`, `daily_stats`, and `unfinalized_blocks` via 3-tier `HybridStore` (`memory+postgres+clickhouse`)
-- [x] **Two-Tier Finality & Reorg Router**: Track unfinalized tail in Postgres, auto-promote finalized blocks anchored to `ethlambda` finalized checkpoints, record orphaned blocks for `/blocks_forked`, and roll back ClickHouse unfinalized rows on reorgs
+- [x] **PostgreSQL Repository (`sqlx`)**: Persist `verified_contracts`, `tokens`, `address_labels`, and `forked_blocks` via 3-tier `HybridStore` (`memory+postgres+clickhouse`)
+- [x] **Reorg handling**: ClickHouse alone holds the canonical blocks. The indexer compares them with the node on every pass and after a restart, rolls back to the common ancestor, and records orphaned blocks for `/blocks_forked`
 - [x] **Parallel Historical Backfill & Bulk Importers (`crates/backfill`)**:
-  - `ethrex-scan backfill` parallel range indexer (`--from-block`, `--to-block`, `--concurrency`, `--trace-internal`) writing to ClickHouse + Postgres
+  - `ethrex-scan backfill` parallel range indexer (`--from-block`, `--to-block`, `--concurrency`, `--trace-internal`) writing to ClickHouse
   - Full ClickHouse write & read pipelines for `blocks`, `transactions`, `address_transactions`, `token_transfers`, `logs`, and `internal_traces` with bloom-filter skipping indexes + auto schema init
   - `ethrex-scan import-contracts` bulk verifier (`--jsonl` Verifier Alliance / Sourcify exports or `--top-mainnet` / `--addresses` live Sourcify v2 + automatic proxy & implementation resolution)
   - `ethrex-scan import-labels` bulk importer for community tags & ScamSniffer security warnings into Postgres `address_labels`
-- [x] **Real Network Charts (`/charts` & `/api/v1/charts`)**: Daily transaction charts computed directly from ClickHouse `blocks` / Postgres `daily_stats`
+- [x] **Real Network Charts (`/charts` & `/api/v1/charts`)**: Daily transaction charts computed directly from ClickHouse `blocks`
 - [ ] **Verifier Alliance v2 Parquet Bulk Importer (`~1M+` Contracts)**: Native Parquet stream importer syncing `s3://verifier-alliance-parquet-export/v2/` directly into PostgreSQL + R2/S3 so historical Mainnet contracts resolve locally in `<5ms` with zero external Sourcify dependency
 - [ ] **Direct `ethrex` DB / Cryo Parquet Zero-RPC Importer & Valkey Caching**: Optional direct local DB reader (100k–500k+ rows/sec) for `0 → tip` Mainnet backfill + Valkey hot API caching & rate-limiting layer
 - [ ] **Full Bare-Metal Mainnet Archive Backfill**: Sync `ethrex` + `ethlambda` + ClickHouse + PostgreSQL from Genesis `0 → tip` and verify `<80ms` p95 on USDT / Uniswap mega-addresses

@@ -6,15 +6,15 @@ use crate::layout::{
     render_address_link_subtle, render_copy_btn, render_pager, render_sparkline_svg,
 };
 use ethrex_scan_client::ConsensusBlockInfo;
-use ethrex_scan_debugger::AccountBalanceChange;
+use ethrex_scan_debugger::{AccountBalanceChange, TokenUnits};
 use ethrex_scan_decoder::{
     AbiFunction, DecodedCalldata, parse_abi_functions, split_calldata_words,
 };
 use ethrex_scan_primitives::{
     Address, Block, ChainStats, ContractInfo, ForkedBlock, H256, InternalTx, TokenHolder,
-    TokenInfo, TokenTransfer, Transaction, format_age, format_eth, format_eth_short, format_gwei,
-    format_price_usd, format_token_amount, format_u64_commas, format_usd, format_utc,
-    format_utc_long, lookup_known_token, lookup_label_record,
+    TokenInfo, TokenStandard, TokenTransfer, Transaction, format_age, format_eth, format_eth_short,
+    format_gwei, format_price_usd, format_token_amount, format_token_units, format_u64_commas,
+    format_usd, format_utc, format_utc_long, lookup_known_token, lookup_label_record,
 };
 use ethrex_scan_storage::PageResult;
 use maud::{Markup, PreEscaped, html};
@@ -248,12 +248,12 @@ pub fn blocks_page(stats: &ChainStats, page: &PageResult<Block>) -> HtmlPage {
         div class="container" {
             div class="page-header" {
                 h1 class="page-title" { "Blocks" }
-                (render_pager("/blocks", page.page, page.total_pages()))
+                (render_pager("/blocks", page))
             }
             div class="card" {
                 div class="card-header" {
                     span class="small muted" {
-                        "Total of " (format_u64_commas(page.total as u64)) " indexed blocks"
+                        "Indexed blocks: " (page.total_text())
                     }
                     span class="xsmall muted" { "Click 'Age' to toggle UTC timestamps" }
                 }
@@ -660,12 +660,12 @@ pub fn txs_page(
                     "Transactions "
                     span class="small muted" { (subtitle) }
                 }
-                (render_pager(&base_url, page.page, page.total_pages()))
+                (render_pager(&base_url, page))
             }
             div class="card" {
                 div class="card-header" {
                     span class="small muted" {
-                        "More than " (format_u64_commas(page.total as u64)) " transactions found"
+                        "Indexed transactions: " (page.total_text())
                     }
                     span class="xsmall muted" { "Click 'Age' or 'Txn Fee' headers to toggle units" }
                 }
@@ -683,7 +683,8 @@ pub fn tx_detail_page(
     active_tab: &str,
     decoded_input: Option<&DecodedCalldata>,
     balance_changes: &[AccountBalanceChange],
-    internal_txs: &[InternalTx],
+    units: &TokenUnits,
+    internal_txs: &PageResult<InternalTx>,
     execution: &ExecutionView,
 ) -> HtmlPage {
     let confirmations = stats.head_block.saturating_sub(tx.block_number);
@@ -717,7 +718,7 @@ pub fn tx_detail_page(
                 a href=(format!("/tx/{}?tab=internaltx", tx.hash))
                   class=(if active_tab == "internaltx" { "tab active" } else { "tab" }) {
                     "Internal Txns"
-                    @if !internal_txs.is_empty() { " (" (internal_txs.len()) ")" }
+                    @if !internal_txs.items.is_empty() { " (" (internal_txs.total_text()) ")" }
                 }
                 a href=(format!("/tx/{}?tab=logs", tx.hash))
                   class=(if active_tab == "logs" { "tab active" } else { "tab" }) {
@@ -737,8 +738,13 @@ pub fn tx_detail_page(
                 div class="card" {
                     div class="card-header" {
                         span { "Contract Internal Transactions" }
+                        @if internal_txs.total > internal_txs.items.len() {
+                            span class="xsmall muted" {
+                                "Showing the first " (internal_txs.items.len()) " of " (internal_txs.total_text())
+                            }
+                        }
                     }
-                    (internal_txs_table(internal_txs))
+                    (internal_txs_table(&internal_txs.items))
                 }
             } @else if active_tab == "logs" {
                 div class="card" {
@@ -987,7 +993,7 @@ pub fn tx_detail_page(
                                 }
                                 div class="kv-val" {
                                     @for tt in &tx.token_transfers {
-                                        (render_inline_transfer(tt))
+                                        (render_inline_transfer(tt, units))
                                     }
                                 }
                             }
@@ -1150,11 +1156,23 @@ pub fn tx_detail_page(
     )
 }
 
-fn render_inline_transfer(tt: &TokenTransfer) -> Markup {
-    let token_info = lookup_known_token(&tt.token_address);
-    let symbol = token_info.map(|t| t.symbol.as_str()).unwrap_or("TOKEN");
-    let decimals = token_info.map(|t| t.decimals).unwrap_or(18);
-    let amount = format_token_amount(&tt.amount_hex, decimals);
+/// Symbol and exact amount of a transfer.
+fn transfer_amount(transfer: &TokenTransfer, units: &TokenUnits) -> (String, String) {
+    let known = units.get(&transfer.token_address);
+    let decimals = match transfer.standard {
+        TokenStandard::Erc20 => known.map(|(_, decimals)| *decimals),
+        // Whole pieces.
+        TokenStandard::Erc721 | TokenStandard::Erc1155 => Some(0),
+    };
+    let symbol = known.map_or_else(
+        || transfer.token_address.short(),
+        |(symbol, _)| symbol.clone(),
+    );
+    (symbol, format_token_units(&transfer.amount_hex, decimals))
+}
+
+fn render_inline_transfer(tt: &TokenTransfer, units: &TokenUnits) -> Markup {
+    let (symbol, amount) = transfer_amount(tt, units);
 
     html! {
         div class="small" style="padding:3px 0;" {
@@ -1184,6 +1202,7 @@ pub fn address_page(
     txs: &PageResult<Transaction>,
     internal_txs: &PageResult<InternalTx>,
     transfers: &PageResult<TokenTransfer>,
+    units: &TokenUnits,
     active_tab: &str,
 ) -> HtmlPage {
     let checksum = address.to_checksum();
@@ -1318,8 +1337,8 @@ pub fn address_page(
                     div style="font-weight:700;margin-bottom:10px;" { "Tracker & Proxy Info" }
                     div class="stat-label" { "Indexed Activity" }
                     div class="small" style="margin-bottom:10px;" {
-                        strong { (txs.total) } " Transactions • "
-                        strong { (transfers.total) } " Token Transfers"
+                        strong { (txs.total_text()) } " Transactions • "
+                        strong { (transfers.total_text()) } " Token Transfers"
                     }
                     @if let Some(c) = contract && let Some(impl_addr) = &c.proxy_implementation {
                         div class="stat-label" { "Proxy Implementation" }
@@ -1342,15 +1361,15 @@ pub fn address_page(
             div class="tabs" {
                 a href=(format!("/address/{checksum}"))
                   class=(if active_tab == "txs" { "tab active" } else { "tab" }) {
-                    "Transactions (" (txs.total) ")"
+                    "Transactions (" (txs.total_text()) ")"
                 }
                 a href=(format!("/address/{checksum}?tab=internaltx"))
                   class=(if active_tab == "internaltx" { "tab active" } else { "tab" }) {
-                    "Internal Transactions (" (internal_txs.total) ")"
+                    "Internal Transactions (" (internal_txs.total_text()) ")"
                 }
                 a href=(format!("/address/{checksum}?tab=tokentxns"))
                   class=(if active_tab == "tokentxns" { "tab active" } else { "tab" }) {
-                    "Token Transfers (ERC-20) (" (transfers.total) ")"
+                    "Token Transfers (ERC-20) (" (transfers.total_text()) ")"
                 }
                 @if is_contract || eip7702_delegate.is_some() {
                     a href=(format!("/address/{checksum}?tab={}", if eip7702_delegate.is_some() && proxy_impl_contract.is_some() { "readProxy" } else { "code" }))
@@ -1367,7 +1386,7 @@ pub fn address_page(
                 div class="card" {
                     div class="card-header" {
                         span class="small muted" { "Latest " (internal_txs.items.len()) " internal transactions" }
-                        (render_pager(&format!("/address/{checksum}?tab=internaltx"), internal_txs.page, internal_txs.total_pages()))
+                        (render_pager(&format!("/address/{checksum}?tab=internaltx"), internal_txs))
                     }
                     (internal_txs_table(&internal_txs.items))
                 }
@@ -1375,9 +1394,9 @@ pub fn address_page(
                 div class="card" {
                     div class="card-header" {
                         span class="small muted" { "Latest " (transfers.items.len()) " token transfers" }
-                        (render_pager(&format!("/address/{checksum}?tab=tokentxns"), transfers.page, transfers.total_pages()))
+                        (render_pager(&format!("/address/{checksum}?tab=tokentxns"), transfers))
                     }
-                    (token_transfers_table(&transfers.items, Some(address)))
+                    (token_transfers_table(&transfers.items, units, Some(address)))
                 }
             } @else if is_code_section {
                 (render_contract_section(&checksum, bytecode_len, contract, proxy_impl_contract, active_tab))
@@ -1385,9 +1404,9 @@ pub fn address_page(
                 div class="card" {
                     div class="card-header" {
                         span class="small muted" {
-                            "Latest " (txs.items.len()) " from a total of " (txs.total) " indexed transactions"
+                            "Latest " (txs.items.len()) " indexed transactions, in total " (txs.total_text())
                         }
-                        (render_pager(&format!("/address/{checksum}"), txs.page, txs.total_pages()))
+                        (render_pager(&format!("/address/{checksum}"), txs))
                     }
                     (tx_table(&txs.items, Some(address)))
                 }
@@ -1620,7 +1639,7 @@ pub fn internal_txs_page(stats: &ChainStats, page: &PageResult<InternalTx>) -> H
         div class="container" {
             div class="page-header" {
                 h1 class="page-title" { "Contract Internal Transactions" }
-                (render_pager("/txsInternal", page.page, page.total_pages()))
+                (render_pager("/txsInternal", page))
             }
             div class="card" {
                 (internal_txs_table(&page.items))
@@ -1632,6 +1651,7 @@ pub fn internal_txs_page(stats: &ChainStats, page: &PageResult<InternalTx>) -> H
 
 pub fn token_transfers_table(
     transfers: &[TokenTransfer],
+    units: &TokenUnits,
     perspective_addr: Option<Address>,
 ) -> Markup {
     html! {
@@ -1660,9 +1680,7 @@ pub fn token_transfers_table(
                         }
                     }
                     @for t in transfers {
-                        @let info = lookup_known_token(&t.token_address);
-                        @let decimals = info.map(|i| i.decimals).unwrap_or(18);
-                        @let symbol = info.map(|i| i.symbol.as_str()).unwrap_or("TOKEN");
+                        @let (symbol, amount) = transfer_amount(t, units);
                         tr {
                             td class="mono" {
                                 a href=(format!("/tx/{}", t.tx_hash)) { (t.tx_hash.short()) }
@@ -1686,7 +1704,7 @@ pub fn token_transfers_table(
                                 }
                             }
                             td { (render_address_link(&t.to, false)) }
-                            td { (format_token_amount(&t.amount_hex, decimals)) }
+                            td { (amount) }
                             td {
                                 a href=(format!("/token/{}", t.token_address)) { (symbol) }
                                 " "
@@ -1708,16 +1726,19 @@ pub fn token_page(
     holder_filter: Option<Address>,
     holder_balance_hex: Option<&str>,
     transfers: &PageResult<TokenTransfer>,
-    holders: &[TokenHolder],
+    units: &TokenUnits,
+    holders: Result<&[TokenHolder], &String>,
     active_tab: &str,
 ) -> HtmlPage {
+    let holders_error = holders.map(|_| ());
+    let holders = holders.unwrap_or_default();
     let checksum = token_addr.to_checksum();
     let name = info.map(|i| i.name.as_str()).unwrap_or("ERC-20 Token");
     let symbol = info.map(|i| i.symbol.as_str()).unwrap_or("TOKEN");
-    let decimals = info.map(|i| i.decimals).unwrap_or(18);
+    let decimals = info.and_then(|i| i.decimals);
     let supply_fmt = info
         .and_then(|i| i.total_supply_hex.as_deref())
-        .map(|h| format_token_amount(h, decimals));
+        .map(|h| format_token_units(h, decimals));
 
     let base_url = match holder_filter {
         Some(h) => format!("/token/{checksum}?a={}", h.to_checksum()),
@@ -1747,7 +1768,7 @@ pub fn token_page(
                     }
                     div class="stat-label" { "Indexed Transfers / Active Holders" }
                     div class="stat-value" {
-                        (format_u64_commas(transfers.total as u64)) " • " (holders.len()) " tracked"
+                        (transfers.total_text()) " • " (if holders_error.is_ok() { holders.len().to_string() } else { "—".to_string() }) " ranked"
                     }
                 }
                 div class="card card-body" {
@@ -1757,7 +1778,7 @@ pub fn token_page(
                         (render_address_link(&token_addr, true))
                     }
                     div class="stat-label" { "Decimals" }
-                    div class="stat-value" { (decimals) }
+                    div class="stat-value" { (decimals.map_or("Not reported by the contract".to_string(), |d| d.to_string())) }
                 }
                 div class="card card-body" {
                     div style="font-weight:700;margin-bottom:10px;" { "Filter by Holder" }
@@ -1781,7 +1802,7 @@ pub fn token_page(
                         }
                         @if let Some(bal_hex) = holder_balance_hex {
                             div class="stat-value" {
-                                "Live Balance: " (format_token_amount(bal_hex, decimals)) " " (symbol)
+                                "Live Balance: " (format_token_units(bal_hex, decimals)) " " (symbol)
                             }
                         }
                     }
@@ -1793,7 +1814,7 @@ pub fn token_page(
                   class=(if active_tab == "transfers" { "tab active" } else { "tab" }) { "Transfers" }
                 a href=(format!("/token/{checksum}?tab=holders"))
                   class=(if active_tab == "holders" { "tab active" } else { "tab" }) {
-                    "Holders (" (holders.len()) ")"
+                    "Holders" @if holders_error.is_ok() { " (" (holders.len()) ")" }
                 }
                 a href=(format!("/address/{checksum}?tab=code")) class="tab" { "Contract" }
             }
@@ -1814,7 +1835,11 @@ pub fn token_page(
                                 }
                             }
                             tbody {
-                                @if holders.is_empty() {
+                                @if let Err(reason) = holders_error {
+                                    tr {
+                                        td colspan="4" class="muted" style="text-align:center;padding:24px;" { (reason) }
+                                    }
+                                } @else if holders.is_empty() {
                                     tr {
                                         td colspan="4" class="muted" style="text-align:center;padding:24px;" {
                                             "No holder balances tracked yet for this token."
@@ -1826,7 +1851,7 @@ pub fn token_page(
                                         td { (rank + 1) }
                                         td { (render_address_link(&h.address, true)) }
                                         td class="mono" {
-                                            (format_token_amount(&format!("0x{:x}", h.balance_raw), decimals)) " " (symbol)
+                                            (format_token_units(&format!("0x{:x}", h.balance_raw), decimals)) " " (symbol)
                                         }
                                         td {
                                             (format!("{:.2}%", h.share_pct))
@@ -1844,9 +1869,9 @@ pub fn token_page(
                 div class="card" {
                     div class="card-header" {
                         span { "Transfers" }
-                        (render_pager(&base_url, transfers.page, transfers.total_pages()))
+                        (render_pager(&base_url, transfers))
                     }
-                    (token_transfers_table(&transfers.items, holder_filter))
+                    (token_transfers_table(&transfers.items, units, holder_filter))
                 }
             }
         }
@@ -1898,7 +1923,7 @@ pub fn tokens_list_page(stats: &ChainStats, tokens: &[TokenInfo]) -> HtmlPage {
                                     }
                                     td { span class="pill" { (t.standard) } }
                                     td { (render_address_link(&t.address, true)) }
-                                    td { (t.decimals) }
+                                    td { (t.decimals.map_or("—".to_string(), |d| d.to_string())) }
                                     td { (format_u64_commas(t.transfers_count)) }
                                 }
                             }
@@ -1911,15 +1936,19 @@ pub fn tokens_list_page(stats: &ChainStats, tokens: &[TokenInfo]) -> HtmlPage {
     page_shell("Token Tracker", stats, "tokens", true, body)
 }
 
-pub fn tokentxns_page(stats: &ChainStats, page: &PageResult<TokenTransfer>) -> HtmlPage {
+pub fn tokentxns_page(
+    stats: &ChainStats,
+    page: &PageResult<TokenTransfer>,
+    units: &TokenUnits,
+) -> HtmlPage {
     let body = html! {
         div class="container" {
             div class="page-header" {
                 h1 class="page-title" { "Token Transfers" }
-                (render_pager("/tokentxns", page.page, page.total_pages()))
+                (render_pager("/tokentxns", page))
             }
             div class="card" {
-                (token_transfers_table(&page.items, None))
+                (token_transfers_table(&page.items, units, None))
             }
         }
     };

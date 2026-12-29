@@ -1,12 +1,11 @@
-use crate::PageResult;
+use crate::{PageResult, StoredBlock, holders};
 use anyhow::{Context, Result};
 use ethrex_scan_primitives::{
     Address, Block, DailyStat, H256, InternalTx, LogEntry, TokenHolder, TokenStandard,
-    TokenTransfer, Transaction, parse_hex_u128,
+    TokenTransfer, Transaction,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 const INIT_CH_SQL: &str = include_str!("../../../migrations/clickhouse/001_init.sql");
@@ -132,11 +131,8 @@ pub struct LedgerSummary {
 
 const SUMMARY_MAX_AGE: Duration = Duration::from_secs(5);
 
-/// Transfers of one token that are added up to rank its holders.
-const MAX_HOLDER_TRANSFERS: usize = 10_000;
-
-/// Makes a page of `rows`, which were read with one row more than the page has. The total is not
-/// known, but it says whether there is a next page.
+/// Makes a page of `rows`, which were read with one row more than the page has. That row says that
+/// there is a next page, but not how many.
 fn page_of<R, T>(
     rows: Vec<R>,
     convert: impl Fn(R) -> T,
@@ -145,10 +141,12 @@ fn page_of<R, T>(
 ) -> PageResult<T> {
     let page = page.max(1);
     let total = (page - 1) * page_size + rows.len();
+    let has_unknown_rest = rows.len() > page_size;
     let items = rows.into_iter().take(page_size).map(convert).collect();
     PageResult {
         items,
         total,
+        has_unknown_rest,
         page,
         page_size,
     }
@@ -511,8 +509,8 @@ impl ClickHouseStore {
         Ok(rows.into_iter().map(ch_row_to_log).collect())
     }
 
-    /// Number and hash of the newest complete blocks, oldest first.
-    pub async fn newest_blocks(&self, limit: usize) -> Result<Vec<(u64, H256)>> {
+    /// The newest complete blocks, oldest first.
+    pub async fn newest_blocks(&self, limit: usize) -> Result<Vec<StoredBlock>> {
         let sql = format!(
             "SELECT * FROM {}.blocks FINAL ORDER BY block_number DESC LIMIT {limit}",
             self.database
@@ -520,7 +518,13 @@ impl ClickHouseStore {
         let rows = self.select_json_each_row::<ChBlockRow>(&sql).await?;
         rows.into_iter()
             .rev()
-            .map(|row| Ok((row.block_number, row.block_hash.parse()?)))
+            .map(|row| {
+                Ok(StoredBlock {
+                    number: row.block_number,
+                    hash: row.block_hash.parse()?,
+                    parent_hash: row.parent_hash.parse()?,
+                })
+            })
             .collect()
     }
 
@@ -603,21 +607,18 @@ impl ClickHouseStore {
     ) -> Result<Vec<TokenHolder>> {
         let t = token.to_hex_lower();
         let sql = format!(
-            "SELECT * FROM {}.token_transfers FINAL WHERE token_address = '{t}' \
+            "SELECT * FROM {}.token_transfers FINAL \
+             WHERE token_address = '{t}' AND standard = 'erc20' \
              ORDER BY block_number ASC, log_index ASC LIMIT {}",
             self.database,
-            MAX_HOLDER_TRANSFERS + 1
+            holders::MAX_TRANSFERS + 1
         );
         let rows = self
             .select_json_each_row::<ChTokenTransferRow>(&sql)
             .await?;
-        anyhow::ensure!(
-            rows.len() <= MAX_HOLDER_TRANSFERS,
-            "the token has more than {MAX_HOLDER_TRANSFERS} transfers, too many to rank its holders"
-        );
         let transfers: Vec<TokenTransfer> =
             rows.into_iter().map(ch_row_to_token_transfer).collect();
-        Ok(compute_holders_from_transfers(&transfers, limit))
+        holders::rank(transfers.iter(), limit)
     }
 }
 
@@ -748,44 +749,6 @@ fn ch_row_to_internal_tx(r: ChInternalTraceRow) -> InternalTx {
         },
         timestamp: r.timestamp,
     }
-}
-
-pub fn compute_holders_from_transfers(
-    transfers: &[TokenTransfer],
-    limit: usize,
-) -> Vec<TokenHolder> {
-    let mut balances: HashMap<Address, u128> = HashMap::new();
-    for tr in transfers {
-        let amt = parse_hex_u128(&tr.amount_hex);
-        if amt == 0 {
-            continue;
-        }
-        if !tr.from.is_zero() {
-            let entry = balances.entry(tr.from).or_insert(0);
-            *entry = entry.saturating_sub(amt);
-        }
-        if !tr.to.is_zero() {
-            let entry = balances.entry(tr.to).or_insert(0);
-            *entry = entry.saturating_add(amt);
-        }
-    }
-    let total: u128 = balances.values().copied().sum();
-    let mut holders: Vec<TokenHolder> = balances
-        .into_iter()
-        .filter(|(_, b)| *b > 0)
-        .map(|(address, balance_raw)| TokenHolder {
-            address,
-            balance_raw,
-            share_pct: if total > 0 {
-                (balance_raw as f64 / total as f64) * 100.0
-            } else {
-                0.0
-            },
-        })
-        .collect();
-    holders.sort_by_key(|h| std::cmp::Reverse(h.balance_raw));
-    holders.truncate(limit);
-    holders
 }
 
 fn ch_row_to_block(r: ChBlockRow) -> Block {
@@ -929,7 +892,7 @@ mod tests {
         assert_eq!(decoded_it.value_wei, 1_000_000_000_000_000_000);
         assert_eq!(decoded_it.to, Some(to));
 
-        let holders = compute_holders_from_transfers(&[decoded_tr], 10);
+        let holders = holders::rank([decoded_tr].iter(), 10).unwrap();
         assert_eq!(holders.len(), 1);
         assert_eq!(holders[0].address, to);
         assert_eq!(holders[0].balance_raw, 1_000_000);
@@ -956,7 +919,8 @@ mod tests {
         assert_eq!(numbers, [5, 4]);
         assert_eq!(page.total_pages(), 2, "there is a next page");
         let last = store.query_txs(None, Some(from), 3, 2).await.unwrap();
-        assert_eq!((last.items.len(), last.total), (1, 5));
+        assert_eq!((last.items.len(), last.exact_total()), (1, Some(5)));
+        assert_eq!(page.exact_total(), None);
         let transfers = async || {
             let page = store.query_token_transfers(None, Some(from), 1, 25).await;
             page.unwrap().items.len()
@@ -972,7 +936,7 @@ mod tests {
             .await
             .unwrap();
         let newest = store.newest_blocks(2).await.unwrap();
-        assert_eq!(newest.iter().map(|b| b.0).collect::<Vec<_>>(), [3, 4]);
+        assert_eq!(newest.iter().map(|b| b.number).collect::<Vec<_>>(), [3, 4]);
 
         store.rollback_ledger_from(3).await.unwrap();
         assert_eq!(transfers().await, 2);
