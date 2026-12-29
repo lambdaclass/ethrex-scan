@@ -1131,6 +1131,21 @@ table.data-table tr:hover td { background: var(--bg-hover); }
 
 pub const INLINE_JS: &str = r##"
 (function(){
+  // Escapes every string in a value from the API. Names, symbols and revert reasons come from
+  // contracts, so anyone can put markup into them.
+  function escapeHtml(value) {
+    if (typeof value === 'string') {
+      return value.replace(/[&<>"']/g, function(c) { return '&#' + c.charCodeAt(0) + ';'; });
+    }
+    if (Array.isArray(value)) return value.map(escapeHtml);
+    if (value && typeof value === 'object') {
+      var out = {};
+      Object.keys(value).forEach(function(key) { out[key] = escapeHtml(value[key]); });
+      return out;
+    }
+    return value;
+  }
+
   window.toggleTheme = function() {
     var cur = document.documentElement.getAttribute('data-theme') || 'light';
     var next = cur === 'dark' ? 'light' : 'dark';
@@ -1173,18 +1188,19 @@ pub const INLINE_JS: &str = r##"
     var pop = document.getElementById('tx-preview-popover');
     if (!pop) return;
     var rect = btn.getBoundingClientRect();
+    var data = escapeHtml(Object.assign({}, btn.dataset));
     pop.innerHTML =
       '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">' +
         '<strong>Transaction Preview</strong>' +
         '<button type="button" class="copy-btn" onclick="closeTxPreview()">✕</button>' +
       '</div>' +
-      '<div class="popover-row"><span class="muted">Status:</span><strong>' + btn.dataset.status + '</strong></div>' +
-      '<div class="popover-row"><span class="muted">Method:</span><span class="pill">' + btn.dataset.method + '</span></div>' +
-      '<div class="popover-row"><span class="muted">Transaction Fee:</span><span class="num">' + btn.dataset.fee + ' ETH</span></div>' +
-      '<div class="popover-row"><span class="muted">Gas Info:</span><span class="num">' + btn.dataset.gas + '</span></div>' +
-      '<div class="popover-row"><span class="muted">Nonce:</span><span class="num">' + btn.dataset.nonce + ' (Pos ' + btn.dataset.pos + ')</span></div>' +
-      (btn.dataset.action ? '<div style="margin-top:8px;padding-top:6px;border-top:1px solid var(--border-color);"><div class="muted xsmall">Action</div><div>' + btn.dataset.action + '</div></div>' : '') +
-      '<div style="margin-top:10px;"><a href="/tx/' + btn.dataset.hash + '">See full details →</a></div>';
+      '<div class="popover-row"><span class="muted">Status:</span><strong>' + data.status + '</strong></div>' +
+      '<div class="popover-row"><span class="muted">Method:</span><span class="pill">' + data.method + '</span></div>' +
+      '<div class="popover-row"><span class="muted">Transaction Fee:</span><span class="num">' + data.fee + ' ETH</span></div>' +
+      '<div class="popover-row"><span class="muted">Gas Info:</span><span class="num">' + data.gas + '</span></div>' +
+      '<div class="popover-row"><span class="muted">Nonce:</span><span class="num">' + data.nonce + ' (Pos ' + data.pos + ')</span></div>' +
+      (data.action ? '<div style="margin-top:8px;padding-top:6px;border-top:1px solid var(--border-color);"><div class="muted xsmall">Action</div><div>' + data.action + '</div></div>' : '') +
+      '<div style="margin-top:10px;"><a href="/tx/' + data.hash + '">See full details →</a></div>';
     pop.style.left = Math.min(rect.right + 8, window.innerWidth - 365) + 'px';
     pop.style.top = Math.min(rect.top, window.innerHeight - 250) + 'px';
     pop.classList.add('open');
@@ -1273,6 +1289,14 @@ pub const INLINE_JS: &str = r##"
 
   // EIP-6963 / window.ethereum Wallet Connect + Interactive Write Contract
   var connectedAccount = null;
+
+  // Exact, because a number would round the last digits of what is sent.
+  function parseEther(text) {
+    var parts = /^(\d*)(?:\.(\d{0,18}))?$/.exec(text);
+    if (!parts || !(parts[1] || parts[2])) return null;
+    return BigInt((parts[1] || '0') + (parts[2] || '').padEnd(18, '0'));
+  }
+
   window.connectWallet = async function() {
     var statusEl = document.getElementById('wallet-status');
     if (!window.ethereum) {
@@ -1291,15 +1315,29 @@ pub const INLINE_JS: &str = r##"
     }
   };
 
+  // The account to send from, as the wallet has it right now. Throws if the wallet is on another
+  // network than this explorer, or if `owner` is given and another account is selected.
+  async function walletAccount(owner) {
+    if (!window.ethereum) throw new Error('No browser wallet found (install Rabby or MetaMask).');
+    var here = document.body.dataset.chainId;
+    if (!here || here === '0') throw new Error('The explorer does not know yet which network it shows.');
+    var accounts = await window.ethereum.request({ method: 'eth_requestAccounts' });
+    var chain = await window.ethereum.request({ method: 'eth_chainId' });
+    if (BigInt(chain) !== BigInt(here)) {
+      throw new Error('The wallet is on chain ' + BigInt(chain) + ', but this explorer shows chain ' + here + '. Switch the network of the wallet first.');
+    }
+    var account = accounts && accounts[0];
+    if (!account) throw new Error('Connect a wallet first.');
+    if (owner && account.toLowerCase() !== owner.toLowerCase()) {
+      throw new Error('These are approvals of ' + owner + ', but the wallet uses ' + account + '. Select that account first.');
+    }
+    connectedAccount = account;
+    return account;
+  }
+
   window.writeContractFn = async function(form) {
     var out = form.querySelector('.fn-result');
     out.style.display = 'block';
-    if (!window.ethereum) {
-      out.textContent = 'No browser wallet found (install Rabby or MetaMask).';
-      return false;
-    }
-    if (!connectedAccount) { await window.connectWallet(); }
-    if (!connectedAccount) { out.textContent = 'Connect a wallet first.'; return false; }
     out.textContent = 'Encoding calldata...';
     var args = [];
     form.querySelectorAll('input[data-arg]').forEach(function(inp) { args.push(inp.value); });
@@ -1316,13 +1354,15 @@ pub const INLINE_JS: &str = r##"
       });
       var enc = await res.json();
       if (!enc.ok) { out.textContent = 'Encode error: ' + enc.error; return false; }
-      var txParams = { from: connectedAccount, to: enc.to, data: enc.data };
-      if (valueEth && parseFloat(valueEth) > 0) {
-        txParams.value = '0x' + BigInt(Math.round(parseFloat(valueEth) * 1e18)).toString(16);
+      var txParams = { from: await walletAccount(), to: enc.to, data: enc.data };
+      if (valueEth.trim()) {
+        var wei = parseEther(valueEth.trim());
+        if (wei === null) { out.textContent = 'Not an amount of ETH: ' + valueEth; return false; }
+        if (wei > 0n) txParams.value = '0x' + wei.toString(16);
       }
       out.textContent = 'Waiting for wallet signature...';
       var txHash = await window.ethereum.request({ method: 'eth_sendTransaction', params: [txParams] });
-      out.innerHTML = 'Broadcasted: <a href="/tx/' + txHash + '">' + txHash + '</a>';
+      out.innerHTML = 'Submitted: <a href="/tx/' + escapeHtml(txHash) + '">' + escapeHtml(txHash) + '</a>';
     } catch(err) {
       out.textContent = 'Wallet error: ' + (err.message || err);
     }
@@ -1345,25 +1385,26 @@ pub const INLINE_JS: &str = r##"
           block_tag: form.block_tag.value
         })
       });
-      var d = await res.json();
+      var raw = await res.json();
+      var d = escapeHtml(raw);
       if (lat) lat.textContent = d.elapsed_ms + ' ms';
       var badge = d.ok
         ? '<span class="pill pill-success">✓ Success</span>'
-        : '<span class="pill pill-fail">✕ Reverted</span>';
+        : '<span class="pill pill-fail">✕ ' + ({ reverted: 'Reverted', halted: 'Halted' }[d.outcome] || 'Not executed') + '</span>';
       var html = '<div style="display:flex;gap:8px;align-items:center;margin-bottom:12px;">' + badge +
         (d.gas_estimate ? '<span class="pill">Gas Estimate: ' + d.gas_estimate.toLocaleString() + '</span>' : '') + '</div>';
       if (d.decoded_revert) {
-        html += '<div class="warning-banner" style="margin-bottom:10px;">Revert: ' + d.decoded_revert + '</div>';
+        html += '<div class="warning-banner" style="margin-bottom:10px;">' + 'Revert: ' + d.decoded_revert + '</div>';
       } else if (d.error) {
         html += '<div class="warning-banner" style="margin-bottom:10px;">' + d.error + '</div>';
       }
       html += '<div class="stat-label" style="margin-bottom:4px;">Return Data</div><div class="code-box">' + d.return_data + '</div>';
       if (d.trace) {
-        html += '<div class="stat-label" style="margin:12px 0 4px;">Call Trace</div><div class="code-box">' + JSON.stringify(d.trace, null, 2) + '</div>';
+        html += '<div class="stat-label" style="margin:12px 0 4px;">Call Trace</div><div class="code-box">' + escapeHtml(JSON.stringify(raw.trace, null, 2)) + '</div>';
       }
       if (out) out.innerHTML = html;
     } catch(err) {
-      if (out) out.innerHTML = '<div class="warning-banner">Simulation request failed: ' + err + '</div>';
+      if (out) out.innerHTML = '<div class="warning-banner">Simulation request failed: ' + escapeHtml(String(err)) + '</div>';
     }
     return false;
   };
@@ -1387,16 +1428,16 @@ pub const INLINE_JS: &str = r##"
         headers: { 'content-type': 'application/x-www-form-urlencoded' },
         body: body.toString()
       });
-      var d = await res.json();
+      var d = escapeHtml(await res.json());
       if (d.status === '1') {
-        var addr = form.contractaddress.value.trim();
+        var addr = escapeHtml(form.contractaddress.value.trim());
         out.innerHTML = '<div class="action-banner"><strong>✓ Verified!</strong> GUID: <code>' + d.result +
           '</code> — <a href="/address/' + addr + '?tab=code">View Verified Contract →</a></div>';
       } else {
         out.innerHTML = '<div class="warning-banner">Verification failed: ' + d.result + '</div>';
       }
     } catch(err) {
-      out.innerHTML = '<div class="warning-banner">Request error: ' + err + '</div>';
+      out.innerHTML = '<div class="warning-banner">Request error: ' + escapeHtml(String(err)) + '</div>';
     }
     return false;
   };
@@ -1411,14 +1452,14 @@ pub const INLINE_JS: &str = r##"
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ raw_tx: form.raw_tx.value.trim() })
       });
-      var d = await res.json();
+      var d = escapeHtml(await res.json());
       if (d.ok) {
         out.innerHTML = '<div class="action-banner"><strong>✓ Broadcasted!</strong> Tx Hash: <a class="mono" href="/tx/' + d.tx_hash + '">' + d.tx_hash + '</a></div>';
       } else {
         out.innerHTML = '<div class="warning-banner">Broadcast failed: ' + d.error + '</div>';
       }
     } catch(err) {
-      out.innerHTML = '<div class="warning-banner">Network error: ' + err + '</div>';
+      out.innerHTML = '<div class="warning-banner">Network error: ' + escapeHtml(String(err)) + '</div>';
     }
     return false;
   };
@@ -1436,7 +1477,7 @@ pub const INLINE_JS: &str = r##"
           bytecode: form.bytecode ? form.bytecode.value.trim() : ''
         })
       });
-      var d = await res.json();
+      var d = escapeHtml(await res.json());
       if (!d.ok) {
         out.innerHTML = '<div class="warning-banner">' + d.error + '</div>';
         return false;
@@ -1452,7 +1493,7 @@ pub const INLINE_JS: &str = r##"
         '</div>' +
         '<div class="code-box" style="max-height:520px;">' + lines + '</div>';
     } catch(err) {
-      out.innerHTML = '<div class="warning-banner">Request error: ' + err + '</div>';
+      out.innerHTML = '<div class="warning-banner">Request error: ' + escapeHtml(String(err)) + '</div>';
     }
     return false;
   };
@@ -1465,13 +1506,17 @@ pub const INLINE_JS: &str = r##"
     if (out) out.innerHTML = '<p class="muted small">Scanning Approval logs and verifying live on-chain allowances via ethrex...</p>';
     try {
       var res = await fetch('/api/v1/approvals/' + encodeURIComponent(addr));
-      var d = await res.json();
+      var d = escapeHtml(await res.json());
       if (!d.ok) {
         out.innerHTML = '<div class="warning-banner">' + d.error + '</div>';
         return false;
       }
+      var note = 'Searched blocks ' + d.from_block + ' to ' + d.to_block + ' and recent indexed approvals. Older ones are not listed.';
+      if (d.not_checked) {
+        note += ' <strong>' + d.not_checked + ' more were found, but their allowance could not be read.</strong>';
+      }
       if (!d.items || !d.items.length) {
-        out.innerHTML = '<div class="card card-body muted small">No active ERC-20 token approvals found in indexed history / recent 2,000 blocks for <code>' + d.owner + '</code>.</div>';
+        out.innerHTML = '<div class="card card-body muted small">No active ERC-20 approvals found for <code>' + d.owner + '</code>. ' + note + '</div>';
         return false;
       }
       var rows = d.items.map(function(it) {
@@ -1483,35 +1528,61 @@ pub const INLINE_JS: &str = r##"
           '<td><a href="/token/' + it.token + '"><strong>' + it.token_symbol + '</strong></a><div class="xsmall mono muted">' + it.token.slice(0,14) + '...</div></td>' +
           '<td><a class="mono small" href="/address/' + it.spender + '">' + spenderTxt + '</a></td>' +
           '<td>' + badge + '</td>' +
-          '<td class="mono small">#' + it.last_updated_block + '</td>' +
-          '<td><button type="button" class="fn-btn" style="margin:0;padding:4px 10px;font-size:0.75rem;" onclick="revokeApproval(\'' + it.token + '\',\'' + it.spender + '\',this)">Revoke</button></td>' +
+          '<td class="mono small">#' + it.last_approval_block + '</td>' +
+          '<td><button type="button" class="fn-btn" style="margin:0;padding:4px 10px;font-size:0.75rem;" onclick="revokeApproval(\'' + it.token + '\',\'' + it.spender + '\',\'' + d.owner + '\',this)">Revoke</button></td>' +
         '</tr>';
       }).join('');
       out.innerHTML =
         '<div class="card"><div class="card-header"><span>Active Allowances (' + d.count + ')</span><span class="xsmall muted">1-click wallet revoke calls approve(spender, 0)</span></div>' +
-        '<div class="table-wrap"><table class="data-table"><thead><tr><th>Token</th><th>Approved Spender</th><th>Allowance</th><th>Updated Block</th><th>Action</th></tr></thead><tbody>' +
-        rows + '</tbody></table></div></div>';
+        '<div class="table-wrap"><table class="data-table"><thead><tr><th>Token</th><th>Approved Spender</th><th>Allowance</th><th>Last Approval Event</th><th>Action</th></tr></thead><tbody>' +
+        rows + '</tbody></table></div><div class="card-body muted small">' + note + '</div></div>';
     } catch(err) {
-      out.innerHTML = '<div class="warning-banner">Scan failed: ' + err + '</div>';
+      out.innerHTML = '<div class="warning-banner">Scan failed: ' + escapeHtml(String(err)) + '</div>';
     }
     return false;
   };
 
-  window.revokeApproval = async function(token, spender, btn) {
-    if (!window.ethereum) { alert('Install Rabby or MetaMask to revoke approvals.'); return; }
+  window.revokeApproval = async function(token, spender, owner, btn) {
+    var show = function(text, kind, txHash) {
+      var link = document.createElement('a');
+      link.className = 'pill ' + kind;
+      link.href = '/tx/' + txHash;
+      link.textContent = text;
+      btn.replaceWith(link);
+      btn = link;
+    };
+    var txHash;
     try {
-      if (!connectedAccount) { await window.connectWallet(); }
-      if (!connectedAccount) return;
       btn.textContent = 'Signing...';
+      var account = await walletAccount(owner);
       var data = '0x095ea7b3' + spender.toLowerCase().replace('0x','').padStart(64, '0') + '0'.repeat(64);
-      var txHash = await window.ethereum.request({
+      txHash = await window.ethereum.request({
         method: 'eth_sendTransaction',
-        params: [{ from: connectedAccount, to: token, data: data }]
+        params: [{ from: account, to: token, data: data }]
       });
-      btn.outerHTML = '<a class="pill pill-success" href="/tx/' + txHash + '">Revoked →</a>';
     } catch(err) {
       btn.textContent = 'Revoke';
       alert('Revoke failed: ' + (err.message || err));
+      return;
+    }
+    // A hash only says that it was sent. What counts is the allowance after it was included.
+    show('Submitted →', '', txHash);
+    try {
+      var receipt = null;
+      for (var i = 0; i < 60 && !receipt; i++) {
+        await new Promise(function(done) { setTimeout(done, 2000); });
+        var res = await fetch('/api?module=proxy&action=eth_getTransactionReceipt&txhash=' + txHash);
+        receipt = (await res.json()).result;
+        if (typeof receipt !== 'object') receipt = null;
+      }
+      if (!receipt) return;
+      if (receipt.status !== '0x1') { show('Failed →', 'pill-fail', txHash); return; }
+      show('Included →', '', txHash);
+      var left = await (await fetch('/api/v1/allowance?token=' + token + '&owner=' + owner + '&spender=' + spender)).json();
+      if (left.allowance === '0') show('Revoked →', 'pill-success', txHash);
+      else if (left.allowance) show('Not revoked →', 'pill-fail', txHash);
+    } catch(err) {
+      // The last state that is known stays.
     }
   };
 })();

@@ -1,14 +1,15 @@
 use crate::clickhouse::ClickHouseStore;
 use crate::memory::MemoryStore;
 use crate::postgres::PostgresStore;
-use crate::{ExplorerStore, PageResult};
-use anyhow::Result;
+use crate::{ExplorerStore, LedgerRange, PageResult, StatsUpdate, StoredBlock};
+use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use ethrex_scan_primitives::{
     Address, AddressLabelRecord, Block, ChainStats, ContractInfo, ForkedBlock, H256, InternalTx,
-    LogEntry, TokenHolder, TokenInfo, TokenTransfer, Transaction, lookup_label_record,
-    register_labels,
+    LogEntry, TokenHolder, TokenInfo, TokenStandard, TokenTransfer, Transaction,
+    lookup_label_record, register_labels,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::warn;
 
 /// Production 3-tier storage router:
@@ -19,19 +20,17 @@ pub struct HybridStore {
     hot: MemoryStore,
     postgres: Option<PostgresStore>,
     clickhouse: Option<ClickHouseStore>,
+    /// The ledger has passed its last check. Nothing is read from it otherwise.
+    ledger_is_good: AtomicBool,
 }
 
 impl HybridStore {
-    pub fn new(
-        chain_id: u64,
-        network_name: String,
-        postgres: Option<PostgresStore>,
-        clickhouse: Option<ClickHouseStore>,
-    ) -> Self {
+    pub fn new(postgres: Option<PostgresStore>, clickhouse: Option<ClickHouseStore>) -> Self {
         Self {
-            hot: MemoryStore::new(chain_id, network_name),
+            hot: MemoryStore::new(),
             postgres,
             clickhouse,
+            ledger_is_good: AtomicBool::new(false),
         }
     }
 
@@ -50,6 +49,22 @@ impl HybridStore {
         self.postgres.as_ref()
     }
 
+    /// The ledger for reading, `None` if there is none.
+    fn readable_ledger(&self) -> Result<Option<&ClickHouseStore>> {
+        let good = self.ledger_is_good.load(Ordering::Acquire);
+        ensure!(
+            self.clickhouse.is_none() || good,
+            "the ledger has not passed its check, see /healthz"
+        );
+        Ok(self.clickhouse.as_ref())
+    }
+
+    fn ledger(&self) -> Result<&ClickHouseStore> {
+        self.clickhouse
+            .as_ref()
+            .context("this needs --clickhouse-url, because nothing else keeps the blocks")
+    }
+
     pub fn clickhouse(&self) -> Option<&ClickHouseStore> {
         self.clickhouse.as_ref()
     }
@@ -62,70 +77,79 @@ impl ExplorerStore for HybridStore {
     }
 
     async fn insert_block_with_txs(&self, block: Block, txs: Vec<Transaction>) -> Result<()> {
-        if let Some(pg) = &self.postgres
-            && let Err(e) = pg.record_unfinalized_block(&block).await
-        {
-            warn!("Postgres unfinalized block write warning: {e}");
-        }
-        if let Some(ch) = &self.clickhouse
-            && let Err(e) = ch.write_block_ledger(&block, &txs).await
-        {
-            warn!("ClickHouse ledger write warning: {e}");
+        if let Some(ch) = &self.clickhouse {
+            ch.write_block_ledger(&block, &txs).await?;
         }
         self.hot.insert_block_with_txs(block, txs).await
     }
 
     async fn rollback_from_block(&self, block_number: u64) -> Result<()> {
-        if let Some(pg) = &self.postgres
-            && let Err(e) = pg.rollback_unfinalized_from(block_number).await
-        {
-            warn!("Postgres rollback warning: {e}");
+        if let Some(pg) = &self.postgres {
+            let forked = self.hot.blocks_from(block_number);
+            if let Err(err) = pg.record_forked_blocks(&forked).await {
+                warn!("Forked blocks were not recorded: {err:#}");
+            }
         }
         if let Some(ch) = &self.clickhouse {
-            let _ = ch.rollback_ledger_from(block_number).await;
+            ch.rollback_ledger_from(block_number).await?;
         }
         self.hot.rollback_from_block(block_number).await
     }
 
+    async fn check_ledger(&self) -> Result<Option<LedgerRange>> {
+        let result = self.ledger()?.check_ledger().await;
+        self.ledger_is_good.store(result.is_ok(), Ordering::Release);
+        result
+    }
+
+    async fn prepend_blocks(&self, blocks: Vec<(Block, Vec<Transaction>)>) -> Result<()> {
+        self.ledger()?.prepend_blocks(&blocks).await
+    }
+
+    async fn delete_unfinished_before(&self, first_block: u64) -> Result<()> {
+        self.ledger()?.delete_unfinished_before(first_block).await
+    }
+
+    async fn ledger_tail(&self, limit: usize) -> Result<Option<Vec<StoredBlock>>> {
+        match &self.clickhouse {
+            Some(ch) => ch.newest_blocks(limit).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
     async fn get_block_by_number(&self, number: u64) -> Result<Option<Block>> {
-        if let Some(b) = self.hot.get_block_by_number(number).await? {
-            return Ok(Some(b));
-        }
-        if let Some(ch) = &self.clickhouse {
-            return ch.get_block_by_number(number).await;
-        }
-        Ok(None)
+        self.hot.get_block_by_number(number).await
     }
 
     async fn get_block_by_hash(&self, hash: H256) -> Result<Option<Block>> {
-        if let Some(b) = self.hot.get_block_by_hash(hash).await? {
-            return Ok(Some(b));
+        self.hot.get_block_by_hash(hash).await
+    }
+
+    // Lists come from the ledger if there is one, because memory only has the blocks of this run.
+    // Rows that memory also has are replaced by the complete record.
+
+    async fn is_indexed(&self, number: u64) -> Result<bool> {
+        match self.readable_ledger()? {
+            Some(ch) => ch.has_block(number).await,
+            None => self.hot.is_indexed(number).await,
         }
-        if let Some(ch) = &self.clickhouse {
-            return ch.get_block_by_hash(hash).await;
-        }
-        Ok(None)
     }
 
     async fn list_blocks(&self, page: usize, page_size: usize) -> Result<PageResult<Block>> {
-        let hot = self.hot.list_blocks(page, page_size).await?;
-        if !hot.items.is_empty() {
-            return Ok(hot);
+        let Some(ch) = self.readable_ledger()? else {
+            return self.hot.list_blocks(page, page_size).await;
+        };
+        let mut result = ch.query_blocks(page, page_size).await?;
+        for item in &mut result.items {
+            if let Some(full) = self.hot.get_block_by_hash(item.hash).await? {
+                *item = full;
+            }
         }
-        if let Some(ch) = &self.clickhouse {
-            return ch.list_blocks(page, page_size).await;
-        }
-        Ok(hot)
+        Ok(result)
     }
 
     async fn get_tx(&self, hash: H256) -> Result<Option<Transaction>> {
-        if let Some(t) = self.hot.get_tx(hash).await? {
-            return Ok(Some(t));
-        }
-        if let Some(ch) = &self.clickhouse {
-            return ch.get_tx(hash).await;
-        }
-        Ok(None)
+        self.hot.get_tx(hash).await
     }
 
     async fn list_txs(
@@ -135,50 +159,47 @@ impl ExplorerStore for HybridStore {
         page: usize,
         page_size: usize,
     ) -> Result<PageResult<Transaction>> {
-        let hot = self
-            .hot
-            .list_txs(block_filter, address_filter, page, page_size)
-            .await?;
-        if !hot.items.is_empty() {
-            return Ok(hot);
-        }
-        if let Some(ch) = &self.clickhouse {
-            return ch
+        let Some(ch) = self.readable_ledger()? else {
+            return self
+                .hot
                 .list_txs(block_filter, address_filter, page, page_size)
                 .await;
+        };
+        let mut result = ch
+            .query_txs(block_filter, address_filter, page, page_size)
+            .await?;
+        for item in &mut result.items {
+            if let Some(full) = self.hot.get_tx(item.hash).await? {
+                *item = full;
+            }
         }
-        Ok(hot)
+        Ok(result)
     }
 
     async fn list_token_transfers(
         &self,
         token_filter: Option<Address>,
         address_filter: Option<Address>,
+        standard: Option<TokenStandard>,
         page: usize,
         page_size: usize,
     ) -> Result<PageResult<TokenTransfer>> {
-        let hot = self
-            .hot
-            .list_token_transfers(token_filter, address_filter, page, page_size)
-            .await?;
-        if !hot.items.is_empty() {
-            return Ok(hot);
+        match self.readable_ledger()? {
+            Some(ch) => {
+                ch.query_token_transfers(token_filter, address_filter, standard, page, page_size)
+                    .await
+            }
+            None => {
+                self.hot
+                    .list_token_transfers(token_filter, address_filter, standard, page, page_size)
+                    .await
+            }
         }
-        if let Some(ch) = &self.clickhouse
-            && let Ok(res) = ch
-                .query_token_transfers(token_filter, address_filter, page, page_size)
-                .await
-        {
-            return Ok(res);
-        }
-        Ok(hot)
     }
 
     async fn insert_internal_txs(&self, txs: Vec<InternalTx>) -> Result<()> {
-        if let Some(ch) = &self.clickhouse
-            && let Err(e) = ch.write_internal_traces(&txs).await
-        {
-            warn!("ClickHouse internal_traces write warning: {e}");
+        if let Some(ch) = &self.clickhouse {
+            ch.write_internal_traces(&txs).await?;
         }
         self.hot.insert_internal_txs(txs).await
     }
@@ -190,34 +211,24 @@ impl ExplorerStore for HybridStore {
         page: usize,
         page_size: usize,
     ) -> Result<PageResult<InternalTx>> {
-        let hot = self
-            .hot
-            .list_internal_txs(tx_filter, address_filter, page, page_size)
-            .await?;
-        if !hot.items.is_empty() {
-            return Ok(hot);
+        match self.readable_ledger()? {
+            Some(ch) => {
+                ch.query_internal_txs(tx_filter, address_filter, page, page_size)
+                    .await
+            }
+            None => {
+                self.hot
+                    .list_internal_txs(tx_filter, address_filter, page, page_size)
+                    .await
+            }
         }
-        if let Some(ch) = &self.clickhouse
-            && let Ok(res) = ch
-                .query_internal_txs(tx_filter, address_filter, page, page_size)
-                .await
-        {
-            return Ok(res);
-        }
-        Ok(hot)
     }
 
     async fn list_token_holders(&self, token: Address, limit: usize) -> Result<Vec<TokenHolder>> {
-        let hot = self.hot.list_token_holders(token, limit).await?;
-        if !hot.is_empty() {
-            return Ok(hot);
+        match self.readable_ledger()? {
+            Some(ch) => ch.query_token_holders(token, limit).await,
+            None => self.hot.list_token_holders(token, limit).await,
         }
-        if let Some(ch) = &self.clickhouse
-            && let Ok(holders) = ch.query_token_holders(token, limit).await
-        {
-            return Ok(holders);
-        }
-        Ok(hot)
     }
 
     async fn list_logs(
@@ -226,19 +237,14 @@ impl ExplorerStore for HybridStore {
         topic0_filter: Option<H256>,
         limit: usize,
     ) -> Result<Vec<LogEntry>> {
-        let hot = self
-            .hot
-            .list_logs(address_filter, topic0_filter, limit)
-            .await?;
-        if !hot.is_empty() {
-            return Ok(hot);
+        match self.readable_ledger()? {
+            Some(ch) => ch.query_logs(address_filter, topic0_filter, limit).await,
+            None => {
+                self.hot
+                    .list_logs(address_filter, topic0_filter, limit)
+                    .await
+            }
         }
-        if let Some(ch) = &self.clickhouse
-            && let Ok(logs) = ch.query_logs(address_filter, topic0_filter, limit).await
-        {
-            return Ok(logs);
-        }
-        Ok(hot)
     }
 
     async fn get_token_info(&self, address: Address) -> Result<Option<TokenInfo>> {
@@ -266,16 +272,18 @@ impl ExplorerStore for HybridStore {
     }
 
     async fn list_tokens(&self, limit: usize) -> Result<Vec<TokenInfo>> {
-        let hot = self.hot.list_tokens(limit).await?;
-        if !hot.is_empty() {
-            return Ok(hot);
+        let Some(ch) = self.readable_ledger()? else {
+            return self.hot.list_tokens(limit).await;
+        };
+        let mut tokens = Vec::new();
+        for token in ch.token_activity(limit).await? {
+            let info = self.get_token_info(token.address).await?;
+            tokens.push(TokenInfo {
+                transfers_count: token.transfers,
+                ..info.unwrap_or_else(|| TokenInfo::unknown(token.address, token.standard))
+            });
         }
-        if let Some(pg) = &self.postgres
-            && let Ok(rows) = pg.list_tokens(limit).await
-        {
-            return Ok(rows);
-        }
-        Ok(hot)
+        Ok(tokens)
     }
 
     async fn get_contract(&self, address: Address) -> Result<Option<ContractInfo>> {
@@ -324,31 +332,20 @@ impl ExplorerStore for HybridStore {
 
     async fn get_stats(&self) -> Result<ChainStats> {
         let mut stats = self.hot.get_stats().await?;
-        if let Some(ch) = &self.clickhouse
-            && let Ok(daily) = ch.list_daily_stats(14).await
-            && daily.len() >= 2
-        {
-            stats.daily_tx_history = daily;
+        if let Some(ch) = self.readable_ledger()? {
+            let ledger = ch.summary().await?;
+            stats.daily_tx_history = ledger.daily;
+            stats.indexed_blocks = ledger.blocks;
+            stats.indexed_txs = ledger.txs;
+            // Counting the transfers of a whole ledger takes too long.
+            stats.indexed_token_transfers = None;
             return Ok(stats);
-        }
-        if let Some(pg) = &self.postgres
-            && let Ok(daily) = pg.list_daily_stats(14).await
-            && !daily.is_empty()
-        {
-            stats.daily_tx_history = daily;
         }
         Ok(stats)
     }
 
-    async fn update_stats(&self, stats: ChainStats) -> Result<()> {
-        self.hot.update_stats(stats).await
-    }
-
-    async fn promote_finalized_up_to(&self, finalized_block: u64) -> Result<u64> {
-        if let Some(pg) = &self.postgres {
-            return pg.promote_finalized_up_to(finalized_block).await;
-        }
-        Ok(0)
+    async fn update_stats(&self, update: StatsUpdate) -> Result<()> {
+        self.hot.update_stats(update).await
     }
 
     async fn list_forked_blocks(&self, limit: usize) -> Result<Vec<ForkedBlock>> {

@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::Router;
 use clap::{Parser, Subcommand};
 use ethrex_scan_api::ApiState;
@@ -6,9 +6,9 @@ use ethrex_scan_backfill::{
     BackfillOptions, TOP_MAINNET_CONTRACTS, import_contracts_from_jsonl,
     import_contracts_from_sourcify, import_labels_from_file, run_backfill,
 };
-use ethrex_scan_client::{EthlambdaClient, EthrexClient};
+use ethrex_scan_client::{EthlambdaClient, EthrexClient, redacted_url};
 use ethrex_scan_indexer::{Indexer, IndexerConfig};
-use ethrex_scan_primitives::{Address, LiveEvent};
+use ethrex_scan_primitives::{Address, LiveEvent, set_chain_id, set_external_lookups};
 use ethrex_scan_storage::{
     ExplorerStore, clickhouse::ClickHouseStore, hybrid::HybridStore, postgres::PostgresStore,
 };
@@ -22,7 +22,7 @@ use tokio::sync::broadcast;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
-use tracing::{info, warn};
+use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -70,6 +70,16 @@ struct Args {
     )]
     clickhouse_db: String,
 
+    /// Contact only the configured nodes: no Sourcify, OpenChain, price feed or web fonts.
+    /// A browser wallet still uses its own provider
+    #[arg(
+        long,
+        global = true,
+        env = "ETHREX_SCAN_OFFLINE",
+        default_value_t = false
+    )]
+    offline: bool,
+
     /// Number of recent blocks to backfill immediately on startup
     #[arg(long, env = "INITIAL_BACKFILL_BLOCKS", default_value_t = 20)]
     backfill_blocks: u64,
@@ -84,14 +94,11 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Parallel historical block ingestion (`from_block..=to_block`) into ClickHouse & PostgreSQL
+    /// Extend the ClickHouse ledger to older blocks. Can run beside the explorer
     Backfill {
-        /// First block to index (defaults to `to_block - 100` when omitted)
+        /// The oldest block to index. Blocks are added from the first one of the ledger down
         #[arg(long)]
-        from_block: Option<u64>,
-        /// Last block to index (defaults to current ethrex head block)
-        #[arg(long)]
-        to_block: Option<u64>,
+        from_block: u64,
         /// Number of concurrent block fetch/index workers
         #[arg(long, default_value_t = 12)]
         concurrency: usize,
@@ -142,27 +149,18 @@ async fn build_store(args: &Args) -> Result<Arc<HybridStore>> {
         .as_deref()
         .filter(|s| !s.trim().is_empty())
     {
-        info!("Enabling ClickHouse ledger backend ({ch_url})");
-        let ch = ClickHouseStore::new(
-            ch_url.to_string(),
-            args.clickhouse_db.clone(),
-            1,
-            "Ethereum Mainnet".to_string(),
+        info!(
+            "Enabling ClickHouse ledger backend ({})",
+            redacted_url(ch_url)
         );
-        if let Err(err) = ch.init_schema().await {
-            warn!("ClickHouse schema init warning (will retry on writes): {err}");
-        }
+        let ch = ClickHouseStore::new(ch_url.to_string(), args.clickhouse_db.clone());
+        ch.init_schema().await.context("setting up ClickHouse")?;
         Some(ch)
     } else {
         None
     };
 
-    let hybrid = Arc::new(HybridStore::new(
-        1,
-        "Ethereum Mainnet".to_string(),
-        pg_store,
-        ch_store,
-    ));
+    let hybrid = Arc::new(HybridStore::new(pg_store, ch_store));
     info!("Active storage backend: {}", hybrid.backend_summary());
     Ok(hybrid)
 }
@@ -176,14 +174,28 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+    set_external_lookups(!args.offline);
     let client = Arc::new(EthrexClient::from_url_or_ipc(&args.ethrex_rpc));
     let hybrid = build_store(&args).await?;
     let store: Arc<dyn ExplorerStore> = hybrid.clone();
 
+    let _lock = match &args.command {
+        None => lock_ledger(&hybrid, "explorer").await?,
+        Some(Command::Backfill { .. }) => lock_ledger(&hybrid, "backfill").await?,
+        Some(_) => None,
+    };
     if let Some(cmd) = args.command {
         return run_subcommand(cmd, client, store).await;
     }
+    if hybrid.clickhouse().is_some() {
+        store.check_ledger().await.context("checking the ledger")?;
+    }
 
+    let node = client.endpoint_label();
+    let beacon_label = match args.ethlambda_beacon.trim() {
+        "" => "none".to_string(),
+        url => redacted_url(url),
+    };
     let beacon = if args.ethlambda_beacon.trim().is_empty() {
         None
     } else {
@@ -233,13 +245,47 @@ async fn main() -> Result<()> {
 
     info!(
         "ethrex-scan listening on http://{} (EL: ethrex @ {}, CL: ethlambda @ {})",
-        args.bind, args.ethrex_rpc, args.ethlambda_beacon
+        args.bind, node, beacon_label
     );
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
+}
+
+/// Makes sure that only one process on this machine writes to one end of a ledger: the explorer
+/// adds blocks at the top, a backfill at the bottom. The lock is held until the result is dropped
+/// or the process ends.
+async fn lock_ledger(store: &HybridStore, end: &str) -> Result<Option<LedgerLock>> {
+    let Some(ledger) = store.clickhouse() else {
+        return Ok(None);
+    };
+    let name = format!("ethrex-scan-{end}-{}", ledger.ledger_id().await?);
+    let lock = take_lock(&name).context("another ethrex-scan is writing to this ledger")?;
+    Ok(Some(lock))
+}
+
+/// A socket name that the kernel gives to one process at a time. Unlike a file, it does not
+/// depend on a directory that processes may not share, such as `TMPDIR`.
+#[cfg(target_os = "linux")]
+type LedgerLock = std::os::unix::net::UnixListener;
+
+#[cfg(target_os = "linux")]
+fn take_lock(name: &str) -> std::io::Result<LedgerLock> {
+    use std::os::linux::net::SocketAddrExt;
+    let address = std::os::unix::net::SocketAddr::from_abstract_name(name)?;
+    LedgerLock::bind_addr(&address)
+}
+
+#[cfg(not(target_os = "linux"))]
+type LedgerLock = std::fs::File;
+
+#[cfg(not(target_os = "linux"))]
+fn take_lock(name: &str) -> std::io::Result<LedgerLock> {
+    let file = std::fs::File::create(std::path::Path::new("/tmp").join(name))?;
+    file.try_lock()?;
+    Ok(file)
 }
 
 async fn run_subcommand(
@@ -250,32 +296,25 @@ async fn run_subcommand(
     match cmd {
         Command::Backfill {
             from_block,
-            to_block,
             concurrency,
             trace_internal,
         } => {
-            let tip = match to_block {
-                Some(n) => n,
-                None => client.block_number().await?,
-            };
-            let start = from_block.unwrap_or_else(|| tip.saturating_sub(100));
+            set_chain_id(client.chain_id().await?);
             let report = run_backfill(
                 client,
                 store,
                 BackfillOptions {
-                    from_block: start,
-                    to_block: tip,
+                    from_block,
                     concurrency,
                     trace_internal,
                 },
             )
             .await?;
             println!(
-                "Backfill complete: {} blocks, {} txs, {} internal txs, {} errors in {:.2}s",
+                "Backfill complete: {} blocks, {} txs, {} internal txs in {:.2}s",
                 report.blocks_indexed,
                 report.txs_indexed,
                 report.internal_txs_indexed,
-                report.errors,
                 report.elapsed_secs
             );
             Ok(())

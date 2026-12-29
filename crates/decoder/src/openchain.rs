@@ -1,3 +1,4 @@
+use ethrex_scan_primitives::external_lookups_enabled;
 use parking_lot::RwLock;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -39,6 +40,9 @@ pub async fn lookup_function_signature(selector: [u8; 4]) -> Option<String> {
     if let Some(cached) = cache.read().get(&selector) {
         return cached.clone();
     }
+    if !external_lookups_enabled() {
+        return None;
+    }
     let hex_sel = format!("0x{}", hex::encode(selector));
     let url = format!(
         "https://api.openchain.xyz/signature-database/v1/lookup?function={hex_sel}&filter=true"
@@ -53,7 +57,8 @@ pub async fn lookup_function_signature(selector: [u8; 4]) -> Option<String> {
             .and_then(|mut m| m.remove(&hex_sel))
             .and_then(|v| v.into_iter().next())
             .map(|e| e.name),
-        _ => None,
+        // Not cached: the service may answer the next time.
+        _ => return None,
     };
     cache.write().insert(selector, found.clone());
     found
@@ -64,6 +69,9 @@ pub async fn lookup_event_signature(topic0_hex: &str) -> Option<String> {
     let cache = EVENT_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
     if let Some(cached) = cache.read().get(topic0_hex) {
         return cached.clone();
+    }
+    if !external_lookups_enabled() {
+        return None;
     }
     let url = format!(
         "https://api.openchain.xyz/signature-database/v1/lookup?event={topic0_hex}&filter=true"
@@ -78,7 +86,8 @@ pub async fn lookup_event_signature(topic0_hex: &str) -> Option<String> {
             .and_then(|mut m| m.remove(topic0_hex))
             .and_then(|v| v.into_iter().next())
             .map(|e| e.name),
-        _ => None,
+        // Not cached: the service may answer the next time.
+        _ => return None,
     };
     cache.write().insert(topic0_hex.to_string(), found.clone());
     found

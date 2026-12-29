@@ -622,6 +622,7 @@ version = "0.1.0"
 dependencies = [
  "ethrex-scan-primitives",
  "hex",
+ "parking_lot",
  "reqwest",
  "serde",
  "serde_json",
@@ -638,6 +639,7 @@ dependencies = [
  "ethrex-scan-decoder",
  "ethrex-scan-primitives",
  "hex",
+ "num-bigint",
  "serde",
  "serde_json",
  "tokio",
@@ -661,12 +663,15 @@ name = "ethrex-scan-indexer"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "axum",
  "ethrex-scan-client",
  "ethrex-scan-decoder",
  "ethrex-scan-primitives",
  "ethrex-scan-storage",
  "futures",
  "hex",
+ "parking_lot",
  "reqwest",
  "serde",
  "serde_json",
@@ -700,6 +705,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
+ "tokio",
  "tracing",
 ]
 
@@ -725,6 +731,7 @@ dependencies = [
 name = "ethrex-scan-web"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "axum",
  "ethrex-scan-client",
  "ethrex-scan-debugger",
@@ -733,11 +740,14 @@ dependencies = [
  "ethrex-scan-primitives",
  "ethrex-scan-storage",
  "ethrex-scan-verifier",
+ "futures",
  "hex",
  "maud",
  "serde",
  "serde_json",
  "tokio",
+ "tower",
+ "tracing",
 ]
 
 [[package]]
@@ -1424,6 +1434,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "num-bigint"
+version = "0.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
+dependencies = [
+ "num-integer",
+ "num-traits",
 ]
 
 [[package]]

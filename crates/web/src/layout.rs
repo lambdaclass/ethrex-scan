@@ -1,9 +1,10 @@
 use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use ethrex_scan_primitives::{
-    Address, ChainStats, DailyStat, format_gwei, format_price_usd, format_u64_commas,
-    lookup_label_record,
+    Address, ChainStats, DailyStat, external_lookups_enabled, format_gwei, format_price_usd,
+    format_u64_commas, lookup_label_record,
 };
+use ethrex_scan_storage::PageResult;
 use maud::{DOCTYPE, Markup, PreEscaped, html};
 
 /// Zero-overhead HTML response wrapper around compile-time Maud markup.
@@ -143,16 +144,6 @@ pub fn page_shell(
     body: Markup,
 ) -> HtmlPage {
     let gas_gwei = format_gwei(stats.base_fee_wei);
-    let price_sign = if stats.eth_change_24h_pct >= 0.0 {
-        "+"
-    } else {
-        ""
-    };
-    let price_class = if stats.eth_change_24h_pct >= 0.0 {
-        "up"
-    } else {
-        "down"
-    };
 
     HtmlPage(html! {
         (DOCTYPE)
@@ -161,36 +152,43 @@ pub fn page_shell(
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 title { (title) " | ethrex-scan" }
+                @if external_lookups_enabled() {
                 link rel="preconnect" href="https://fonts.googleapis.com";
                 link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="";
                 link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap";
+                }
                 link rel="stylesheet" href="/assets/app.css";
                 script {
                     (PreEscaped("try{var t=localStorage.getItem('ethrex_scan_theme');if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}"))
                 }
             }
-            body {
+            body data-chain-id=(stats.chain_id) {
                 // Slim Telemetry Top Bar
                 div class="topbar" {
                     div class="container topbar-inner" {
                         div class="topbar-metrics" {
-                            span {
-                                "ETH Price: "
-                                a href="/" {
-                                    strong { (format_price_usd(stats.eth_price_usd)) }
+                            @if let Some(price) = stats.eth_price_usd {
+                                span {
+                                    "ETH Price: "
+                                    a href="/" { strong { (format_price_usd(price)) } }
+                                    @if let Some(change) = stats.eth_change_24h_pct {
+                                        " "
+                                        span class=(if change >= 0.0 { "up" } else { "down" }) {
+                                            (format!("({change:+.2}%)"))
+                                        }
+                                    }
                                 }
-                                " "
-                                span class=(price_class) {
-                                    "(" (price_sign) (format!("{:.2}%", stats.eth_change_24h_pct)) ")"
+                                span class="topbar-sep" {}
+                            }
+                            // The node has not said anything yet.
+                            @if stats.chain_id != 0 {
+                                span style="display:inline-flex;align-items:center;gap:5px;" {
+                                    (icon_gas())
+                                    "Gas: "
+                                    a href="/gastracker" { strong { (gas_gwei) " Gwei" } }
                                 }
+                                span class="topbar-sep" {}
                             }
-                            span class="topbar-sep" {}
-                            span style="display:inline-flex;align-items:center;gap:5px;" {
-                                (icon_gas())
-                                "Gas: "
-                                a href="/gastracker" { strong { (gas_gwei) " Gwei" } }
-                            }
-                            span class="topbar-sep" {}
                             span class="xsmall" title="LambdaClass Execution + Consensus Stack" {
                                 "Stack: "
                                 a href="/beacon" {
@@ -291,7 +289,16 @@ pub fn page_shell(
                     }
                 }
 
-                main { (body) }
+                main {
+                    @if let Some(reason) = &stats.index_error {
+                        div class="container" {
+                            div class="warning-banner" style="margin-top:12px;" {
+                                "The index is not up to date: " (reason)
+                            }
+                        }
+                    }
+                    (body)
+                }
 
                 div id="tx-preview-popover" class="popover-card" {}
 
@@ -340,9 +347,11 @@ pub fn page_shell(
                         div class="footer-bottom" {
                             div { "Dual-licensed MIT / Apache-2.0 • Zero Ads • Zero Tracking" }
                             div class="mono xsmall" {
-                                "EL #" (format_u64_commas(stats.head_block))
-                                " • CL Slot " (format_u64_commas(stats.beacon_head_slot))
-                                " • Finalized Epoch " (stats.beacon_finalized_epoch)
+                                @if stats.chain_id != 0 { "EL #" (format_u64_commas(stats.head_block)) }
+                                @if let Some(beacon) = &stats.beacon {
+                                    " • CL Slot " (format_u64_commas(beacon.head_slot))
+                                    " • Finalized Epoch " (beacon.finalized_epoch)
+                                }
                             }
                         }
                     }
@@ -415,8 +424,12 @@ pub fn render_sparkline_svg(history: &[DailyStat]) -> Markup {
         last_x = x;
         last_y = y;
     }
-    let max_lbl = format!("{:.1}M", max / 1_000_000.0);
-    let min_lbl = format!("{:.1}M", min / 1_000_000.0);
+    let label = |n: f64| match n {
+        n if n >= 1e6 => format!("{:.1}M", n / 1e6),
+        n if n >= 1e3 => format!("{:.1}K", n / 1e3),
+        n => format!("{n:.0}"),
+    };
+    let (max_lbl, min_lbl) = (label(max), label(min));
     let area_points = format!(
         "{pad_l:.1},{:.1} {points}{:.1},{:.1}",
         h - pad_y,
@@ -444,17 +457,21 @@ pub fn render_sparkline_svg(history: &[DailyStat]) -> Markup {
     }
 }
 
-pub fn render_pager(base_url: &str, page: usize, total_pages: usize) -> Markup {
+pub fn render_pager<T>(base_url: &str, result: &PageResult<T>) -> Markup {
     let sep = if base_url.contains('?') { "&" } else { "?" };
-    let prev = page.saturating_sub(1).max(1);
-    let next = (page + 1).min(total_pages);
+    let (page, last) = (result.page, result.last_page());
+    let link = |to: usize, text: &str, enabled: bool| {
+        html! {
+            a href=(format!("{base_url}{sep}p={to}")) class=(if enabled { "" } else { "disabled" }) { (text) }
+        }
+    };
     html! {
         div class="pager" {
-            a href=(format!("{base_url}{sep}p=1")) class=(if page <= 1 { "disabled" } else { "" }) { "First" }
-            a href=(format!("{base_url}{sep}p={prev}")) class=(if page <= 1 { "disabled" } else { "" }) { "‹" }
-            span class="num" { "Page " (page) " of " (total_pages) }
-            a href=(format!("{base_url}{sep}p={next}")) class=(if page >= total_pages { "disabled" } else { "" }) { "›" }
-            a href=(format!("{base_url}{sep}p={total_pages}")) class=(if page >= total_pages { "disabled" } else { "" }) { "Last" }
+            (link(1, "First", page > 1))
+            (link(page.saturating_sub(1).max(1), "‹", page > 1))
+            span class="num" { "Page " (page) @if let Some(last) = last { " of " (last) } }
+            (link(page.saturating_add(1), "›", result.has_more))
+            @if let Some(last) = last { (link(last, "Last", result.has_more)) }
         }
     }
 }

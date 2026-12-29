@@ -1,12 +1,12 @@
-use crate::{ExplorerStore, PageResult};
+use crate::{ExplorerStore, PageResult, StatsUpdate, page_bounds};
 use anyhow::Result;
 use async_trait::async_trait;
 use ethrex_scan_primitives::{
     Address, Block, ChainStats, ContractInfo, DailyStat, H256, InternalTx, LogEntry, TokenHolder,
-    TokenInfo, TokenStandard, TokenTransfer, Transaction, lookup_known_token, parse_hex_u128,
+    TokenInfo, TokenStandard, TokenTransfer, Transaction, format_utc_date, lookup_known_token,
 };
 use parking_lot::RwLock;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 struct Inner {
     blocks_by_num: BTreeMap<u64, Block>,
@@ -18,7 +18,6 @@ struct Inner {
     token_transfers: Vec<TokenTransfer>,
     transfers_by_token: HashMap<Address, Vec<usize>>,
     transfers_by_address: HashMap<Address, Vec<usize>>,
-    token_balances: HashMap<Address, HashMap<Address, u128>>,
     internal_txs: Vec<InternalTx>,
     internal_by_tx: HashMap<H256, Vec<usize>>,
     internal_by_address: HashMap<Address, Vec<usize>>,
@@ -27,14 +26,54 @@ struct Inner {
     stats: ChainStats,
 }
 
+impl Inner {
+    fn index_transfer(&mut self, transfer: TokenTransfer) {
+        let idx = self.token_transfers.len();
+        let (token, from, to) = (transfer.token_address, transfer.from, transfer.to);
+        self.transfers_by_token.entry(token).or_default().push(idx);
+        self.transfers_by_address.entry(from).or_default().push(idx);
+        if to != from {
+            self.transfers_by_address.entry(to).or_default().push(idx);
+        }
+        let info = self.tokens.entry(token).or_insert_with(|| {
+            lookup_known_token(&token)
+                .cloned()
+                .unwrap_or_else(|| TokenInfo::unknown(token, transfer.standard))
+        });
+        info.transfers_count += 1;
+        self.token_transfers.push(transfer);
+    }
+
+    fn index_internal_tx(&mut self, tx: InternalTx) {
+        let idx = self.internal_txs.len();
+        self.internal_by_tx.entry(tx.tx_hash).or_default().push(idx);
+        self.internal_by_address
+            .entry(tx.from)
+            .or_default()
+            .push(idx);
+        if let Some(to) = tx.to
+            && to != tx.from
+        {
+            self.internal_by_address.entry(to).or_default().push(idx);
+        }
+        self.internal_txs.push(tx);
+    }
+}
+
 /// Ultra-fast in-memory indexed store (sub-microsecond lookups, zero setup).
 /// Used as the hot unfinalized cache or standalone dev/fast-explorer backend.
 pub struct MemoryStore {
     inner: RwLock<Inner>,
 }
 
+impl Default for MemoryStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MemoryStore {
-    pub fn new(chain_id: u64, network_name: String) -> Self {
+    pub fn new() -> Self {
         Self {
             inner: RwLock::new(Inner {
                 blocks_by_num: BTreeMap::new(),
@@ -46,73 +85,52 @@ impl MemoryStore {
                 token_transfers: Vec::new(),
                 transfers_by_token: HashMap::new(),
                 transfers_by_address: HashMap::new(),
-                token_balances: HashMap::new(),
                 internal_txs: Vec::new(),
                 internal_by_tx: HashMap::new(),
                 internal_by_address: HashMap::new(),
                 tokens: HashMap::new(),
                 contracts: HashMap::new(),
-                stats: ChainStats {
-                    chain_id,
-                    network_name,
-                    head_block: 0,
-                    safe_block: 0,
-                    finalized_block: 0,
-                    indexed_blocks: 0,
-                    indexed_txs: 0,
-                    indexed_token_transfers: 0,
-                    base_fee_wei: 0,
-                    priority_fee_wei: 0,
-                    blob_base_fee_wei: 0,
-                    tps: 0.0,
-                    eth_price_usd: 3250.00,
-                    eth_change_24h_pct: 1.42,
-                    ethrex_client_version: "ethrex".to_string(),
-                    ethlambda_client_version: "ethlambda".to_string(),
-                    beacon_head_slot: 0,
-                    beacon_head_epoch: 0,
-                    beacon_finalized_epoch: 0,
-                    beacon_justified_epoch: 0,
-                    beacon_sync_distance: 0,
-                    beacon_connected: false,
-                    daily_tx_history: default_sparkline_history(),
-                },
+                stats: ChainStats::unknown(),
             }),
         }
     }
 }
 
-fn default_sparkline_history() -> Vec<DailyStat> {
-    let counts = [
-        1_142_000, 1_189_000, 1_215_000, 1_198_000, 1_240_000, 1_305_000, 1_278_000, 1_220_000,
-        1_265_000, 1_312_000, 1_295_000, 1_340_000, 1_328_000, 1_362_000,
-    ];
-    counts
-        .into_iter()
-        .enumerate()
-        .map(|(i, tx_count)| DailyStat {
-            date: format!("D-{}", 14 - i),
+/// Transactions per UTC day over the given blocks, for the last 14 days that have any.
+fn daily_tx_history<'a>(blocks: impl Iterator<Item = &'a Block>) -> Vec<DailyStat> {
+    let mut days: BTreeMap<u64, u64> = BTreeMap::new();
+    for block in blocks {
+        *days.entry(block.timestamp / 86_400).or_default() += u64::from(block.tx_count);
+    }
+    let skip = days.len().saturating_sub(14);
+    days.into_iter()
+        .skip(skip)
+        .map(|(day, tx_count)| DailyStat {
+            date: format_utc_date(day * 86_400),
             tx_count,
         })
         .collect()
 }
 
 fn paginate<T: Clone>(items: &[T], page: usize, page_size: usize) -> PageResult<T> {
-    let page = page.max(1);
-    let page_size = page_size.clamp(1, 100);
-    let total = items.len();
-    let start = (page - 1).saturating_mul(page_size);
-    let slice = if start >= total {
-        Vec::new()
-    } else {
-        let end = (start + page_size).min(total);
-        items[start..end].to_vec()
-    };
+    let (page, page_size) = page_bounds(page, page_size);
+    let start = (page - 1).saturating_mul(page_size).min(items.len());
+    let end = start.saturating_add(page_size).min(items.len());
     PageResult {
-        items: slice,
-        total,
+        items: items[start..end].to_vec(),
+        total: Some(items.len()),
+        has_more: end < items.len(),
         page,
         page_size,
+    }
+}
+
+impl MemoryStore {
+    /// The blocks from `number` on.
+    pub(crate) fn blocks_from(&self, number: u64) -> Vec<Block> {
+        let guard = self.inner.read();
+        let blocks = guard.blocks_by_num.range(number..);
+        blocks.map(|(_, block)| block.clone()).collect()
     }
 }
 
@@ -153,50 +171,7 @@ impl ExplorerStore for MemoryStore {
             }
 
             for transfer in &tx.token_transfers {
-                let idx = guard.token_transfers.len();
-                let token_addr = transfer.token_address;
-                let from = transfer.from;
-                let to = transfer.to;
-                guard.token_transfers.push(transfer.clone());
-                guard
-                    .transfers_by_token
-                    .entry(token_addr)
-                    .or_default()
-                    .push(idx);
-                guard
-                    .transfers_by_address
-                    .entry(from)
-                    .or_default()
-                    .push(idx);
-                if to != from {
-                    guard.transfers_by_address.entry(to).or_default().push(idx);
-                }
-                if transfer.standard == TokenStandard::Erc20 {
-                    let amt = parse_hex_u128(&transfer.amount_hex);
-                    let holders = guard.token_balances.entry(token_addr).or_default();
-                    if !from.is_zero() {
-                        let bal = holders.entry(from).or_insert(0);
-                        *bal = bal.saturating_sub(amt);
-                    }
-                    if !to.is_zero() {
-                        let bal = holders.entry(to).or_insert(0);
-                        *bal = bal.saturating_add(amt);
-                    }
-                }
-                let entry = guard.tokens.entry(token_addr).or_insert_with(|| {
-                    lookup_known_token(&token_addr)
-                        .cloned()
-                        .unwrap_or_else(|| TokenInfo {
-                            address: token_addr,
-                            standard: transfer.standard,
-                            name: format!("Token {}", token_addr.short()),
-                            symbol: "TOKEN".to_string(),
-                            decimals: 18,
-                            total_supply_hex: None,
-                            transfers_count: 0,
-                        })
-                });
-                entry.transfers_count += 1;
+                guard.index_transfer(transfer.clone());
             }
 
             guard.txs_by_hash.insert(tx_hash, tx);
@@ -205,11 +180,9 @@ impl ExplorerStore for MemoryStore {
         guard.txs_by_block.insert(num, block_hashes);
         guard.stats.indexed_blocks = guard.blocks_by_num.len() as u64;
         guard.stats.indexed_txs = guard.txs_by_hash.len() as u64;
-        guard.stats.indexed_token_transfers = guard.token_transfers.len() as u64;
+        guard.stats.indexed_token_transfers = Some(guard.token_transfers.len() as u64);
         if num > guard.stats.head_block {
             guard.stats.head_block = num;
-            guard.stats.safe_block = num.saturating_sub(32);
-            guard.stats.finalized_block = num.saturating_sub(64);
         }
         Ok(())
     }
@@ -231,17 +204,38 @@ impl ExplorerStore for MemoryStore {
                 }
             }
         }
-        let valid_hashes: std::collections::HashSet<H256> =
-            guard.txs_by_hash.keys().copied().collect();
+        let valid_hashes: HashSet<H256> = guard.txs_by_hash.keys().copied().collect();
         guard.tx_order.retain(|h| valid_hashes.contains(h));
         for list in guard.txs_by_address.values_mut() {
             list.retain(|h| valid_hashes.contains(h));
         }
+        guard.txs_by_address.retain(|_, list| !list.is_empty());
+
+        // Positions in the lists below change, so build them and what depends on them again.
+        let transfers = std::mem::take(&mut guard.token_transfers);
+        guard.transfers_by_token.clear();
+        guard.transfers_by_address.clear();
+        for token in guard.tokens.values_mut() {
+            token.transfers_count = 0;
+        }
+        for transfer in transfers {
+            if transfer.block_number < block_number {
+                guard.index_transfer(transfer);
+            }
+        }
+        let internal_txs = std::mem::take(&mut guard.internal_txs);
+        guard.internal_by_tx.clear();
+        guard.internal_by_address.clear();
+        for tx in internal_txs {
+            if tx.block_number < block_number {
+                guard.index_internal_tx(tx);
+            }
+        }
+
         guard.stats.indexed_blocks = guard.blocks_by_num.len() as u64;
         guard.stats.indexed_txs = guard.txs_by_hash.len() as u64;
-        if let Some((&top, _)) = guard.blocks_by_num.iter().next_back() {
-            guard.stats.head_block = top;
-        }
+        guard.stats.indexed_token_transfers = Some(guard.token_transfers.len() as u64);
+        guard.stats.head_block = guard.blocks_by_num.keys().next_back().copied().unwrap_or(0);
         Ok(())
     }
 
@@ -277,7 +271,16 @@ impl ExplorerStore for MemoryStore {
     ) -> Result<PageResult<Transaction>> {
         let guard = self.inner.read();
         let hashes: Vec<H256> = if let Some(bnum) = block_filter {
-            guard.txs_by_block.get(&bnum).cloned().unwrap_or_default()
+            let mut hashes = guard.txs_by_block.get(&bnum).cloned().unwrap_or_default();
+            if let Some(address) = address_filter {
+                hashes.retain(|h| {
+                    guard
+                        .txs_by_hash
+                        .get(h)
+                        .is_some_and(|t| t.involves(address))
+                });
+            }
+            hashes
         } else if let Some(addr) = address_filter {
             guard
                 .txs_by_address
@@ -297,6 +300,7 @@ impl ExplorerStore for MemoryStore {
         Ok(PageResult {
             items,
             total: page_hashes.total,
+            has_more: page_hashes.has_more,
             page: page_hashes.page,
             page_size: page_hashes.page_size,
         })
@@ -306,11 +310,12 @@ impl ExplorerStore for MemoryStore {
         &self,
         token_filter: Option<Address>,
         address_filter: Option<Address>,
+        standard: Option<TokenStandard>,
         page: usize,
         page_size: usize,
     ) -> Result<PageResult<TokenTransfer>> {
         let guard = self.inner.read();
-        let indices: Vec<usize> = match (token_filter, address_filter) {
+        let mut indices: Vec<usize> = match (token_filter, address_filter) {
             (Some(tok), Some(addr)) => guard
                 .transfers_by_token
                 .get(&tok)
@@ -337,6 +342,9 @@ impl ExplorerStore for MemoryStore {
                 .unwrap_or_default(),
             (None, None) => (0..guard.token_transfers.len()).rev().collect(),
         };
+        if let Some(standard) = standard {
+            indices.retain(|&i| guard.token_transfers[i].standard == standard);
+        }
         let page_idxs = paginate(&indices, page, page_size);
         let items = page_idxs
             .items
@@ -346,6 +354,7 @@ impl ExplorerStore for MemoryStore {
         Ok(PageResult {
             items,
             total: page_idxs.total,
+            has_more: page_idxs.has_more,
             page: page_idxs.page,
             page_size: page_idxs.page_size,
         })
@@ -353,22 +362,16 @@ impl ExplorerStore for MemoryStore {
 
     async fn insert_internal_txs(&self, txs: Vec<InternalTx>) -> Result<()> {
         let mut guard = self.inner.write();
-        for itx in txs {
-            let idx = guard.internal_txs.len();
-            let txh = itx.tx_hash;
-            let from = itx.from;
-            let to = itx.to;
-            guard.internal_txs.push(itx);
-            guard.internal_by_tx.entry(txh).or_default().push(idx);
-            guard.internal_by_address.entry(from).or_default().push(idx);
-            if let Some(to_addr) = to
-                && to_addr != from
-            {
-                guard
-                    .internal_by_address
-                    .entry(to_addr)
-                    .or_default()
-                    .push(idx);
+        // Two requests can trace the same transaction at once. Its calls are always stored
+        // together, so what is there is complete.
+        let known: HashSet<H256> = txs
+            .iter()
+            .map(|t| t.tx_hash)
+            .filter(|hash| guard.internal_by_tx.contains_key(hash))
+            .collect();
+        for tx in txs {
+            if !known.contains(&tx.tx_hash) {
+                guard.index_internal_tx(tx);
             }
         }
         Ok(())
@@ -402,6 +405,7 @@ impl ExplorerStore for MemoryStore {
         Ok(PageResult {
             items,
             total: page_idxs.total,
+            has_more: page_idxs.has_more,
             page: page_idxs.page,
             page_size: page_idxs.page_size,
         })
@@ -409,29 +413,11 @@ impl ExplorerStore for MemoryStore {
 
     async fn list_token_holders(&self, token: Address, limit: usize) -> Result<Vec<TokenHolder>> {
         let guard = self.inner.read();
-        let Some(map) = guard.token_balances.get(&token) else {
-            return Ok(Vec::new());
-        };
-        let mut rows: Vec<(Address, u128)> = map
-            .iter()
-            .filter(|(_, b)| **b > 0)
-            .map(|(&a, &b)| (a, b))
-            .collect();
-        rows.sort_by_key(|(_, b)| std::cmp::Reverse(*b));
-        let total: u128 = rows.iter().map(|(_, b)| *b).sum();
-        Ok(rows
-            .into_iter()
-            .take(limit)
-            .map(|(address, balance_raw)| TokenHolder {
-                address,
-                balance_raw,
-                share_pct: if total == 0 {
-                    0.0
-                } else {
-                    (balance_raw as f64 / total as f64) * 100.0
-                },
-            })
-            .collect())
+        let transfers = guard.transfers_by_token.get(&token).into_iter().flatten();
+        let erc20 = transfers
+            .map(|&i| &guard.token_transfers[i])
+            .filter(|t| t.standard == TokenStandard::Erc20);
+        crate::holders::rank(erc20, limit)
     }
 
     async fn list_logs(
@@ -474,7 +460,15 @@ impl ExplorerStore for MemoryStore {
     }
 
     async fn upsert_token_info(&self, info: TokenInfo) -> Result<()> {
-        self.inner.write().tokens.insert(info.address, info);
+        let mut guard = self.inner.write();
+        // The count belongs to the index, which may have moved on since `info` was read.
+        let known = guard.tokens.get(&info.address);
+        let transfers_count = known.map_or(0, |t| t.transfers_count);
+        let info = TokenInfo {
+            transfers_count,
+            ..info
+        };
+        guard.tokens.insert(info.address, info);
         Ok(())
     }
 
@@ -516,11 +510,44 @@ impl ExplorerStore for MemoryStore {
     }
 
     async fn get_stats(&self) -> Result<ChainStats> {
-        Ok(self.inner.read().stats.clone())
+        let guard = self.inner.read();
+        let mut stats = guard.stats.clone();
+        stats.daily_tx_history = daily_tx_history(guard.blocks_by_num.values());
+        Ok(stats)
     }
 
-    async fn update_stats(&self, stats: ChainStats) -> Result<()> {
-        self.inner.write().stats = stats;
+    async fn update_stats(&self, update: StatsUpdate) -> Result<()> {
+        update(&mut self.inner.write().stats);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_calls_of_a_transaction_are_stored_once() {
+        let store = MemoryStore::new();
+        let call = |id: &str| InternalTx {
+            block_number: 1,
+            tx_hash: H256([1; 32]),
+            trace_id: id.to_string(),
+            call_type: "CALL".to_string(),
+            from: Address::ZERO,
+            to: None,
+            value_wei: 0,
+            gas: 0,
+            gas_used: 0,
+            is_error: false,
+            error: None,
+            timestamp: 0,
+        };
+        for _ in 0..2 {
+            let calls = vec![call("0"), call("1")];
+            store.insert_internal_txs(calls).await.unwrap();
+        }
+        let page = store.list_internal_txs(None, None, 1, 25).await.unwrap();
+        assert_eq!(page.total, Some(2));
     }
 }

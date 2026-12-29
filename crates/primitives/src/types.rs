@@ -188,6 +188,7 @@ pub struct Block {
     pub miner: Address,
     pub gas_limit: u64,
     pub gas_used: u64,
+    #[serde(with = "crate::amount::option")]
     pub base_fee_per_gas: Option<u128>,
     pub blob_gas_used: Option<u64>,
     pub excess_blob_gas: Option<u64>,
@@ -195,7 +196,9 @@ pub struct Block {
     pub extra_data: Vec<u8>,
     pub tx_count: u32,
     pub withdrawals_count: u32,
+    #[serde(with = "crate::amount")]
     pub total_fees_wei: u128,
+    #[serde(with = "crate::amount")]
     pub burnt_fees_wei: u128,
     pub tx_hashes: Vec<H256>,
 }
@@ -254,19 +257,25 @@ pub struct Transaction {
     pub from: Address,
     pub to: Option<Address>,
     pub created_contract: Option<Address>,
+    #[serde(with = "crate::amount")]
     pub value_wei: u128,
     pub gas_limit: u64,
     pub gas_used: u64,
+    #[serde(with = "crate::amount")]
     pub gas_price: u128,
+    #[serde(with = "crate::amount")]
     pub effective_gas_price: u128,
+    #[serde(with = "crate::amount::option")]
     pub max_fee_per_gas: Option<u128>,
+    #[serde(with = "crate::amount::option")]
     pub max_priority_fee_per_gas: Option<u128>,
     pub nonce: u64,
     pub input: Vec<u8>,
     pub method_selector: Option<[u8; 4]>,
     pub method_name: String,
     pub action_summary: Option<String>,
-    pub status: bool,
+    /// `None` for blocks before Byzantium, whose receipts do not say whether a transaction failed.
+    pub status: Option<bool>,
     pub blob_versioned_hashes: Vec<H256>,
     #[serde(default)]
     pub authorization_list: Vec<AuthorizationItem>,
@@ -275,6 +284,23 @@ pub struct Transaction {
 }
 
 impl Transaction {
+    /// Whether the account sent or received the transaction, or was created by it.
+    pub fn involves(&self, address: Address) -> bool {
+        self.from == address || self.to == Some(address) || self.created_contract == Some(address)
+    }
+
+    pub fn failed(&self) -> bool {
+        self.status == Some(false)
+    }
+
+    pub fn status_label(&self) -> &'static str {
+        match self.status {
+            Some(true) => "Success",
+            Some(false) => "Fail",
+            None => "Unknown",
+        }
+    }
+
     pub fn fee_wei(&self) -> u128 {
         (self.gas_used as u128).saturating_mul(self.effective_gas_price)
     }
@@ -329,9 +355,25 @@ pub struct TokenInfo {
     pub standard: TokenStandard,
     pub name: String,
     pub symbol: String,
-    pub decimals: u8,
+    /// `None` if the contract does not say.
+    pub decimals: Option<u8>,
     pub total_supply_hex: Option<String>,
     pub transfers_count: u64,
+}
+
+impl TokenInfo {
+    /// A token whose contract has not been asked yet.
+    pub fn unknown(address: Address, standard: TokenStandard) -> Self {
+        Self {
+            address,
+            standard,
+            name: format!("Token {}", address.short()),
+            symbol: "TOKEN".to_string(),
+            decimals: None,
+            total_supply_hex: None,
+            transfers_count: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -368,6 +410,7 @@ pub struct InternalTx {
     pub call_type: String,
     pub from: Address,
     pub to: Option<Address>,
+    #[serde(with = "crate::amount")]
     pub value_wei: u128,
     pub gas: u64,
     pub gas_used: u64,
@@ -379,6 +422,7 @@ pub struct InternalTx {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokenHolder {
     pub address: Address,
+    #[serde(with = "crate::amount")]
     pub balance_raw: u128,
     pub share_pct: f64,
 }
@@ -388,6 +432,7 @@ pub struct CallTrace {
     pub call_type: String,
     pub from: Address,
     pub to: Option<Address>,
+    #[serde(with = "crate::amount")]
     pub value_wei: u128,
     pub gas: u64,
     pub gas_used: u64,
@@ -421,31 +466,71 @@ pub struct ForkedBlock {
     pub tx_count: u32,
 }
 
+/// State of the consensus node.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BeaconInfo {
+    pub client_version: String,
+    pub head_slot: u64,
+    pub head_epoch: u64,
+    pub finalized_epoch: u64,
+    pub justified_epoch: u64,
+    pub sync_distance: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChainStats {
     pub chain_id: u64,
     pub network_name: String,
     pub head_block: u64,
-    pub safe_block: u64,
-    pub finalized_block: u64,
+    /// `None` while the node reports no such block.
+    pub safe_block: Option<u64>,
+    pub finalized_block: Option<u64>,
+    /// Why the indexer cannot go on, `None` while it can.
+    pub index_error: Option<String>,
     pub indexed_blocks: u64,
     pub indexed_txs: u64,
-    pub indexed_token_transfers: u64,
+    /// `None` where the store cannot count them quickly.
+    pub indexed_token_transfers: Option<u64>,
+    #[serde(with = "crate::amount")]
     pub base_fee_wei: u128,
+    #[serde(with = "crate::amount")]
     pub priority_fee_wei: u128,
+    #[serde(with = "crate::amount")]
     pub blob_base_fee_wei: u128,
     pub tps: f64,
-    pub eth_price_usd: f64,
-    pub eth_change_24h_pct: f64,
+    /// ETH/USD spot price, `None` until a price source has answered.
+    pub eth_price_usd: Option<f64>,
+    pub eth_change_24h_pct: Option<f64>,
     pub ethrex_client_version: String,
-    pub ethlambda_client_version: String,
-    pub beacon_head_slot: u64,
-    pub beacon_head_epoch: u64,
-    pub beacon_finalized_epoch: u64,
-    pub beacon_justified_epoch: u64,
-    pub beacon_sync_distance: u64,
-    pub beacon_connected: bool,
+    /// `None` while no Beacon API answers.
+    pub beacon: Option<BeaconInfo>,
     pub daily_tx_history: Vec<DailyStat>,
+}
+
+impl ChainStats {
+    /// Statistics of a node that has not answered yet.
+    pub fn unknown() -> Self {
+        Self {
+            chain_id: 0,
+            network_name: "Unknown network".to_string(),
+            head_block: 0,
+            safe_block: None,
+            finalized_block: None,
+            index_error: Some("waiting for the node".to_string()),
+            indexed_blocks: 0,
+            indexed_txs: 0,
+            indexed_token_transfers: Some(0),
+            base_fee_wei: 0,
+            priority_fee_wei: 0,
+            blob_base_fee_wei: 0,
+            tps: 0.0,
+            eth_price_usd: None,
+            eth_change_24h_pct: None,
+            ethrex_client_version: "ethrex".to_string(),
+            beacon: None,
+            daily_tx_history: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

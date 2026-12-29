@@ -1,4 +1,4 @@
-use ethrex_scan_primitives::{Address, ContractInfo, ContractSourceFile};
+use ethrex_scan_primitives::{Address, ContractInfo, ContractSourceFile, external_lookups_enabled};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -64,6 +64,11 @@ impl SourcifyClient {
         chain_id: u64,
         address: Address,
     ) -> Option<ContractInfo> {
+        // Development chain IDs are shared by every private network, so nothing published for
+        // them can describe this one.
+        if !external_lookups_enabled() || matches!(chain_id, 9 | 1337 | 31337 | 31338) {
+            return None;
+        }
         if self
             .negative_cache
             .read()

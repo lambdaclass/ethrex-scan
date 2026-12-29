@@ -19,6 +19,7 @@ services:
     command: >
       --http.addr 0.0.0.0
       --http.port 8545
+      --http.api eth,net,web3,debug,txpool
       --network ${ETHREX_NETWORK:-mainnet}
       --authrpc.addr 0.0.0.0
       --authrpc.port 8551

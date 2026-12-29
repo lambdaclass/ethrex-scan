@@ -63,6 +63,9 @@ Runs a local `ethrex --dev` node using [testnet/genesis.json](testnet/genesis.js
 # or:
 nix run .#testnet
 
+# In another terminal: send transfers, deployments, token activity and a revert
+nix develop -c ./testnet/seed.sh
+
 # Or 100% containerized (ethrex + ClickHouse + PostgreSQL + Valkey + ethrex-scan)
 docker compose -f docker-compose.testnet.yml up -d
 ```
@@ -97,10 +100,11 @@ Every CLI flag can also be passed via environment variable:
 | `--bind` | `ETHREX_SCAN_BIND` | `0.0.0.0:3000` | HTTP listen address & port |
 | `--ethrex-rpc` | `ETHREX_RPC_URL` | `http://127.0.0.1:8545` | `ethrex` HTTP JSON-RPC URL or Unix IPC socket path |
 | `--ethlambda-beacon` | `ETHLAMBDA_BEACON_URL` | `http://127.0.0.1:5052` | `ethlambda` Beacon API URL (empty string disables) |
-| `--postgres-url` | `DATABASE_URL` | *(none)* | Optional PostgreSQL URL for durable contracts, tokens, daily stats & unfinalized blocks |
+| `--postgres-url` | `DATABASE_URL` | *(none)* | Optional PostgreSQL URL for verified contracts, tokens, labels and forked blocks |
 | `--clickhouse-url` | `CLICKHOUSE_URL` | *(none)* | Optional ClickHouse HTTP URL (e.g. `http://127.0.0.1:8123`) |
 | `--clickhouse-db` | `CLICKHOUSE_DB` | `ethrex_scan` | ClickHouse database name |
 | `--backfill-blocks` | `INITIAL_BACKFILL_BLOCKS` | `20` | Recent blocks to index immediately on startup |
+| `--offline` | `ETHREX_SCAN_OFFLINE` | `false` | Contact only the configured nodes: no Sourcify, OpenChain, price feed or web fonts |
 | `--poll-interval-ms` | `POLL_INTERVAL_MS` | `1500` | Polling interval in milliseconds for new head blocks |
 
 ---
@@ -111,7 +115,7 @@ Every CLI flag can also be passed via environment variable:
 
 - `/` — Live dashboard, search (`/` or `⌘K`), bento telemetry, latest blocks & transactions
 - `/blocks`, `/blocks_forked`, & `/block/{number}` — Blocks list, reorged/forked blocks, gas utilization, MEV/blob details, and `ethlambda` Consensus tab
-- `/charts` — Network charts & daily transaction history backed by ClickHouse / PostgreSQL
+- `/charts` — Network charts & daily transaction history of the indexed blocks
 - `/txs`, `/txsPending`, `/txsInternal`, & `/tx/{hash}` — Overview, EIP-7702 Authorization List, decoded Input Data, Logs (`Hex`/`Dec`), **Net Balance Changes Matrix**, Internal Txns, and Call Trace
 - `/blobs` & `/advanced-filter` — EIP-4844 Blob Explorer + L2 rollup submitter leaderboard & multi-criteria filter with CSV export
 - `/address/{addr}` — Live balance, ENS badge, EIP-7702 Delegated EOA detection, transactions, internal txns, token transfers, CSV export, and **`Contract ✓`** (`Code` with Solidity syntax highlighting, `Read`, `Write`, `Read as Proxy`, `Write as Proxy`)
@@ -121,8 +125,9 @@ Every CLI flag can also be passed via environment variable:
 ### Data Backfill & Bulk Import CLI
 
 ```bash
-# Parallel historical block ingestion into ClickHouse + PostgreSQL
-ethrex-scan backfill --from-block 22000000 --to-block 22001000 --concurrency 16
+# Extend the ClickHouse ledger to older blocks. Run the explorer once before, and beside it if you like.
+# Stopping is safe, and running it again goes on from there.
+ethrex-scan backfill --from-block 22000000 --concurrency 16 --clickhouse-url "$CLICKHOUSE_URL"
 
 # Warm local PostgreSQL cache with Top Mainnet verified contracts (+ proxy implementations)
 ethrex-scan import-contracts --top-mainnet --postgres-url "$DATABASE_URL"
@@ -135,7 +140,7 @@ ethrex-scan import-labels --file ./labels.json --postgres-url "$DATABASE_URL"
 ### Drop-In Etherscan V1 / V2 & REST API
 
 ```bash
-# Live node & sync health
+# Node & index health: 200 when the index follows the node, 503 when it is behind or the node is unreachable
 curl http://localhost:3000/healthz
 
 # Etherscan V2 drop-in: fetch verified source & proxy implementation (USDC)
@@ -206,6 +211,9 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 nix flake check --no-build
+
+# Latency of every page and API route against a running explorer
+./scripts/bench-routes.sh http://127.0.0.1:3000 ADDRESS TOKEN TX_HASH
 ```
 
 ---

@@ -14,8 +14,8 @@ Status legend:
 ### 1. Persistent Full Mainnet Storage & Backfill
 - [x] ClickHouse write pipeline (`blocks`, `transactions`, `address_transactions`, `token_transfers`, `logs`, `internal_traces`)
 - [x] ClickHouse **read queries** backing all pages & APIs (sub-50ms lookups on mega-addresses like USDT/Uniswap, plus token transfers, logs, internal traces, holders & daily charts)
-- [x] PostgreSQL repository (`sqlx`) for durable mutable state (verified contracts, tokens, address labels, daily stats, unfinalized & forked blocks)
-- [x] Two-tier finality & reorg query router (unfinalized tail in Postgres + `ethlambda`-anchored finality promotion + ClickHouse ledger rollback on reorg)
+- [x] PostgreSQL repository (`sqlx`) for durable mutable state (verified contracts, tokens, address labels, forked blocks)
+- [x] Reorg handling: ClickHouse alone holds the canonical blocks, is compared with the node on every pass and after a restart, and is rolled back to the common ancestor
 - [x] Parallel historical Mainnet backfill CLI (`crates/backfill` — `ethrex-scan backfill`, `import-contracts`, `import-labels`)
 
 ### 2. Smart Contract Verification & Full Contract Tab
@@ -75,7 +75,7 @@ Status legend:
   - [ ] Verified Signatures (`/verifiedSignatures` — EIP-191 / EIP-712)
   - [ ] Contract Diff Checker (`/contractdiffchecker`)
   - [x] Bytecode to Opcode Disassembler (`/opcode-tool` + `POST /api/v1/disassemble`, full Cancun/Pectra opcodes)
-- [x] **Network Charts & Stats (`/charts`)**: Daily Txns backed by real ClickHouse/Postgres `daily_stats` + `/api/v1/charts`
+- [x] **Network Charts & Stats (`/charts`)**: Daily Txns from the indexed blocks + `/api/v1/charts`
 - [~] **Modern Ethereum Protocol Views**:
   - [x] EIP-4844 Blobs (`/blobs` + `/api/v1/blobs` + L2 rollup blob submitter leaderboard)
   - [ ] Beacon Withdrawals (`/txsBeaconWithdrawal`) & Beacon Deposits (`/txsBeaconDeposit`)

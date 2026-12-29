@@ -1,8 +1,7 @@
 use anyhow::Result;
-use chrono::{DateTime, Utc};
 use ethrex_scan_primitives::{
-    Address, AddressLabelRecord, Block, ContractInfo, ContractSourceFile, DailyStat, ForkedBlock,
-    H256, TokenInfo, TokenStandard, all_default_labels, register_labels,
+    Address, AddressLabelRecord, Block, ContractInfo, ContractSourceFile, ForkedBlock, H256,
+    TokenInfo, TokenStandard, all_default_labels, register_labels,
 };
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row};
@@ -11,7 +10,8 @@ use std::time::Duration;
 const INIT_SQL: &str = include_str!("../../../migrations/postgres/001_init.sql");
 
 /// Durable PostgreSQL metadata store for verified contracts, token metadata,
-/// address labels, daily stats, and unfinalized/forked block tracking.
+/// address labels and forked blocks. It has no canonical blocks: only one store may say what is
+/// indexed, or a restart has to guess which one is right.
 #[derive(Clone)]
 pub struct PostgresStore {
     pool: PgPool,
@@ -110,85 +110,28 @@ impl PostgresStore {
         Ok(rows.into_iter().map(row_to_label).collect())
     }
 
-    pub async fn record_unfinalized_block(&self, block: &Block) -> Result<()> {
-        let row = sqlx::query(
-            "INSERT INTO unfinalized_blocks (block_number, block_hash, parent_hash, timestamp, tx_count, is_canonical)
-             VALUES ($1, $2, $3, $4, $5, TRUE)
-             ON CONFLICT (block_number) DO UPDATE SET
-               block_hash = EXCLUDED.block_hash,
-               parent_hash = EXCLUDED.parent_hash,
-               timestamp = EXCLUDED.timestamp,
-               tx_count = EXCLUDED.tx_count,
-               is_canonical = TRUE
-             RETURNING (xmax = 0) AS inserted",
-        )
-        .bind(block.number as i64)
-        .bind(block.hash.0.as_slice())
-        .bind(block.parent_hash.0.as_slice())
-        .bind(block.timestamp as i64)
-        .bind(block.tx_count as i32)
-        .fetch_one(&self.pool)
-        .await?;
-
-        let newly_inserted: bool = row.get("inserted");
-
-        // Keep only the latest ~128 canonical unfinalized blocks in Postgres
-        // (preserve non-canonical reorged blocks for /blocks_forked inspection)
-        let prune_below = block.number.saturating_sub(128) as i64;
-        if prune_below > 0 {
-            let _ = sqlx::query(
-                "DELETE FROM unfinalized_blocks WHERE block_number < $1 AND is_canonical = TRUE",
-            )
-            .bind(prune_below)
-            .execute(&self.pool)
-            .await;
-        }
-
-        // Accumulate real daily tx count for charts (only once per newly seen block)
-        if newly_inserted {
-            let date_str = DateTime::<Utc>::from_timestamp(block.timestamp as i64, 0)
-                .map(|dt| dt.format("%Y-%m-%d").to_string())
-                .unwrap_or_else(|| "unknown".to_string());
+    /// Remembers blocks that a reorg took out of the chain. Only adds rows.
+    pub async fn record_forked_blocks(&self, blocks: &[Block]) -> Result<()> {
+        for block in blocks {
             sqlx::query(
-                "INSERT INTO daily_stats (stat_date, tx_count, updated_at)
-                 VALUES ($1, $2, NOW())
-                 ON CONFLICT (stat_date) DO UPDATE SET
-                   tx_count = daily_stats.tx_count + EXCLUDED.tx_count,
-                   updated_at = NOW()",
+                "INSERT INTO forked_blocks (block_hash, block_number, parent_hash, timestamp, tx_count)
+                 VALUES ($1, $2, $3, $4, $5) ON CONFLICT (block_hash) DO NOTHING",
             )
-            .bind(date_str)
-            .bind(block.tx_count as i64)
+            .bind(block.hash.0.as_slice())
+            .bind(block.number as i64)
+            .bind(block.parent_hash.0.as_slice())
+            .bind(block.timestamp as i64)
+            .bind(block.tx_count as i32)
             .execute(&self.pool)
             .await?;
         }
-
-        Ok(())
-    }
-
-    /// Promotes canonical unfinalized blocks up to `finalized_block` once consensus finality advances.
-    pub async fn promote_finalized_up_to(&self, finalized_block: u64) -> Result<u64> {
-        let res = sqlx::query(
-            "DELETE FROM unfinalized_blocks WHERE block_number <= $1 AND is_canonical = TRUE",
-        )
-        .bind(finalized_block as i64)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected())
-    }
-
-    pub async fn rollback_unfinalized_from(&self, block_number: u64) -> Result<()> {
-        sqlx::query("UPDATE unfinalized_blocks SET is_canonical = FALSE WHERE block_number >= $1")
-            .bind(block_number as i64)
-            .execute(&self.pool)
-            .await?;
         Ok(())
     }
 
     pub async fn list_forked_blocks(&self, limit: usize) -> Result<Vec<ForkedBlock>> {
         let rows = sqlx::query(
             "SELECT block_number, block_hash, parent_hash, timestamp, tx_count
-             FROM unfinalized_blocks
-             WHERE is_canonical = FALSE
+             FROM forked_blocks
              ORDER BY block_number DESC
              LIMIT $1",
         )
@@ -209,34 +152,6 @@ impl PostgresStore {
                 }
             })
             .collect())
-    }
-
-    pub async fn highest_canonical_block(&self) -> Result<Option<u64>> {
-        let row = sqlx::query(
-            "SELECT MAX(block_number) AS max_num FROM unfinalized_blocks WHERE is_canonical = TRUE",
-        )
-        .fetch_one(&self.pool)
-        .await?;
-        let max_num: Option<i64> = row.get("max_num");
-        Ok(max_num.and_then(|v| u64::try_from(v).ok()))
-    }
-
-    pub async fn list_daily_stats(&self, limit: i64) -> Result<Vec<DailyStat>> {
-        let rows = sqlx::query(
-            "SELECT stat_date, tx_count FROM daily_stats ORDER BY stat_date DESC LIMIT $1",
-        )
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut out: Vec<DailyStat> = rows
-            .into_iter()
-            .map(|r| DailyStat {
-                date: r.get::<String, _>("stat_date"),
-                tx_count: r.get::<i64, _>("tx_count").max(0) as u64,
-            })
-            .collect();
-        out.reverse();
-        Ok(out)
     }
 
     pub async fn get_contract(&self, address: Address) -> Result<Option<ContractInfo>> {
@@ -366,7 +281,8 @@ impl PostgresStore {
         .bind(std_str)
         .bind(&info.name)
         .bind(&info.symbol)
-        .bind(info.decimals as i16)
+        // -1 stands for not known, since the column takes no NULL.
+        .bind(info.decimals.map_or(-1, i16::from))
         .bind(&info.total_supply_hex)
         .bind(info.transfers_count as i64)
         .execute(&self.pool)
@@ -441,8 +357,26 @@ fn row_to_token(r: sqlx::postgres::PgRow) -> TokenInfo {
         standard,
         name: r.get("name"),
         symbol: r.get("symbol"),
-        decimals: r.get::<i16, _>("decimals").clamp(0, 255) as u8,
+        decimals: u8::try_from(r.get::<i16, _>("decimals")).ok(),
         total_supply_hex: r.get("total_supply_hex"),
         transfers_count: r.get::<i64, _>("transfers_count").max(0) as u64,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Needs an empty database: `TEST_DATABASE_URL=... cargo test -- --ignored`.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL"]
+    async fn forked_blocks_are_remembered_once() {
+        let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL");
+        let store = PostgresStore::connect(&url).await.unwrap();
+        let (a, _) = crate::test_data::block_with_transfer(2, 1);
+        let (b, _) = crate::test_data::block_with_transfer(2, 9);
+        store.record_forked_blocks(&[a.clone(), b]).await.unwrap();
+        store.record_forked_blocks(&[a]).await.unwrap();
+        assert_eq!(store.list_forked_blocks(10).await.unwrap().len(), 2);
     }
 }

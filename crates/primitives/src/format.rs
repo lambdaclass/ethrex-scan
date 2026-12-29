@@ -58,8 +58,34 @@ pub fn format_gwei(wei: u128) -> String {
         format!("{gwei:.2}")
     } else if gwei == 0.0 {
         "0".to_string()
-    } else {
+    } else if gwei >= 0.001 {
         format!("{gwei:.4}")
+    } else {
+        // Quiet networks have fees of a few wei.
+        format_units_plain(wei, 9)
+    }
+}
+
+/// An exact decimal amount without digit grouping, for files and APIs.
+pub fn format_units_plain(amount: u128, decimals: usize) -> String {
+    let digits = format!("{amount:0>width$}", width = decimals + 1);
+    let (whole, fraction) = digits.split_at(digits.len() - decimals);
+    match fraction.trim_end_matches('0') {
+        "" => whole.to_string(),
+        fraction => format!("{whole}.{fraction}"),
+    }
+}
+
+/// A field of a CSV file. Quotes it if needed, and keeps spreadsheets from running text from a
+/// contract as a formula.
+pub fn csv_field(text: &str) -> String {
+    let text = match text.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        true => format!("'{text}"),
+        false => text.to_string(),
+    };
+    match text.contains([',', '"', '\n', '\r']) {
+        true => format!("\"{}\"", text.replace('"', "\"\"")),
+        false => text,
     }
 }
 
@@ -74,10 +100,12 @@ pub fn format_price_usd(price: f64) -> String {
     format!("${}.{:02}", format_u64_commas(whole), cents)
 }
 
-pub fn format_usd(wei: u128, eth_price_usd: f64) -> String {
+/// Formats a wei amount in dollars, or `None` when no ETH price is known.
+pub fn format_usd(wei: u128, eth_price_usd: Option<f64>) -> Option<String> {
+    let eth_price_usd = eth_price_usd?;
     let eth = wei as f64 / WEI_PER_ETH as f64;
     let usd = eth * eth_price_usd;
-    if usd >= 1000.0 {
+    Some(if usd >= 1000.0 {
         let whole = usd.trunc() as u64;
         let cents = ((usd.fract().abs()) * 100.0).round() as u64;
         format!("${}.{:02}", format_u64_commas(whole), cents.min(99))
@@ -85,7 +113,7 @@ pub fn format_usd(wei: u128, eth_price_usd: f64) -> String {
         format!("${usd:.2}")
     } else {
         "<$0.01".to_string()
-    }
+    })
 }
 
 pub fn format_u64_commas(n: u64) -> String {
@@ -101,38 +129,60 @@ pub fn format_u64_commas(n: u64) -> String {
     out
 }
 
-/// Formats an arbitrary-precision hex uint256 string with `decimals`.
-pub fn format_token_amount(hex_val: &str, decimals: u8) -> String {
-    let stripped = hex_val
+/// The decimal digits of an arbitrary-precision hex number, `None` if it is malformed.
+fn decimal_digits(hex_val: &str) -> Option<String> {
+    let digits = hex_val
         .strip_prefix("0x")
         .or_else(|| hex_val.strip_prefix("0X"))
-        .unwrap_or(hex_val)
-        .trim_start_matches('0');
-    if stripped.is_empty() {
-        return "0".to_string();
-    }
-    // Convert hex to decimal string via simple base-10 doubling/mul16
-    let mut dec_digits: Vec<u8> = vec![0];
-    for ch in stripped.chars() {
-        let Some(nib) = ch.to_digit(16) else {
-            return hex_val.to_string();
-        };
-        let mut carry = nib;
-        for d in &mut dec_digits {
-            let val = (*d as u32) * 16 + carry;
+        .unwrap_or(hex_val);
+    // Least significant digit first.
+    let mut decimal: Vec<u8> = vec![0];
+    for ch in digits.trim_start_matches('0').chars() {
+        let mut carry = ch.to_digit(16)?;
+        for d in &mut decimal {
+            let val = u32::from(*d) * 16 + carry;
             *d = (val % 10) as u8;
             carry = val / 10;
         }
         while carry > 0 {
-            dec_digits.push((carry % 10) as u8);
+            decimal.push((carry % 10) as u8);
             carry /= 10;
         }
     }
-    let dec: String = dec_digits
-        .into_iter()
-        .rev()
-        .map(|d| (b'0' + d) as char)
-        .collect();
+    Some(decimal.iter().rev().map(|d| char::from(b'0' + d)).collect())
+}
+
+/// Formats an arbitrary-precision hex uint256 string with `decimals`, without rounding.
+pub fn format_units_exact(hex_val: &str, decimals: u8) -> String {
+    let Some(digits) = decimal_digits(hex_val) else {
+        return hex_val.to_string();
+    };
+    let decimals = usize::from(decimals);
+    let padded = format!("{digits:0>width$}", width = decimals + 1);
+    let (whole, fraction) = padded.split_at(padded.len() - decimals);
+    match fraction.trim_end_matches('0') {
+        "" => insert_commas(whole),
+        fraction => format!("{}.{fraction}", insert_commas(whole)),
+    }
+}
+
+/// Formats a token amount exactly. Without known decimals, it is in the smallest unit and says so.
+pub fn format_token_units(hex_val: &str, decimals: Option<u8>) -> String {
+    match decimals {
+        Some(decimals) => format_units_exact(hex_val, decimals),
+        None => format!("{} smallest units of", format_units_exact(hex_val, 0)),
+    }
+}
+
+/// Formats an arbitrary-precision hex uint256 string with `decimals`. Cuts long fractions, so it
+/// is only for places where an approximate amount is enough.
+pub fn format_token_amount(hex_val: &str, decimals: u8) -> String {
+    let Some(dec) = decimal_digits(hex_val) else {
+        return hex_val.to_string();
+    };
+    if dec == "0" {
+        return dec;
+    }
     let d = decimals as usize;
     if d == 0 {
         return insert_commas(&dec);
@@ -198,6 +248,12 @@ pub fn format_age(timestamp: u64) -> String {
     }
 }
 
+/// The UTC calendar day of a timestamp, as `YYYY-MM-DD`.
+pub fn format_utc_date(timestamp: u64) -> String {
+    let dt = DateTime::<Utc>::from_timestamp(timestamp as i64, 0).unwrap_or_default();
+    dt.format("%Y-%m-%d").to_string()
+}
+
 pub fn format_utc(timestamp: u64) -> String {
     DateTime::<Utc>::from_timestamp(timestamp as i64, 0)
         .map(|dt| dt.format("%Y-%m-%d %H:%M:%S UTC").to_string())
@@ -229,6 +285,39 @@ pub fn parse_hex_u128(s: &str) -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_amounts_keep_every_digit() {
+        // 1,000,001 with six decimals.
+        assert_eq!(format_units_exact("0xf4241", 6), "1.000001");
+        assert_eq!(format_units_exact("0x1", 18), "0.000000000000000001");
+        assert_eq!(format_units_exact("0x0", 18), "0");
+        assert_eq!(format_units_exact("0xde0b6b3a7640000", 18), "1");
+        assert_eq!(format_units_exact("0x1000", 0), "4,096");
+        assert_eq!(format_token_units("0x7", None), "7 smallest units of");
+        let max = format!("0x{}", "f".repeat(64));
+        assert!(format_units_exact(&max, 18).ends_with(".584007913129639935"));
+    }
+
+    #[test]
+    fn small_fees_are_not_shown_as_zero() {
+        assert_eq!(format_gwei(8), "0.000000008");
+        assert_eq!(format_gwei(0), "0");
+        assert_eq!(format_gwei(21_100_000), "0.0211");
+        assert_eq!(format_gwei(1_500_000_000), "1.50");
+    }
+
+    #[test]
+    fn csv_values_stay_in_their_column() {
+        assert_eq!(
+            format_units_plain(1_000 * WEI_PER_ETH + 1, 18),
+            "1000.000000000000000001"
+        );
+        assert_eq!(format_units_plain(0, 18), "0");
+        assert_eq!(csv_field("a,\"b\""), "\"a,\"\"b\"\"\"");
+        assert_eq!(csv_field("=1+1"), "'=1+1");
+        assert_eq!(csv_field("transfer"), "transfer");
+    }
 
     #[test]
     fn formats_eth_and_token_amounts() {

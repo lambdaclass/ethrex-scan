@@ -65,6 +65,7 @@ echo "================================================================"
   --network "$GENESIS" \
   --http.addr 127.0.0.1 \
   --http.port "$RPC_PORT" \
+  --http.api eth,net,web3,debug,txpool \
   --datadir "$DATADIR" &
 ETHREX_PID=$!
 
@@ -82,7 +83,9 @@ done
   --bind "127.0.0.1:${SCAN_PORT}" \
   --ethrex-rpc "http://127.0.0.1:${RPC_PORT}" \
   --ethlambda-beacon "" \
-  --poll-interval-ms 500 &
+  --poll-interval-ms 500 \
+  --offline \
+  "$@" &
 SCAN_PID=$!
 
 wait "$SCAN_PID"

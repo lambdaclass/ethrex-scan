@@ -1,5 +1,10 @@
 CREATE DATABASE IF NOT EXISTS ethrex_scan;
 
+CREATE TABLE IF NOT EXISTS ethrex_scan.ledger_info (
+    version UInt32
+) ENGINE = MergeTree()
+ORDER BY version;
+
 CREATE TABLE IF NOT EXISTS ethrex_scan.blocks (
     block_number     UInt64 CODEC(Delta, ZSTD(3)),
     block_hash       String,
