@@ -1,5 +1,5 @@
 use crate::memory::MemoryStore;
-use crate::{ExplorerStore, PageResult};
+use crate::{ExplorerStore, PageResult, StatsUpdate};
 use anyhow::Result;
 use async_trait::async_trait;
 use ethrex_scan_primitives::{
@@ -118,8 +118,13 @@ struct ChDailyStatRow {
     tx_count: u64,
 }
 
+/// The `status` column: 0 failed, 1 succeeded, 2 not known.
+fn status_code(status: Option<bool>) -> u8 {
+    status.map_or(2, u8::from)
+}
+
 impl ClickHouseStore {
-    pub fn new(url: String, database: String, chain_id: u64, network_name: String) -> Self {
+    pub fn new(url: String, database: String) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .build()
@@ -128,7 +133,7 @@ impl ClickHouseStore {
             url: url.trim_end_matches('/').to_string(),
             database,
             http,
-            hot: MemoryStore::new(chain_id, network_name),
+            hot: MemoryStore::new(),
         }
     }
 
@@ -257,7 +262,7 @@ impl ClickHouseStore {
                 gas_used: tx.gas_used,
                 effective_gas_price: tx.effective_gas_price.to_string(),
                 method_name: tx.method_name.clone(),
-                status: u8::from(tx.status),
+                status: status_code(tx.status),
             });
             let to_str = tx.to.map(|a| a.to_hex_lower()).unwrap_or_default();
             let dir = if tx.to == Some(tx.from) {
@@ -276,7 +281,7 @@ impl ClickHouseStore {
                 counterparty: to_str,
                 value_wei: tx.value_wei.to_string(),
                 method_name: &tx.method_name,
-                status: u8::from(tx.status),
+                status: status_code(tx.status),
                 timestamp: tx.timestamp,
             });
             if let Some(to) = tx.to
@@ -291,7 +296,7 @@ impl ClickHouseStore {
                     counterparty: tx.from.to_hex_lower(),
                     value_wei: tx.value_wei.to_string(),
                     method_name: &tx.method_name,
-                    status: u8::from(tx.status),
+                    status: status_code(tx.status),
                     timestamp: tx.timestamp,
                 });
             }
@@ -332,9 +337,7 @@ impl ClickHouseStore {
                 "DELETE FROM {}.{} WHERE block_number >= {block_number}",
                 self.database, table
             );
-            if let Err(err) = self.execute_ddl(&sql).await {
-                warn!("ClickHouse rollback warning on {table}: {err}");
-            }
+            self.execute_ddl(&sql).await?;
         }
         Ok(())
     }
@@ -716,7 +719,11 @@ fn ch_row_to_tx(r: ChTxRow) -> Transaction {
         method_selector: None,
         method_name: r.method_name,
         action_summary: None,
-        status: r.status != 0,
+        status: match r.status {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        },
         blob_versioned_hashes: Vec::new(),
         authorization_list: Vec::new(),
         logs: Vec::new(),
@@ -731,14 +738,12 @@ impl ExplorerStore for ClickHouseStore {
     }
 
     async fn insert_block_with_txs(&self, block: Block, txs: Vec<Transaction>) -> Result<()> {
-        if let Err(err) = self.write_block_ledger(&block, &txs).await {
-            warn!("ClickHouse ledger write warning: {err}");
-        }
+        self.write_block_ledger(&block, &txs).await?;
         self.hot.insert_block_with_txs(block, txs).await
     }
 
     async fn rollback_from_block(&self, block_number: u64) -> Result<()> {
-        let _ = self.rollback_ledger_from(block_number).await;
+        self.rollback_ledger_from(block_number).await?;
         self.hot.rollback_from_block(block_number).await
     }
 
@@ -989,15 +994,15 @@ impl ExplorerStore for ClickHouseStore {
     async fn get_stats(&self) -> Result<ChainStats> {
         let mut stats = self.hot.get_stats().await?;
         if let Ok(daily) = self.list_daily_stats(14).await
-            && daily.len() >= 2
+            && !daily.is_empty()
         {
             stats.daily_tx_history = daily;
         }
         Ok(stats)
     }
 
-    async fn update_stats(&self, stats: ChainStats) -> Result<()> {
-        self.hot.update_stats(stats).await
+    async fn update_stats(&self, update: StatsUpdate) -> Result<()> {
+        self.hot.update_stats(update).await
     }
 }
 

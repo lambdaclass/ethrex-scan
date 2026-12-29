@@ -12,11 +12,11 @@ use ethrex_scan_decoder::{
     encode_function_call, parse_abi_functions,
 };
 use ethrex_scan_indexer::{
-    enrich_token_metadata, fetch_block_on_demand, fetch_erc20_balance, fetch_tx_on_demand,
+    TxLookup, enrich_token_metadata, fetch_erc20_balance, find_block, find_tx,
 };
 use ethrex_scan_primitives::{
-    Address, ContractInfo, H256, LiveEvent, TokenStandard, WEI_PER_GWEI, format_token_amount,
-    lookup_label_record, parse_hex_u128,
+    Address, ContractInfo, H256, LiveEvent, TokenStandard, Transaction, WEI_PER_GWEI,
+    format_token_amount, lookup_label_record, parse_hex_u128,
 };
 use ethrex_scan_storage::ExplorerStore;
 use ethrex_scan_verifier::{
@@ -78,6 +78,25 @@ pub fn router(state: ApiState) -> Router {
         .with_state(state)
 }
 
+/// Looks up a transaction that a block includes, or says why there is none.
+async fn mined_tx(state: &ApiState, hash: H256) -> Result<Transaction, String> {
+    match find_tx(&state.client, state.store.as_ref(), hash).await {
+        Ok(TxLookup::Mined(tx)) => Ok(*tx),
+        Ok(TxLookup::Pending) => Err("transaction is pending".to_string()),
+        Ok(TxLookup::Unknown) => Err("transaction not found".to_string()),
+        Err(err) => Err(format!("{err:#}")),
+    }
+}
+
+/// Etherscan's receipt status, empty for receipts from before Byzantium.
+fn receipt_status(status: Option<bool>) -> &'static str {
+    match status {
+        Some(true) => "1",
+        Some(false) => "0",
+        None => "",
+    }
+}
+
 /// Healthy means that the node answers and that the index follows its head.
 async fn healthz(State(state): State<ApiState>) -> (StatusCode, Json<Value>) {
     let stats = state.store.get_stats().await.ok();
@@ -87,8 +106,10 @@ async fn healthz(State(state): State<ApiState>) -> (StatusCode, Json<Value>) {
         .as_ref()
         .ok()
         .map(|h| h.saturating_sub(indexed_head));
+    let index_error = stats.as_ref().and_then(|s| s.index_error.clone());
     let status = match lag {
         None => "node_unreachable",
+        Some(_) if index_error.is_some() => "index_error",
         Some(lag) if lag > 5 => "behind",
         Some(_) => "ok",
     };
@@ -102,6 +123,7 @@ async fn healthz(State(state): State<ApiState>) -> (StatusCode, Json<Value>) {
         "node_head": node_head.ok(),
         "head_block": indexed_head,
         "lag_blocks": lag,
+        "index_error": index_error,
         "finalized_block": stats.as_ref().map(|s| s.finalized_block),
         "indexed_blocks": stats.as_ref().map(|s| s.indexed_blocks),
         "storage": state.store.backend_name(),
@@ -375,7 +397,10 @@ async fn etherscan_compat_get(
             let mut out = Vec::new();
             for part in addrs_str.split(',').take(20) {
                 if let Ok(addr) = part.trim().parse::<Address>() {
-                    let bal = state.client.get_balance(addr).await.unwrap_or(0);
+                    let bal = match state.client.get_balance(addr).await {
+                        Ok(wei) => wei,
+                        Err(e) => return err_resp(&format!("ethrex RPC error: {e}")),
+                    };
                     out.push(json!({
                         "account": addr.to_checksum(),
                         "balance": bal.to_string(),
@@ -393,7 +418,7 @@ async fn etherscan_compat_get(
                 return err_resp("Invalid address format");
             };
             match fetch_erc20_balance(&state.client, token, holder).await {
-                Some(hex_bal) => ok_resp(json!(parse_hex_u128(&hex_bal).to_string())),
+                Some(hex_bal) => ok_resp(json!(format_token_amount(&hex_bal, 0).replace(',', ""))),
                 None => err_resp("Failed to fetch ERC-20 balance"),
             }
         }
@@ -424,8 +449,8 @@ async fn etherscan_compat_get(
                                 "value": t.value_wei.to_string(),
                                 "gas": t.gas_limit.to_string(),
                                 "gasPrice": t.effective_gas_price.to_string(),
-                                "isError": if t.status { "0" } else { "1" },
-                                "txreceipt_status": if t.status { "1" } else { "0" },
+                                "isError": if t.failed() { "1" } else { "0" },
+                                "txreceipt_status": receipt_status(t.status),
                                 "input": format!("0x{}", hex::encode(&t.input)),
                                 "contractAddress": t.created_contract.map(|a| a.to_hex_lower()).unwrap_or_default(),
                                 "gasUsed": t.gas_used.to_string(),
@@ -481,7 +506,7 @@ async fn etherscan_compat_get(
             let Some(num) = q.blockno else {
                 return err_resp("Missing blockno parameter");
             };
-            match fetch_block_on_demand(&state.client, state.store.as_ref(), num).await {
+            match find_block(&state.client, state.store.as_ref(), num).await {
                 Ok(Some(b)) => ok_resp(json!({
                     "blockNumber": b.number.to_string(),
                     "timeStamp": b.timestamp.to_string(),
@@ -572,12 +597,12 @@ async fn etherscan_compat_get(
             let Ok(h) = h_str.parse::<H256>() else {
                 return err_resp("Invalid txhash");
             };
-            match fetch_tx_on_demand(&state.client, state.store.as_ref(), h).await {
-                Ok(Some(tx)) => ok_resp(json!({
-                    "isError": if tx.status { "0" } else { "1" },
-                    "errDescription": if tx.status { "" } else { "Reverted" },
+            match mined_tx(&state, h).await {
+                Ok(tx) => ok_resp(json!({
+                    "isError": if tx.failed() { "1" } else { "0" },
+                    "errDescription": if tx.failed() { "Reverted" } else { "" },
                 })),
-                _ => err_resp("Transaction not found"),
+                Err(err) => err_resp(&err),
             }
         }
         ("transaction", "gettxreceiptstatus") => {
@@ -587,11 +612,9 @@ async fn etherscan_compat_get(
             let Ok(h) = h_str.parse::<H256>() else {
                 return err_resp("Invalid txhash");
             };
-            match fetch_tx_on_demand(&state.client, state.store.as_ref(), h).await {
-                Ok(Some(tx)) => ok_resp(json!({
-                    "status": if tx.status { "1" } else { "0" },
-                })),
-                _ => err_resp("Transaction not found"),
+            match mined_tx(&state, h).await {
+                Ok(tx) => ok_resp(json!({ "status": receipt_status(tx.status) })),
+                Err(err) => err_resp(&err),
             }
         }
         ("logs", "getlogs") => {
@@ -867,7 +890,7 @@ async fn api_blocks(State(state): State<ApiState>, Query(q): Query<PageQuery>) -
 }
 
 async fn api_block_detail(State(state): State<ApiState>, Path(number): Path<u64>) -> Json<Value> {
-    match fetch_block_on_demand(&state.client, state.store.as_ref(), number).await {
+    match find_block(&state.client, state.store.as_ref(), number).await {
         Ok(Some(b)) => Json(json!(b)),
         Ok(None) => Json(json!({ "error": "block not found" })),
         Err(e) => Json(json!({ "error": e.to_string() })),
@@ -895,10 +918,9 @@ async fn api_tx_detail(State(state): State<ApiState>, Path(hash): Path<String>) 
     let Ok(h) = hash.parse::<H256>() else {
         return Json(json!({ "error": "invalid tx hash" }));
     };
-    match fetch_tx_on_demand(&state.client, state.store.as_ref(), h).await {
-        Ok(Some(tx)) => Json(json!(tx)),
-        Ok(None) => Json(json!({ "error": "transaction not found" })),
-        Err(e) => Json(json!({ "error": e.to_string() })),
+    match mined_tx(&state, h).await {
+        Ok(tx) => Json(json!(tx)),
+        Err(err) => Json(json!({ "error": err })),
     }
 }
 
@@ -938,18 +960,19 @@ async fn api_address_summary(
     let Ok(addr) = address.parse::<Address>() else {
         return Json(json!({ "error": "invalid address" }));
     };
-    let balance = state.client.get_balance(addr).await.unwrap_or(0);
-    let nonce = state.client.get_transaction_count(addr).await.unwrap_or(0);
+    // `null` where the node did not answer.
+    let balance = state.client.get_balance(addr).await.ok();
+    let nonce = state.client.get_transaction_count(addr).await.ok();
     let is_contract = state
         .client
         .get_code(addr)
         .await
-        .map(|c| !c.is_empty())
-        .unwrap_or(false);
+        .ok()
+        .map(|c| !c.is_empty());
     let txs = state.store.list_txs(None, Some(addr), 1, 25).await.ok();
     Json(json!({
         "address": addr.to_checksum(),
-        "balance_wei": balance.to_string(),
+        "balance_wei": balance.map(|b| b.to_string()),
         "nonce": nonce,
         "is_contract": is_contract,
         "indexed_tx_count": txs.as_ref().map(|t| t.total).unwrap_or(0),
@@ -1281,10 +1304,10 @@ async fn api_advanced_filter(
                 return false;
             }
             if let Some(st) = q.status.as_deref() {
-                if st.eq_ignore_ascii_case("success") && !tx.status {
+                if st.eq_ignore_ascii_case("success") && tx.status != Some(true) {
                     return false;
                 }
-                if st.eq_ignore_ascii_case("failed") && tx.status {
+                if st.eq_ignore_ascii_case("failed") && !tx.failed() {
                     return false;
                 }
             }

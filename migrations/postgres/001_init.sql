@@ -39,10 +39,15 @@ CREATE TABLE IF NOT EXISTS tokens (
     updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TABLE IF NOT EXISTS daily_stats (
+CREATE TABLE IF NOT EXISTS daily_tx_counts (
     stat_date  TEXT PRIMARY KEY,
-    tx_count   BIGINT NOT NULL DEFAULT 0,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    tx_count   BIGINT NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS block_tx_counts (
+    block_number BIGINT PRIMARY KEY,
+    stat_date    TEXT NOT NULL,
+    tx_count     INT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS unfinalized_blocks (
@@ -53,4 +58,13 @@ CREATE TABLE IF NOT EXISTS unfinalized_blocks (
     tx_count     INT NOT NULL DEFAULT 0,
     is_canonical BOOLEAN NOT NULL DEFAULT TRUE,
     created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS forked_blocks (
+    block_hash   BYTEA PRIMARY KEY,
+    block_number BIGINT NOT NULL,
+    parent_hash  BYTEA NOT NULL,
+    timestamp    BIGINT NOT NULL,
+    tx_count     INT NOT NULL,
+    seen_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );

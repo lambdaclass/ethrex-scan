@@ -5,11 +5,11 @@ use ethrex_scan_decoder::{
     lookup_function_signature, synthesize_action_summary,
 };
 use ethrex_scan_primitives::{
-    Address, AuthorizationItem, Block, CallTrace, H256, InternalTx, LiveEvent, LogEntry, TokenInfo,
-    TokenStandard, Transaction, external_lookups_enabled, parse_hex_u64, parse_hex_u128,
+    Address, AuthorizationItem, Block, CallTrace, ChainStats, H256, InternalTx, LiveEvent,
+    LogEntry, TokenInfo, TokenStandard, Transaction, external_lookups_enabled, parse_hex_u64,
+    parse_hex_u128, set_chain_id,
 };
 use ethrex_scan_storage::ExplorerStore;
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
@@ -61,269 +61,314 @@ impl Indexer {
             "Starting ethrex indexer against {}",
             self.client.endpoint_label()
         );
-        self.refresh_chain_metadata().await;
+        tokio::spawn(poll_eth_price(self.store.clone()));
 
-        // Background live ETH/USD price poller (every 60s, zero crash if offline)
-        let price_store = self.store.clone();
-        tokio::spawn(async move {
-            let http = reqwest::Client::builder()
-                .timeout(Duration::from_secs(5))
-                .build()
-                .expect("price http client");
-            while external_lookups_enabled() {
-                if let Some((price, change)) = fetch_live_eth_price(&http).await
-                    && let Ok(mut stats) = price_store.get_stats().await
-                {
-                    stats.eth_price_usd = Some(price);
-                    stats.eth_change_24h_pct = change;
-                    let _ = price_store.update_stats(stats).await;
-                }
-                tokio::time::sleep(Duration::from_secs(60)).await;
-            }
-        });
+        // Built-in labels and token data depend on the chain, so nothing is indexed before the
+        // node has said which one it is.
+        while let Err(err) = self.refresh_chain_metadata().await {
+            warn!(
+                "Waiting for the node at {}: {err:#}",
+                self.client.endpoint_label()
+            );
+            tokio::time::sleep(self.config.poll_interval).await;
+        }
 
-        let mut last_indexed: Option<(u64, H256)> = None;
-
+        let mut indexed = IndexedChain::default();
         loop {
-            match self.client.block_number().await {
-                Ok(head) => {
-                    if last_indexed.is_none() {
-                        let start = head
-                            .saturating_sub(self.config.initial_backfill_blocks.saturating_sub(1));
-                        info!("Bootstrapping recent blocks {start}..={head} from ethrex");
-                        for num in start..=head {
-                            match self.index_block(num, true).await {
-                                Ok(Some(block)) => {
-                                    last_indexed = Some((block.number, block.hash));
-                                }
-                                Ok(None) => {}
-                                Err(err) => {
-                                    warn!("Failed to bootstrap block {num}: {err}");
-                                    break;
-                                }
-                            }
-                        }
-                    } else if let Some((prev_num, prev_hash)) = last_indexed
-                        && head > prev_num
-                    {
-                        for num in (prev_num + 1)..=head {
-                            match self.fetch_and_normalize_block(num).await {
-                                Ok(Some((block, txs))) => {
-                                    // Reorg check on consecutive block
-                                    if num == prev_num + 1 && block.parent_hash != prev_hash {
-                                        warn!(
-                                            "Reorg detected at block {num} (expected parent {prev_hash}, got {}); rolling back 8 blocks",
-                                            block.parent_hash
-                                        );
-                                        let rollback_to = prev_num.saturating_sub(8);
-                                        let _ = self.store.rollback_from_block(rollback_to).await;
-                                        last_indexed = None;
-                                        break;
-                                    }
-                                    let latest_txs = txs.iter().take(6).cloned().collect();
-                                    let bnum = block.number;
-                                    let bhash = block.hash;
-                                    if let Err(err) =
-                                        self.store.insert_block_with_txs(block.clone(), txs).await
-                                    {
-                                        warn!("Store insert error at block {bnum}: {err}");
-                                        break;
-                                    }
-                                    last_indexed = Some((bnum, bhash));
-                                    let _ = self.live_tx.send(LiveEvent { block, latest_txs });
-                                    debug!("Indexed live block #{bnum}");
-                                }
-                                Ok(None) => break,
-                                Err(err) => {
-                                    warn!("Failed indexing live block {num}: {err}");
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    self.refresh_gas_and_stats().await;
-                }
+            let error = match self.advance(&mut indexed).await {
+                Ok(()) => None,
                 Err(err) => {
-                    warn!(
-                        "Waiting for ethrex node at {}: {err}",
-                        self.client.endpoint_label()
-                    );
+                    warn!("Indexing stopped, will retry: {err:#}");
+                    Some(format!("{err:#}"))
                 }
-            }
+            };
+            self.update_stats(move |stats| stats.index_error = error)
+                .await;
+            self.refresh_gas_and_stats().await;
             tokio::time::sleep(self.config.poll_interval).await;
         }
     }
 
-    async fn refresh_chain_metadata(&self) {
-        if let Ok(mut stats) = self.store.get_stats().await {
-            if let Ok(cid) = self.client.chain_id().await {
-                stats.chain_id = cid;
-                stats.network_name = chain_id_to_name(cid).to_string();
-            }
-            if let Ok(ver) = self.client.client_version().await {
-                stats.ethrex_client_version = ver;
-            }
-            let _ = self.store.update_stats(stats).await;
+    async fn update_stats(&self, update: impl FnOnce(&mut ChainStats) + Send + 'static) {
+        if let Err(err) = self.store.update_stats(Box::new(update)).await {
+            warn!("Statistics were not updated: {err:#}");
         }
     }
 
-    async fn refresh_gas_and_stats(&self) {
-        if let Ok(mut stats) = self.store.get_stats().await {
-            if let Ok(gas_price) = self.client.gas_price().await {
-                stats.base_fee_wei = gas_price;
-            }
-            if let Ok(prio) = self.client.max_priority_fee_per_gas().await {
-                stats.priority_fee_wei = prio;
-            }
-            if let Ok(blob_fee) = self.client.blob_base_fee().await {
-                stats.blob_base_fee_wei = blob_fee;
-            }
-            if let Some(beacon) = &self.beacon
-                && let Ok(bstatus) = beacon.fetch_status().await
-            {
-                stats.ethlambda_client_version = bstatus.client_version;
-                stats.beacon_head_slot = bstatus.head_slot;
-                stats.beacon_head_epoch = bstatus.head_epoch;
-                stats.beacon_finalized_epoch = bstatus.finalized_epoch;
-                stats.beacon_justified_epoch = bstatus.justified_epoch;
-                stats.beacon_sync_distance = bstatus.sync_distance;
-                stats.beacon_connected = bstatus.is_connected;
-            } else {
-                stats.beacon_connected = false;
-            }
-            // The node knows which blocks are final. Slots cannot be mapped to blocks by
-            // subtraction, because a slot may have no block.
-            if let Ok(Some(safe)) = self.client.block_number_by_tag("safe").await {
-                stats.safe_block = safe;
-            }
-            if let Ok(Some(finalized)) = self.client.block_number_by_tag("finalized").await {
-                stats.finalized_block = finalized;
-                match self.store.promote_finalized_up_to(finalized).await {
-                    Ok(0) => {}
-                    Ok(promoted) => debug!("Promoted {promoted} blocks up to #{finalized}"),
-                    Err(err) => warn!("Finality promotion failed at #{finalized}: {err}"),
-                }
-            }
-            // Compute recent TPS over latest blocks
-            if let Ok(recent) = self.store.list_blocks(1, 10).await
-                && recent.items.len() >= 2
-            {
-                let newest = &recent.items[0];
-                let oldest = &recent.items[recent.items.len() - 1];
-                let dt = newest.timestamp.saturating_sub(oldest.timestamp).max(1);
-                let total_txs: u64 = recent.items.iter().map(|b| b.tx_count as u64).sum();
-                stats.tps = total_txs as f64 / dt as f64;
-                if let Some(bf) = newest.base_fee_per_gas {
-                    stats.base_fee_wei = bf;
-                }
-            }
-            let _ = self.store.update_stats(stats).await;
-        }
-    }
+    /// Makes the index follow the node: takes back blocks that are no longer canonical, then
+    /// indexes the missing ones in order. Every block has to be the child of the one before it,
+    /// so the index never has a gap or a mix of two forks.
+    async fn advance(&self, indexed: &mut IndexedChain) -> Result<()> {
+        let head = self.client.block_number().await?;
+        self.take_back_reorged_blocks(indexed, head).await?;
 
-    pub async fn index_block(&self, number: u64, broadcast_live: bool) -> Result<Option<Block>> {
-        let Some((block, txs)) = self.fetch_and_normalize_block(number).await? else {
-            return Ok(None);
+        let start = match indexed.tip() {
+            Some((number, _)) => number + 1,
+            None => {
+                let recent = self.config.initial_backfill_blocks.max(1) - 1;
+                // A node that started from a snapshot does not have older receipts.
+                let oldest = self.client.oldest_receipts().await.unwrap_or(0);
+                let start = head.saturating_sub(recent).max(oldest.min(head));
+                info!("Indexing recent blocks {start}..={head}");
+                start
+            }
         };
-        let latest_txs = txs.iter().take(6).cloned().collect();
-        self.store.insert_block_with_txs(block.clone(), txs).await?;
-        if broadcast_live {
-            let _ = self.live_tx.send(LiveEvent {
-                block: block.clone(),
-                latest_txs,
-            });
+        for number in start..=head {
+            let (block, txs) = self
+                .fetch_and_normalize_block(number)
+                .await?
+                .with_context(|| format!("the node does not have block {number}"))?;
+            if let Some((_, tip)) = indexed.tip()
+                && block.parent_hash != tip
+            {
+                // A reorg during this pass. The next pass finds the common ancestor.
+                return Ok(());
+            }
+            let latest_txs = txs.iter().take(6).cloned().collect();
+            self.store
+                .insert_block_with_txs(block.clone(), txs)
+                .await
+                .with_context(|| format!("storing block {number}"))?;
+            indexed.push(number, block.hash);
+            let _ = self.live_tx.send(LiveEvent { block, latest_txs });
+            debug!("Indexed block #{number}");
         }
-        Ok(Some(block))
+        Ok(())
     }
 
-    pub async fn fetch_and_normalize_block(
+    /// Rolls the store back to the newest indexed block that is still canonical.
+    async fn take_back_reorged_blocks(&self, indexed: &mut IndexedChain, head: u64) -> Result<()> {
+        let mut kept = indexed.0.len();
+        while let Some(&(number, hash)) = kept.checked_sub(1).and_then(|i| indexed.0.get(i)) {
+            if number <= head && self.client.block_hash(number).await? == Some(hash) {
+                break;
+            }
+            kept -= 1;
+        }
+        if kept == indexed.0.len() {
+            return Ok(());
+        }
+        // Below the oldest remembered block nothing can be checked, so start over from there.
+        let from = match kept.checked_sub(1) {
+            Some(i) => indexed.0[i].0 + 1,
+            None => 0,
+        };
+        warn!("Reorg: taking back the indexed blocks from {from} on");
+        self.store
+            .rollback_from_block(from)
+            .await
+            .with_context(|| format!("rolling back from block {from}"))?;
+        indexed.0.truncate(kept);
+        Ok(())
+    }
+
+    async fn refresh_chain_metadata(&self) -> Result<()> {
+        let chain_id = self.client.chain_id().await?;
+        let version = self.client.client_version().await?;
+        set_chain_id(chain_id);
+        self.update_stats(move |stats| {
+            stats.chain_id = chain_id;
+            stats.network_name = chain_id_to_name(chain_id).to_string();
+            stats.ethrex_client_version = version;
+        })
+        .await;
+        Ok(())
+    }
+
+    /// Asks the nodes first and then changes all fields at once, so a slow answer cannot undo
+    /// what another task has written in the meantime.
+    async fn refresh_gas_and_stats(&self) {
+        let beacon_status = async {
+            match &self.beacon {
+                Some(beacon) => beacon.fetch_status().await.ok(),
+                None => None,
+            }
+        };
+        let (gas_price, priority_fee, blob_fee, safe, finalized, beacon, recent) = tokio::join!(
+            self.client.gas_price(),
+            self.client.max_priority_fee_per_gas(),
+            self.client.blob_base_fee(),
+            self.client.block_number_by_tag("safe"),
+            self.client.block_number_by_tag("finalized"),
+            beacon_status,
+            self.store.list_blocks(1, 10),
+        );
+        let finalized = finalized.ok().flatten();
+        if let Some(number) = finalized {
+            match self.store.promote_finalized_up_to(number).await {
+                Ok(0) => {}
+                Ok(promoted) => debug!("Promoted {promoted} blocks up to #{number}"),
+                Err(err) => warn!("Finality promotion failed at #{number}: {err:#}"),
+            }
+        }
+        let recent = recent.map(|page| page.items).unwrap_or_default();
+        let base_fee = recent.first().and_then(|b| b.base_fee_per_gas);
+        let tps = match (recent.first(), recent.last()) {
+            // The transactions of the oldest block came before the measured time.
+            (Some(newest), Some(oldest)) if recent.len() >= 2 => {
+                let secs = newest.timestamp.saturating_sub(oldest.timestamp).max(1);
+                let txs: u64 = recent[..recent.len() - 1]
+                    .iter()
+                    .map(|b| u64::from(b.tx_count))
+                    .sum();
+                txs as f64 / secs as f64
+            }
+            _ => 0.0,
+        };
+
+        let safe = safe.ok().flatten();
+        self.update_stats(move |stats| {
+            if let Some(fee) = base_fee.or(gas_price.ok()) {
+                stats.base_fee_wei = fee;
+            }
+            if let Ok(fee) = priority_fee {
+                stats.priority_fee_wei = fee;
+            }
+            if let Ok(fee) = blob_fee {
+                stats.blob_base_fee_wei = fee;
+            }
+            stats.safe_block = safe;
+            stats.finalized_block = finalized;
+            stats.tps = tps;
+            stats.beacon_connected = beacon.is_some();
+            if let Some(beacon) = beacon {
+                stats.ethlambda_client_version = beacon.client_version;
+                stats.beacon_head_slot = beacon.head_slot;
+                stats.beacon_head_epoch = beacon.head_epoch;
+                stats.beacon_finalized_epoch = beacon.finalized_epoch;
+                stats.beacon_justified_epoch = beacon.justified_epoch;
+                stats.beacon_sync_distance = beacon.sync_distance;
+            }
+        })
+        .await;
+    }
+
+    async fn fetch_and_normalize_block(
         &self,
         number: u64,
     ) -> Result<Option<(Block, Vec<Transaction>)>> {
-        let Some(rpc_block) = self.client.get_block_by_number(number).await? else {
-            return Ok(None);
-        };
-        let receipts = fetch_receipts(&self.client, &rpc_block).await?;
-        Ok(Some(normalize_block(rpc_block, receipts)))
+        fetch_block_from_node(&self.client, number).await
     }
 }
 
-/// The receipts of `block`, one per transaction.
-///
-/// Status, gas used and logs only exist in receipts, so a block without them is an error and
-/// is never indexed with made-up values.
-pub async fn fetch_receipts(client: &EthrexClient, block: &RpcBlock) -> Result<Vec<RpcReceipt>> {
-    if block.transactions.is_empty() {
-        return Ok(Vec::new());
+/// Number and hash of the newest indexed blocks, oldest first and without gaps.
+#[derive(Default)]
+struct IndexedChain(Vec<(u64, H256)>);
+
+impl IndexedChain {
+    /// Blocks to remember. A deeper reorg makes the indexer start over.
+    const DEPTH: usize = 1024;
+
+    fn tip(&self) -> Option<(u64, H256)> {
+        self.0.last().copied()
     }
-    let number = parse_hex_u64(&block.number);
-    let receipts = client
-        .get_block_receipts(number)
-        .await
-        .with_context(|| format!("receipts of block {number}"))?
-        .with_context(|| format!("the node has no receipts for block {number}"))?;
-    ensure!(
-        receipts.len() == block.transactions.len()
-            && receipts.iter().all(|r| r.block_hash == block.hash),
-        "the receipts of block {number} do not match it (reorg while reading?)"
-    );
-    Ok(receipts)
+
+    fn push(&mut self, number: u64, hash: H256) {
+        if self.0.len() >= 2 * Self::DEPTH {
+            self.0.drain(..Self::DEPTH);
+        }
+        self.0.push((number, hash));
+    }
 }
 
-/// On-demand historical block lookup (falls back directly to ethrex RPC if not yet indexed).
-pub async fn fetch_block_on_demand(
+/// Reads the ETH price every minute, if third-party requests are allowed.
+async fn poll_eth_price(store: Arc<dyn ExplorerStore>) {
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("price http client");
+    while external_lookups_enabled() {
+        if let Some((price, change)) = fetch_live_eth_price(&http).await {
+            let _ = store
+                .update_stats(Box::new(move |stats| {
+                    stats.eth_price_usd = Some(price);
+                    stats.eth_change_24h_pct = change;
+                }))
+                .await;
+        }
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+}
+
+/// Reads a block with its transactions and receipts from the node.
+pub async fn fetch_block_from_node(
+    client: &EthrexClient,
+    number: u64,
+) -> Result<Option<(Block, Vec<Transaction>)>> {
+    let Some(rpc_block) = client.get_block_by_number(number).await? else {
+        return Ok(None);
+    };
+    let receipts = if rpc_block.transactions.is_empty() {
+        Vec::new()
+    } else {
+        client
+            .get_block_receipts(number)
+            .await
+            .with_context(|| format!("receipts of block {number}"))?
+            .with_context(|| format!("the node has no receipts for block {number}"))?
+    };
+    normalize_block(rpc_block, receipts).map(Some)
+}
+
+/// A block from the index, or from the node if it is not indexed. Looking at a block does not
+/// index it, because the index has to stay without gaps.
+pub async fn find_block(
     client: &EthrexClient,
     store: &dyn ExplorerStore,
     number: u64,
 ) -> Result<Option<Block>> {
-    if let Some(b) = store.get_block_by_number(number).await? {
-        return Ok(Some(b));
+    if let Some(block) = store.get_block_by_number(number).await? {
+        return Ok(Some(block));
     }
-    let Some(rpc_block) = client.get_block_by_number(number).await? else {
-        return Ok(None);
-    };
-    let receipts = fetch_receipts(client, &rpc_block).await?;
-    let (block, txs) = normalize_block(rpc_block, receipts);
-    store.insert_block_with_txs(block.clone(), txs).await?;
-    Ok(Some(block))
+    let found = fetch_block_from_node(client, number).await?;
+    Ok(found.map(|(block, _)| block))
 }
 
-/// On-demand block lookup by hash. Only finds canonical blocks.
-pub async fn fetch_block_by_hash_on_demand(
+/// A canonical block by its hash.
+pub async fn find_block_by_hash(
     client: &EthrexClient,
     store: &dyn ExplorerStore,
     hash: H256,
 ) -> Result<Option<Block>> {
-    if let Some(b) = store.get_block_by_hash(hash).await? {
-        return Ok(Some(b));
+    if let Some(block) = store.get_block_by_hash(hash).await? {
+        return Ok(Some(block));
     }
     let Some(rpc_block) = client.get_block_by_hash(hash).await? else {
         return Ok(None);
     };
-    let block = fetch_block_on_demand(client, store, parse_hex_u64(&rpc_block.number)).await?;
+    let block = find_block(client, store, parse_hex_u64(&rpc_block.number)).await?;
     Ok(block.filter(|b| b.hash == hash))
 }
 
-/// On-demand historical transaction lookup directly from ethrex RPC.
-pub async fn fetch_tx_on_demand(
+/// Where a transaction is.
+#[derive(Debug)]
+pub enum TxLookup {
+    Mined(Box<Transaction>),
+    /// The node knows it, but no block has it yet.
+    Pending,
+    Unknown,
+}
+
+/// A transaction from the index, or from the node if its block is not indexed.
+pub async fn find_tx(
     client: &EthrexClient,
     store: &dyn ExplorerStore,
     hash: H256,
-) -> Result<Option<Transaction>> {
+) -> Result<TxLookup> {
     if let Some(tx) = store.get_tx(hash).await? {
-        return Ok(Some(tx));
+        return Ok(TxLookup::Mined(Box::new(tx)));
     }
     let Some(rpc_tx) = client.get_transaction_by_hash(hash).await? else {
-        return Ok(None);
+        return Ok(TxLookup::Unknown);
     };
-    if let Some(bnum_hex) = &rpc_tx.block_number {
-        let bnum = parse_hex_u64(bnum_hex);
-        let _ = fetch_block_on_demand(client, store, bnum).await;
-        if let Some(tx) = store.get_tx(hash).await? {
-            return Ok(Some(tx));
-        }
-    }
-    Ok(None)
+    let Some(number) = rpc_tx.block_number.as_deref().map(parse_hex_u64) else {
+        return Ok(TxLookup::Pending);
+    };
+    let tx = fetch_block_from_node(client, number)
+        .await?
+        .and_then(|(_, txs)| txs.into_iter().find(|tx| tx.hash == hash))
+        .with_context(|| format!("block {number} no longer has this transaction"))?;
+    Ok(TxLookup::Mined(Box::new(tx)))
 }
 
 /// Fetches live ETH/USD spot price and 24h change from public market APIs.
@@ -488,11 +533,19 @@ pub async fn enrich_tx_signatures(tx: &mut Transaction) {
     }
 }
 
+/// Combines a block with its receipts, which have to match its transactions one to one. Status,
+/// gas used and logs only exist in receipts, so nothing is filled in for a missing one.
 pub fn normalize_block(
     rpc_block: RpcBlock,
     receipts: Vec<RpcReceipt>,
-) -> (Block, Vec<Transaction>) {
+) -> Result<(Block, Vec<Transaction>)> {
     let number = parse_hex_u64(&rpc_block.number);
+    ensure!(
+        receipts.len() == rpc_block.transactions.len(),
+        "block {number} has {} transactions, but the node returned {} receipts",
+        rpc_block.transactions.len(),
+        receipts.len()
+    );
     let timestamp = parse_hex_u64(&rpc_block.timestamp);
     let gas_limit = parse_hex_u64(&rpc_block.gas_limit);
     let gas_used = parse_hex_u64(&rpc_block.gas_used);
@@ -507,19 +560,19 @@ pub fn normalize_block(
         .map(|w| w.len() as u32)
         .unwrap_or(0);
 
-    let receipt_map: HashMap<H256, RpcReceipt> = receipts
-        .into_iter()
-        .map(|r| (r.transaction_hash, r))
-        .collect();
-
     let mut txs = Vec::with_capacity(rpc_block.transactions.len());
     let mut tx_hashes = Vec::with_capacity(rpc_block.transactions.len());
     let mut total_fees_wei: u128 = 0;
 
-    for (idx, rtx) in rpc_block.transactions.into_iter().enumerate() {
+    for (idx, (rtx, receipt)) in rpc_block.transactions.into_iter().zip(receipts).enumerate() {
         let tx_hash = rtx.hash;
+        ensure!(
+            receipt.transaction_hash == tx_hash
+                && receipt.block_hash == rpc_block.hash
+                && parse_hex_u64(&receipt.transaction_index) == idx as u64,
+            "receipt {idx} of block {number} belongs to another transaction or block"
+        );
         tx_hashes.push(tx_hash);
-        let receipt = receipt_map.get(&tx_hash);
         let input = decode_hex_bytes(&rtx.input);
         let (method_selector, method_name) = decode_method_name(&input, rtx.to);
         let gas_limit_tx = parse_hex_u64(&rtx.gas);
@@ -527,53 +580,39 @@ pub fn normalize_block(
         let max_fee = rtx.max_fee_per_gas.as_deref().map(parse_hex_u128);
         let max_prio = rtx.max_priority_fee_per_gas.as_deref().map(parse_hex_u128);
         let value_wei = parse_hex_u128(&rtx.value);
-        let tx_index = rtx
-            .transaction_index
-            .as_deref()
-            .map(|s| parse_hex_u64(s) as u32)
-            .unwrap_or(idx as u32);
+        let tx_index = idx as u32;
         let tx_type = rtx
             .tx_type
             .as_deref()
             .map(|s| parse_hex_u64(s) as u8)
             .unwrap_or(0);
 
-        let (gas_used_tx, effective_gas_price, status, created_contract, logs) =
-            if let Some(rcpt) = receipt {
-                let gu = parse_hex_u64(&rcpt.gas_used);
-                let egp = rcpt
-                    .effective_gas_price
+        let gas_used_tx = parse_hex_u64(&receipt.gas_used);
+        let effective_gas_price = receipt
+            .effective_gas_price
+            .as_deref()
+            .map(parse_hex_u128)
+            .unwrap_or(gas_price);
+        let status = receipt.status.as_deref().map(|s| parse_hex_u64(s) != 0);
+        let logs: Vec<LogEntry> = receipt
+            .logs
+            .iter()
+            .enumerate()
+            .map(|(li, rl)| LogEntry {
+                address: rl.address,
+                topics: rl.topics.clone(),
+                data: decode_hex_bytes(&rl.data),
+                block_number: number,
+                tx_hash,
+                tx_index,
+                log_index: rl
+                    .log_index
                     .as_deref()
-                    .map(parse_hex_u128)
-                    .unwrap_or(gas_price);
-                let ok = rcpt
-                    .status
-                    .as_deref()
-                    .map(|s| parse_hex_u64(s) != 0)
-                    .unwrap_or(true);
-                let logs = rcpt
-                    .logs
-                    .iter()
-                    .enumerate()
-                    .map(|(li, rl)| LogEntry {
-                        address: rl.address,
-                        topics: rl.topics.clone(),
-                        data: decode_hex_bytes(&rl.data),
-                        block_number: number,
-                        tx_hash,
-                        tx_index,
-                        log_index: rl
-                            .log_index
-                            .as_deref()
-                            .map(|s| parse_hex_u64(s) as u32)
-                            .unwrap_or(li as u32),
-                        decoded_name: rl.topics.first().and_then(decode_event_name),
-                    })
-                    .collect();
-                (gu, egp, ok, rcpt.contract_address, logs)
-            } else {
-                (gas_limit_tx, gas_price, true, None, Vec::new())
-            };
+                    .map(|s| parse_hex_u64(s) as u32)
+                    .unwrap_or(li as u32),
+                decoded_name: rl.topics.first().and_then(decode_event_name),
+            })
+            .collect();
 
         total_fees_wei = total_fees_wei
             .saturating_add((gas_used_tx as u128).saturating_mul(effective_gas_price));
@@ -627,7 +666,7 @@ pub fn normalize_block(
             tx_type,
             from: rtx.from,
             to: rtx.to,
-            created_contract,
+            created_contract: receipt.contract_address,
             value_wei,
             gas_limit: gas_limit_tx,
             gas_used: gas_used_tx,
@@ -673,7 +712,7 @@ pub fn normalize_block(
         tx_hashes,
     };
 
-    (block, txs)
+    Ok((block, txs))
 }
 
 pub fn chain_id_to_name(chain_id: u64) -> &'static str {
@@ -688,3 +727,6 @@ pub fn chain_id_to_name(chain_id: u64) -> &'static str {
         _ => "Ethereum EVM",
     }
 }
+
+#[cfg(test)]
+mod tests;

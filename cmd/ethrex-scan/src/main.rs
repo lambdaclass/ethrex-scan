@@ -8,7 +8,7 @@ use ethrex_scan_backfill::{
 };
 use ethrex_scan_client::{EthlambdaClient, EthrexClient};
 use ethrex_scan_indexer::{Indexer, IndexerConfig};
-use ethrex_scan_primitives::{Address, LiveEvent, set_external_lookups};
+use ethrex_scan_primitives::{Address, LiveEvent, set_chain_id, set_external_lookups};
 use ethrex_scan_storage::{
     ExplorerStore, clickhouse::ClickHouseStore, hybrid::HybridStore, postgres::PostgresStore,
 };
@@ -70,7 +70,8 @@ struct Args {
     )]
     clickhouse_db: String,
 
-    /// Contact only the configured nodes: no Sourcify, OpenChain, price feed or web fonts
+    /// Contact only the configured nodes: no Sourcify, OpenChain, price feed or web fonts.
+    /// A browser wallet still uses its own provider
     #[arg(
         long,
         global = true,
@@ -152,12 +153,7 @@ async fn build_store(args: &Args) -> Result<Arc<HybridStore>> {
         .filter(|s| !s.trim().is_empty())
     {
         info!("Enabling ClickHouse ledger backend ({ch_url})");
-        let ch = ClickHouseStore::new(
-            ch_url.to_string(),
-            args.clickhouse_db.clone(),
-            1,
-            "Ethereum Mainnet".to_string(),
-        );
+        let ch = ClickHouseStore::new(ch_url.to_string(), args.clickhouse_db.clone());
         if let Err(err) = ch.init_schema().await {
             warn!("ClickHouse schema init warning (will retry on writes): {err}");
         }
@@ -166,12 +162,7 @@ async fn build_store(args: &Args) -> Result<Arc<HybridStore>> {
         None
     };
 
-    let hybrid = Arc::new(HybridStore::new(
-        1,
-        "Ethereum Mainnet".to_string(),
-        pg_store,
-        ch_store,
-    ));
+    let hybrid = Arc::new(HybridStore::new(pg_store, ch_store));
     info!("Active storage backend: {}", hybrid.backend_summary());
     Ok(hybrid)
 }
@@ -264,6 +255,7 @@ async fn run_subcommand(
             concurrency,
             trace_internal,
         } => {
+            set_chain_id(client.chain_id().await?);
             let tip = match to_block {
                 Some(n) => n,
                 None => client.block_number().await?,
@@ -287,6 +279,11 @@ async fn run_subcommand(
                 report.internal_txs_indexed,
                 report.errors,
                 report.elapsed_secs
+            );
+            anyhow::ensure!(
+                report.errors == 0,
+                "{} blocks were not indexed",
+                report.errors
             );
             Ok(())
         }
