@@ -497,58 +497,50 @@ async fn fetch_live_eth_price(http: &reqwest::Client) -> Option<(f64, Option<f64
     None
 }
 
-/// On-chain ERC-20 token metadata enricher (`name()`, `symbol()`, `decimals()`, `totalSupply()`).
+/// Reads the answer of `decimals()`, `None` if it is not a number up to 255.
+pub fn decode_decimals(answer: &[u8]) -> Option<u8> {
+    let word: &[u8; 32] = answer.try_into().ok()?;
+    word[..31].iter().all(|&b| b == 0).then_some(word[31])
+}
+
+/// Reads the metadata of an ERC-20 token from its contract, and remembers it.
+///
+/// Decimals and supply are always those of now, and `None` if the contract does not say. They
+/// are shown next to live balances, and an upgrade of the contract can change them.
 pub async fn enrich_token_metadata(
     client: &EthrexClient,
     store: &dyn ExplorerStore,
     token_addr: Address,
 ) -> Option<TokenInfo> {
-    if let Ok(Some(existing)) = store.get_token_info(token_addr).await
-        && existing.symbol != "TOKEN"
-    {
-        return Some(existing);
-    }
-    let (name_res, sym_res, dec_res, sup_res) = tokio::join!(
+    let known = store.get_token_info(token_addr).await.ok().flatten();
+    let known = known.unwrap_or_else(|| TokenInfo::unknown(token_addr, TokenStandard::Erc20));
+    let (name, symbol, decimals, supply) = tokio::join!(
         client.eth_call(token_addr, &[0x06, 0xfd, 0xde, 0x03]), // name()
         client.eth_call(token_addr, &[0x95, 0xd8, 0x9b, 0x41]), // symbol()
         client.eth_call(token_addr, &[0x31, 0x3c, 0xe5, 0x67]), // decimals()
         client.eth_call(token_addr, &[0x18, 0x16, 0x0d, 0xdd]), // totalSupply()
     );
-    let name = name_res
-        .ok()
-        .and_then(|b| decode_abi_string_or_bytes32(&b))
-        .unwrap_or_else(|| format!("Token {}", token_addr.short()));
-    let symbol = sym_res
-        .ok()
-        .and_then(|b| decode_abi_string_or_bytes32(&b))
-        .unwrap_or_else(|| "TOKEN".to_string());
-    let decimals = dec_res
-        .ok()
-        .and_then(|b| if b.len() >= 32 { Some(b[31]) } else { None })
-        .unwrap_or(18);
-    let total_supply_hex = sup_res
-        .ok()
-        .filter(|b| b.len() >= 32)
-        .map(|b| format!("0x{}", hex::encode(&b[..32])));
-
-    let existing_transfers = store
-        .get_token_info(token_addr)
-        .await
-        .ok()
-        .flatten()
-        .map(|t| t.transfers_count)
-        .unwrap_or(0);
-
-    let info = TokenInfo {
-        address: token_addr,
-        standard: TokenStandard::Erc20,
-        name,
-        symbol,
-        decimals,
-        total_supply_hex,
-        transfers_count: existing_transfers,
+    let text = |answer: Result<Vec<u8>, _>| {
+        let answer = answer.ok()?;
+        decode_abi_string_or_bytes32(&answer)
     };
-    let _ = store.upsert_token_info(info.clone()).await;
+    let info = TokenInfo {
+        name: text(name).unwrap_or_else(|| known.name.clone()),
+        symbol: text(symbol).unwrap_or_else(|| known.symbol.clone()),
+        decimals: decimals.ok().and_then(|b| decode_decimals(&b)),
+        total_supply_hex: supply
+            .ok()
+            .filter(|b| b.len() >= 32)
+            .map(|b| format!("0x{}", hex::encode(&b[..32]))),
+        ..known.clone()
+    };
+    // The list of tokens keeps the last known values when the node does not answer.
+    let remembered = TokenInfo {
+        decimals: info.decimals.or(known.decimals),
+        total_supply_hex: info.total_supply_hex.clone().or(known.total_supply_hex),
+        ..info.clone()
+    };
+    let _ = store.upsert_token_info(remembered).await;
     Some(info)
 }
 

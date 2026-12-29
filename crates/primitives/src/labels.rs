@@ -485,7 +485,7 @@ pub fn lookup_known_token(addr: &Address) -> Option<&'static TokenInfo> {
                             standard: TokenStandard::Erc20,
                             name: name.to_string(),
                             symbol: symbol.to_string(),
-                            decimals,
+                            decimals: Some(decimals),
                             total_supply_hex: None,
                             transfers_count: 0,
                         },

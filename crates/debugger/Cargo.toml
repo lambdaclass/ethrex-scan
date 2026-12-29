@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+num-bigint.workspace = true
 ethrex-scan-client.workspace = true
 ethrex-scan-decoder.workspace = true
 ethrex-scan-primitives.workspace = true

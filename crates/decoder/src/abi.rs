@@ -1,7 +1,9 @@
-use ethrex_scan_primitives::{Address, format_token_amount};
+use ethrex_scan_primitives::Address;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tiny_keccak::{Hasher, Keccak};
+
+use crate::value::{AbiType, DecodeBudget, decode_values, read_dynamic_bytes, split_types};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AbiParam {
@@ -49,6 +51,41 @@ pub fn function_selector(signature: &str) -> [u8; 4] {
     [hash[0], hash[1], hash[2], hash[3]]
 }
 
+/// The canonical type of an ABI JSON parameter, with the members of a tuple spelled out as
+/// selectors need them: `tuple[]` becomes `(address,uint256)[]`.
+fn canonical_type(param: &Value) -> String {
+    let ty = param.get("type").and_then(Value::as_str).unwrap_or("");
+    let Some(suffix) = ty.strip_prefix("tuple") else {
+        return ty.to_string();
+    };
+    let members: Vec<String> = param
+        .get("components")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().map(canonical_type).collect())
+        .unwrap_or_default();
+    format!("({}){suffix}", members.join(","))
+}
+
+fn parse_params(params: Option<&Value>) -> Vec<AbiParam> {
+    params
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .enumerate()
+                .map(|(idx, p)| AbiParam {
+                    name: p
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map_or_else(|| format!("arg{idx}"), str::to_string),
+                    ty: canonical_type(p),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Parses an ABI JSON string into read & write functions.
 pub fn parse_abi_functions(abi_json: &str) -> Vec<AbiFunction> {
     let Ok(Value::Array(items)) = serde_json::from_str::<Value>(abi_json) else {
@@ -74,30 +111,7 @@ pub fn parse_abi_functions(abi_json: &str) -> Vec<AbiFunction> {
             })
             .to_string();
 
-        let parse_params = |key: &str| -> Vec<AbiParam> {
-            item.get(key)
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .enumerate()
-                        .map(|(idx, p)| AbiParam {
-                            name: p
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .filter(|s| !s.is_empty())
-                                .map(|s| s.to_string())
-                                .unwrap_or_else(|| format!("arg{idx}")),
-                            ty: p
-                                .get("type")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("bytes32")
-                                .to_string(),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-
+        let parse_params = |key: &str| parse_params(item.get(key));
         let inputs = parse_params("inputs");
         let outputs = parse_params("outputs");
         let input_types: Vec<&str> = inputs.iter().map(|p| p.ty.as_str()).collect();
@@ -121,23 +135,30 @@ pub fn decode_calldata_with_signature(input: &[u8], signature: &str) -> Option<D
     if input.len() < 4 {
         return None;
     }
-    let open = signature.find('(')?;
-    let close = signature.rfind(')')?;
-    let fn_name = signature[..open].trim().to_string();
-    let types_str = signature[open + 1..close].trim();
-    let params: Vec<AbiParam> = if types_str.is_empty() {
-        Vec::new()
-    } else {
-        split_top_level_types(types_str)
+    let func = function_from_signature(signature)?;
+    decode_calldata_with_params(input, &func.name, signature, &func.inputs)
+}
+
+/// Builds a function from a signature like `transfer(address,uint256)`. Its parameters get
+/// numbered names, and its outputs are not known.
+pub fn function_from_signature(signature: &str) -> Option<AbiFunction> {
+    let (name, rest) = signature.split_once('(')?;
+    let types = rest.trim_end().strip_suffix(')')?;
+    Some(AbiFunction {
+        name: name.trim().to_string(),
+        inputs: split_types(types)
             .into_iter()
             .enumerate()
             .map(|(i, ty)| AbiParam {
                 name: format!("param{i}"),
                 ty,
             })
-            .collect()
-    };
-    decode_calldata_with_params(input, &fn_name, signature, &params)
+            .collect(),
+        outputs: Vec::new(),
+        state_mutability: "nonpayable".to_string(),
+        selector: function_selector(signature),
+        signature: signature.to_string(),
+    })
 }
 
 pub fn decode_calldata_with_abi(input: &[u8], abi_json: &str) -> Option<DecodedCalldata> {
@@ -166,95 +187,29 @@ fn decode_calldata_with_params(
     })
 }
 
+/// Decodes the ABI-encoded `data` of `params`. A value that cannot be decoded says so.
 pub fn decode_abi_values(data: &[u8], params: &[AbiParam]) -> Vec<DecodedParam> {
-    let mut out = Vec::with_capacity(params.len());
-    for (idx, param) in params.iter().enumerate() {
-        let word_start = idx * 32;
-        let val = if word_start + 32 <= data.len() {
-            let word = &data[word_start..word_start + 32];
-            decode_single_param(data, word, &param.ty)
-        } else {
-            "<truncated>".to_string()
-        };
-        out.push(DecodedParam {
-            index: idx,
+    decode_abi_values_within(data, params, &mut DecodeBudget::default())
+}
+
+/// Like [`decode_abi_values`], for many values that together may not take more than `budget`.
+pub fn decode_abi_values_within(
+    data: &[u8],
+    params: &[AbiParam],
+    budget: &mut DecodeBudget,
+) -> Vec<DecodedParam> {
+    let types: Vec<_> = params.iter().map(|p| AbiType::parse(&p.ty)).collect();
+    decode_values(data, &types, budget)
+        .into_iter()
+        .zip(params)
+        .enumerate()
+        .map(|(index, (value, param))| DecodedParam {
+            index,
             name: param.name.clone(),
             ty: param.ty.clone(),
-            value: val,
-        });
-    }
-    out
-}
-
-fn decode_single_param(full_data: &[u8], word: &[u8], ty: &str) -> String {
-    match ty {
-        "address" => {
-            let mut bytes = [0u8; 20];
-            bytes.copy_from_slice(&word[12..32]);
-            Address(bytes).to_checksum()
-        }
-        "bool" => {
-            if word.iter().any(|&b| b != 0) {
-                "true".to_string()
-            } else {
-                "false".to_string()
-            }
-        }
-        "string" => decode_dynamic_bytes(full_data, word)
-            .map(|b| String::from_utf8_lossy(&b).to_string())
-            .unwrap_or_else(|| format!("0x{}", hex::encode(word))),
-        "bytes" => decode_dynamic_bytes(full_data, word)
-            .map(|b| format!("0x{}", hex::encode(b)))
-            .unwrap_or_else(|| format!("0x{}", hex::encode(word))),
-        t if t.starts_with("uint") => {
-            let hx = hex::encode(word);
-            format_token_amount(&hx, 0)
-        }
-        t if t.starts_with("int") => {
-            if word[0] & 0x80 != 0 {
-                // Negative two's complement display (hex + signed hint)
-                format!("-0x{}", hex::encode(twos_complement(word)))
-            } else {
-                let hx = hex::encode(word);
-                format_token_amount(&hx, 0)
-            }
-        }
-        t if t.starts_with("bytes") => format!("0x{}", hex::encode(word)),
-        _ => format!("0x{}", hex::encode(word)),
-    }
-}
-
-fn twos_complement(word: &[u8]) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    let mut carry = 1u16;
-    for i in (0..32).rev() {
-        let inv = (!word[i]) as u16 + carry;
-        out[i] = (inv & 0xff) as u8;
-        carry = inv >> 8;
-    }
-    out
-}
-
-fn decode_dynamic_bytes(full_data: &[u8], offset_word: &[u8]) -> Option<Vec<u8>> {
-    let offset = word_to_usize(offset_word)?;
-    if offset + 32 > full_data.len() {
-        return None;
-    }
-    let len = word_to_usize(&full_data[offset..offset + 32])?;
-    let start = offset + 32;
-    if start + len > full_data.len() {
-        return None;
-    }
-    Some(full_data[start..start + len].to_vec())
-}
-
-fn word_to_usize(word: &[u8]) -> Option<usize> {
-    if word.len() != 32 || word[..24].iter().any(|&b| b != 0) {
-        return None;
-    }
-    let mut arr = [0u8; 8];
-    arr.copy_from_slice(&word[24..32]);
-    Some(u64::from_be_bytes(arr) as usize)
+            value: value.unwrap_or_else(|| "<not decodable>".to_string()),
+        })
+        .collect()
 }
 
 /// Encodes calldata for interactive Read / Write Contract calls.
@@ -291,6 +246,11 @@ pub fn encode_function_call(func: &AbiFunction, raw_args: &[String]) -> Result<V
             if rem != 0 {
                 tail.extend(std::iter::repeat_n(0u8, 32 - rem));
             }
+        } else if ty.ends_with(']') || ty.starts_with('(') {
+            return Err(format!(
+                "{}: input type '{ty}' is not supported yet",
+                param.name
+            ));
         } else if ty == "address" {
             let addr: Address = trimmed
                 .parse()
@@ -300,9 +260,11 @@ pub fn encode_function_call(func: &AbiFunction, raw_args: &[String]) -> Result<V
             head.extend_from_slice(&word);
         } else if ty == "bool" {
             let mut word = [0u8; 32];
-            if trimmed.eq_ignore_ascii_case("true") || trimmed == "1" {
-                word[31] = 1;
-            }
+            word[31] = match trimmed.to_ascii_lowercase().as_str() {
+                "true" | "1" => 1,
+                "false" | "0" => 0,
+                _ => return Err(format!("invalid bool for {}: '{trimmed}'", param.name)),
+            };
             head.extend_from_slice(&word);
         } else if ty.starts_with("uint") || ty.starts_with("int") {
             let word = decimal_or_hex_to_word(trimmed)
@@ -373,6 +335,28 @@ fn decimal_or_hex_to_word(s: &str) -> Result<[u8; 32], String> {
     Ok(word)
 }
 
+/// Decodes the revert data of a custom error with the errors of a contract's ABI.
+pub fn decode_custom_error(data: &[u8], abi_json: &str) -> Option<String> {
+    let selector: [u8; 4] = data.get(..4)?.try_into().ok()?;
+    let items: Vec<Value> = serde_json::from_str(abi_json).ok()?;
+    items.iter().find_map(|item| {
+        if item.get("type").and_then(Value::as_str) != Some("error") {
+            return None;
+        }
+        let name = item.get("name").and_then(Value::as_str)?;
+        let params = parse_params(item.get("inputs"));
+        let types: Vec<&str> = params.iter().map(|p| p.ty.as_str()).collect();
+        if function_selector(&format!("{name}({})", types.join(","))) != selector {
+            return None;
+        }
+        let args: Vec<String> = decode_abi_values(&data[4..], &params)
+            .into_iter()
+            .map(|p| format!("{}: {}", p.name, p.value))
+            .collect();
+        Some(format!("{name}({})", args.join(", ")))
+    })
+}
+
 /// Decodes EVM revert data (`Error(string)`, `Panic(uint256)`, or raw custom error).
 pub fn decode_revert_reason(data: &[u8]) -> Option<String> {
     if data.len() < 4 {
@@ -382,26 +366,27 @@ pub fn decode_revert_reason(data: &[u8]) -> Option<String> {
     // Error(string) = 0x08c379a0
     if sel == [0x08, 0xc3, 0x79, 0xa0]
         && data.len() >= 68
-        && let Some(msg_bytes) = decode_dynamic_bytes(&data[4..], &data[4..36])
+        && let Some(msg_bytes) = read_dynamic_bytes(&data[4..], 0)
     {
-        return Some(format!("Error: {}", String::from_utf8_lossy(&msg_bytes)));
+        return Some(format!("Error: {}", String::from_utf8_lossy(msg_bytes)));
     }
     // Panic(uint256) = 0x4e487b71
-    if sel == [0x4e, 0x48, 0x7b, 0x71] && data.len() >= 36 {
-        let code = data[35];
-        let desc = match code {
-            0x01 => "Assertion violated",
-            0x11 => "Arithmetic overflow or underflow",
-            0x12 => "Division or modulo by zero",
-            0x21 => "Invalid enum conversion",
-            0x22 => "Corrupted storage byte array",
-            0x31 => "Pop on empty array",
-            0x32 => "Array index out of bounds",
-            0x41 => "Out of memory",
-            0x51 => "Zero-initialized function pointer call",
+    if sel == [0x4e, 0x48, 0x7b, 0x71] && data.len() == 36 {
+        let desc = match (data[4..35].iter().all(|&b| b == 0), data[35]) {
+            (true, 0x01) => "Assertion violated",
+            (true, 0x11) => "Arithmetic overflow or underflow",
+            (true, 0x12) => "Division or modulo by zero",
+            (true, 0x21) => "Invalid enum conversion",
+            (true, 0x22) => "Corrupted storage byte array",
+            (true, 0x31) => "Pop on empty array",
+            (true, 0x32) => "Array index out of bounds",
+            (true, 0x41) => "Out of memory",
+            (true, 0x51) => "Zero-initialized function pointer call",
             _ => "Unknown panic code",
         };
-        return Some(format!("Panic(0x{code:02x}): {desc}"));
+        let hex = hex::encode(&data[4..]);
+        let code = hex.trim_start_matches('0');
+        return Some(format!("Panic(0x{code:0>2}): {desc}"));
     }
     Some(format!("CustomError(0x{})", hex::encode(sel)))
 }
@@ -409,9 +394,9 @@ pub fn decode_revert_reason(data: &[u8]) -> Option<String> {
 /// Decodes ABI-encoded string or legacy bytes32 string (e.g. MKR / old ERC-20 `name()`/`symbol()`).
 pub fn decode_abi_string_or_bytes32(data: &[u8]) -> Option<String> {
     if data.len() >= 64
-        && let Some(bytes) = decode_dynamic_bytes(data, &data[..32])
+        && let Some(bytes) = read_dynamic_bytes(data, 0)
     {
-        let s = String::from_utf8_lossy(&bytes)
+        let s = String::from_utf8_lossy(bytes)
             .trim_matches('\0')
             .trim()
             .to_string();
@@ -429,28 +414,6 @@ pub fn decode_abi_string_or_bytes32(data: &[u8]) -> Option<String> {
         }
     }
     None
-}
-
-fn split_top_level_types(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0usize;
-    for (i, ch) in s.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                out.push(s[start..i].trim().to_string());
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    let tail = s[start..].trim();
-    if !tail.is_empty() {
-        out.push(tail.to_string());
-    }
-    out
 }
 
 #[cfg(test)]
@@ -490,5 +453,45 @@ mod tests {
             decode_revert_reason(&panic_data).as_deref(),
             Some("Panic(0x11): Arithmetic overflow or underflow")
         );
+        panic_data[34] = 1;
+        assert_eq!(
+            decode_revert_reason(&panic_data).as_deref(),
+            Some("Panic(0x111): Unknown panic code")
+        );
+    }
+    #[test]
+    fn struct_parameters_have_their_real_selector() {
+        // Uniswap V3 SwapRouter.exactInputSingle, selector 0x414bf389.
+        let abi = r#"[{"type":"function","name":"exactInputSingle","inputs":[{"name":"params","type":"tuple","components":[{"name":"tokenIn","type":"address"},{"name":"tokenOut","type":"address"},{"name":"fee","type":"uint24"},{"name":"recipient","type":"address"},{"name":"deadline","type":"uint256"},{"name":"amountIn","type":"uint256"},{"name":"amountOutMinimum","type":"uint256"},{"name":"sqrtPriceLimitX96","type":"uint160"}]}],"outputs":[]}]"#;
+        let funcs = parse_abi_functions(abi);
+        assert_eq!(funcs[0].selector, [0x41, 0x4b, 0xf3, 0x89]);
+    }
+
+    #[test]
+    fn custom_errors_are_decoded_with_the_abi() {
+        let abi = r#"[{"type":"error","name":"InsufficientAllowance","inputs":[{"name":"available","type":"uint256"},{"name":"required","type":"uint256"}]}]"#;
+        let mut data = hex::decode("2a1b2dd8").unwrap();
+        data.extend_from_slice(&[0u8; 63]);
+        data.push(1);
+        assert_eq!(
+            decode_custom_error(&data, abi).as_deref(),
+            Some("InsufficientAllowance(available: 0, required: 1)")
+        );
+    }
+
+    #[test]
+    fn arrays_are_refused_instead_of_encoded_as_one_word() {
+        let func = AbiFunction {
+            name: "f".into(),
+            inputs: vec![AbiParam {
+                name: "xs".into(),
+                ty: "uint256[]".into(),
+            }],
+            outputs: vec![],
+            state_mutability: "nonpayable".into(),
+            selector: [0; 4],
+            signature: "f(uint256[])".into(),
+        };
+        assert!(encode_function_call(&func, &["1".to_string()]).is_err());
     }
 }

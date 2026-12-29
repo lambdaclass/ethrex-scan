@@ -1,3 +1,4 @@
+pub mod execution;
 pub mod highlight;
 pub mod layout;
 pub mod pages;
@@ -11,26 +12,29 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
-use ethrex_scan_client::{EthlambdaClient, EthrexClient, quantity, quantity_u64};
-use ethrex_scan_debugger::compute_balance_changes;
+use ethrex_scan_client::{EthlambdaClient, EthrexClient, RpcError, quantity, quantity_u64};
+use ethrex_scan_debugger::{TokenUnit, TokenUnits, compute_balance_changes};
 use ethrex_scan_decoder::{
-    decode_calldata_with_abi, decode_calldata_with_signature, decode_method_name,
-    lookup_event_signature, lookup_function_signature,
+    decode_abi_string_or_bytes32, decode_calldata_with_abi, decode_calldata_with_signature,
+    decode_method_name, lookup_event_signature, lookup_function_signature,
 };
 use ethrex_scan_indexer::{
-    TxLookup, enrich_token_metadata, enrich_tx_signatures, fetch_block_from_node,
+    TxLookup, decode_decimals, enrich_token_metadata, enrich_tx_signatures, fetch_block_from_node,
     fetch_erc20_balance, find_block, find_block_by_hash, find_tx, flatten_call_trace,
 };
 use ethrex_scan_primitives::{
-    Address, ChainStats, ContractInfo, H256, csv_field, format_units_plain, format_utc,
-    parse_eip7702_delegation,
+    Address, ChainStats, ContractInfo, H256, TokenStandard, TokenTransfer, csv_field,
+    format_units_plain, format_utc, parse_eip7702_delegation,
 };
 use ethrex_scan_storage::{ExplorerStore, PageResult};
 use ethrex_scan_verifier::{
     EnsResolver, SourcifyClient, compute_normalized_code_hash, detect_proxy, merge_abi_jsons,
 };
+use execution::{ExecutionView, Failure, Functions};
 use layout::HtmlPage;
 use serde::Deserialize;
+use serde_json::json;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -347,6 +351,9 @@ async fn internal_txs_list(
     Ok(pages::internal_txs_page(&stats, &page))
 }
 
+/// Internal transactions on the page of one transaction.
+const INTERNAL_TXS_SHOWN: usize = 100;
+
 async fn tx_detail(
     State(state): State<WebState>,
     Path(hash_str): Path<String>,
@@ -410,45 +417,59 @@ async fn tx_detail(
     let tab = q.tab.as_deref().unwrap_or("overview");
     let mut internal_txs = state
         .store
-        .list_internal_txs(Some(hash), None, 1, 100)
+        .list_internal_txs(Some(hash), None, 1, INTERNAL_TXS_SHOWN)
         .await
-        .map(|p| p.items)
-        .unwrap_or_default();
+        .unwrap_or_else(|_| PageResult::from_all(Vec::new(), 1, INTERNAL_TXS_SHOWN));
 
-    let (trace, trace_err) = if tab == "traces" || (tab == "internaltx" && internal_txs.is_empty())
+    let store = state.store.as_ref();
+    let mut execution = ExecutionView::default();
+    let explain_failure = tx.failed() && tab == "overview";
+    if tab == "traces" || (tab == "internaltx" && internal_txs.items.is_empty()) || explain_failure
     {
-        match state.client.debug_trace_transaction(hash).await {
-            Ok(t) => {
-                if internal_txs.is_empty() {
-                    let flat = flatten_call_trace(&t, tx.block_number, tx.hash, tx.timestamp);
-                    if !flat.is_empty() {
-                        // Only kept for an indexed block, so that a reorg deletes it again.
-                        let indexed = state.store.get_tx(hash).await.is_ok_and(|t| t.is_some());
-                        if indexed {
-                            let _ = state.store.insert_internal_txs(flat.clone()).await;
-                        }
-                        internal_txs = flat;
+        let trace = state.client.debug_trace_transaction(hash).await;
+        if let Ok(trace) = &trace {
+            if internal_txs.items.is_empty() {
+                let flat = flatten_call_trace(trace, tx.block_number, tx.hash, tx.timestamp);
+                if !flat.is_empty() {
+                    // Only kept for an indexed block, so that a reorg deletes it again.
+                    if store.get_tx(hash).await.is_ok_and(|t| t.is_some()) {
+                        let _ = store.insert_internal_txs(flat.clone()).await;
                     }
+                    internal_txs = PageResult::from_all(flat, 1, INTERNAL_TXS_SHOWN);
                 }
-                (Some(t), None)
             }
-            Err(e) => (
-                None,
-                Some(format!("ethrex debug_traceTransaction unavailable: {e}")),
-            ),
+            if tab == "traces" {
+                execution.functions = Functions::resolve(store, trace).await;
+            }
+            if explain_failure {
+                execution.failure = Failure::find(store, trace).await;
+            }
         }
-    } else {
-        (None, None)
-    };
+        execution.trace = Some(trace.map_err(|e| e.to_string()));
+    }
+    if tab == "state" {
+        let diff = state.client.debug_state_diff(hash).await;
+        execution.state_diff = Some(diff.map_err(|e| e.to_string()));
+    }
 
     let block_meta = find_block(&state.client, state.store.as_ref(), tx.block_number)
         .await
         .ok()
         .flatten();
+    let units = if matches!(tab, "state" | "overview") {
+        token_units(&state.client, &tx.token_transfers).await
+    } else {
+        TokenUnits::new()
+    };
     let balance_changes = compute_balance_changes(
         &tx,
         block_meta.as_ref().map(|b| b.miner),
         block_meta.as_ref().and_then(|b| b.base_fee_per_gas),
+        execution
+            .state_diff
+            .as_ref()
+            .and_then(|d| d.as_deref().ok()),
+        &units,
     );
 
     pages::tx_detail_page(
@@ -457,11 +478,68 @@ async fn tx_detail(
         tab,
         decoded_input.as_ref(),
         &balance_changes,
+        &units,
         &internal_txs,
-        trace.as_ref(),
-        trace_err.as_deref(),
+        &execution,
     )
     .into_response()
+}
+
+/// Units that are read for one page.
+const MAX_UNITS: usize = 128;
+
+/// Symbols and decimals of the ERC-20 tokens in `transfers`, from the token contracts at the block
+/// of each transfer. A token that does not say its decimals there is left out.
+async fn token_units(client: &EthrexClient, transfers: &[TokenTransfer]) -> TokenUnits {
+    let wanted: BTreeSet<(Address, u64)> = transfers
+        .iter()
+        .filter(|t| t.standard == TokenStandard::Erc20)
+        .map(|t| (t.token_address, t.block_number))
+        .collect();
+    let lookups = wanted.into_iter().take(MAX_UNITS);
+    let lookups = lookups.map(|(token, number)| async move {
+        let then = token_unit(client, token, &format!("0x{number:x}")).await;
+        let unit = match then {
+            Ok(unit) => unit?,
+            // Nodes drop old state. The units of today are most likely the same, and are marked.
+            Err(_) => TokenUnit {
+                current: true,
+                ..token_unit(client, token, "latest").await.ok()??
+            },
+        };
+        Some(((token, number), unit))
+    });
+    futures::future::join_all(lookups)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// The units of a token at a block, `None` if the contract does not have any. An error if the
+/// node could not run the call.
+async fn token_unit(
+    client: &EthrexClient,
+    token: Address,
+    block: &str,
+) -> Result<Option<TokenUnit>, RpcError> {
+    let read = |selector: &str| {
+        let call = json!({ "to": token.to_hex_lower(), "data": selector });
+        client.eth_call_obj(call, block)
+    };
+    let (decimals, symbol) = tokio::join!(read("0x313ce567"), read("0x95d89b41"));
+    let decimals = match decimals {
+        Ok(answer) => decode_decimals(&answer),
+        // Execution reverted.
+        Err(RpcError::Rpc { code: 3, .. }) => None,
+        Err(err) => return Err(err),
+    };
+    let symbol = symbol.ok().and_then(|b| decode_abi_string_or_bytes32(&b));
+    Ok(decimals.map(|decimals| TokenUnit {
+        symbol: symbol.unwrap_or_else(|| token.short()),
+        decimals,
+        current: false,
+    }))
 }
 
 async fn address_detail(
@@ -514,6 +592,7 @@ async fn address_detail(
         .store
         .list_token_transfers(None, Some(addr), None, page_num, 25)
         .await?;
+    let units = token_units(&state.client, &transfers.items).await;
     let tab = q.tab.as_deref().unwrap_or("txs");
     Ok(pages::address_page(
         &stats,
@@ -529,6 +608,7 @@ async fn address_detail(
         &txs,
         &internal_txs,
         &transfers,
+        &units,
         tab,
     )
     .into_response())
@@ -608,6 +688,7 @@ async fn token_detail(
         .list_token_holders(addr, 50)
         .await
         .map_err(|err| format!("{err:#}"));
+    let units = token_units(&state.client, &transfers.items).await;
     let tab = q.tab.as_deref().unwrap_or("transfers");
     Ok(pages::token_page(
         &stats,
@@ -616,6 +697,7 @@ async fn token_detail(
         holder,
         holder_balance.as_deref(),
         &transfers,
+        &units,
         holders.as_deref(),
         tab,
     )
@@ -637,7 +719,8 @@ async fn tokentxns_list(
         .store
         .list_token_transfers(None, None, None, q.p.unwrap_or(1), 25)
         .await?;
-    Ok(pages::tokentxns_page(&stats, &page))
+    let units = token_units(&state.client, &page.items).await;
+    Ok(pages::tokentxns_page(&stats, &page, &units))
 }
 
 async fn beacon_status(State(state): State<WebState>) -> HtmlPage {
@@ -987,4 +1070,61 @@ async fn search_redirect(
     }
     let stats = current_stats(&state).await;
     (StatusCode::NOT_FOUND, pages::not_found_page(&stats, q)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Json, routing::post};
+    use serde_json::Value;
+
+    /// A token with six decimals until block 20 and eighteen after. The node has no state before
+    /// block 10, and the token does not exist before block 15.
+    async fn node(Json(req): Json<Value>) -> Json<Value> {
+        let block = req["params"][1].as_str().unwrap();
+        let number = match block {
+            "latest" => 100,
+            hex => quantity_u64(hex).unwrap(),
+        };
+        let decimals = if number <= 20 { 6 } else { 18 };
+        let answer = match req["params"][0]["data"].as_str().unwrap() {
+            "0x313ce567" => format!("0x{decimals:064x}"),
+            _ => format!("0x{:0<64}", hex::encode("TOK")),
+        };
+        Json(match number {
+            ..10 => json!({ "id": req["id"], "error": { "code": -32000, "message": "no state" } }),
+            10..15 => json!({ "id": req["id"], "result": "0x" }),
+            _ => json!({ "id": req["id"], "result": answer }),
+        })
+    }
+
+    #[tokio::test]
+    async fn units_are_those_of_the_block_of_each_transfer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route("/", post(node));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = Address([7; 20]);
+        let transfers: Vec<_> = [5, 12, 17, 30]
+            .into_iter()
+            .map(|block_number| TokenTransfer {
+                standard: TokenStandard::Erc20,
+                token_address: token,
+                from: Address::ZERO,
+                to: Address::ZERO,
+                amount_hex: "0x1".to_string(),
+                token_id_hex: None,
+                block_number,
+                tx_hash: H256::ZERO,
+                log_index: 0,
+                timestamp: 0,
+            })
+            .collect();
+        let units = token_units(&EthrexClient::from_url_or_ipc(&url), &transfers).await;
+        let shown = |block| units.get(&(token, block)).map(|u| (u.decimals, u.label()));
+        assert_eq!(shown(5), Some((18, "TOK (current units)".to_string())));
+        assert_eq!(shown(12), None);
+        assert_eq!(shown(17), Some((6, "TOK".to_string())));
+        assert_eq!(shown(30), Some((18, "TOK".to_string())));
+    }
 }

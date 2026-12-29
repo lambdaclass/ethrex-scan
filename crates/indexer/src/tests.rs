@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 struct Node {
     /// Block `i` has number `i`. The fork is part of its hash.
     blocks: Vec<Value>,
+    decimals: Option<u8>,
     /// Heights whose receipts the node refuses to return.
     no_receipts: Vec<usize>,
     /// Heights whose blocks the node does not find, though its head is higher.
@@ -99,6 +100,11 @@ async fn answer(State(node): State<Arc<Mutex<Node>>>, Json(req): Json<Value>) ->
         "eth_getBlockReceipts" => match &node.receipts {
             Some((at, receipts)) if *at == number => receipts.clone(),
             _ => node.blocks.get(number).map_or(Value::Null, receipts),
+        },
+        // Every contract answers `decimals()`, and nothing else.
+        "eth_call" => match (node.decimals, req["params"][0]["data"].as_str()) {
+            (Some(decimals), Some("0x313ce567")) => json!(format!("0x{decimals:064x}")),
+            _ => Value::Null,
         },
         _ => Value::Null,
     };
@@ -605,6 +611,25 @@ async fn amounts_above_64_bits_survive_json() {
     assert_eq!(value[0]["value_wei"], "20000000000000000000");
     let back: Vec<Transaction> = serde_json::from_value(value).unwrap();
     assert_eq!(back[0].value_wei, 20_000_000_000_000_000_000);
+}
+
+#[tokio::test]
+async fn token_units_are_those_of_now_and_not_remembered_ones() {
+    let s = Setup::new(chain(1, NO_FORK), 100).await;
+    let token = Address([7; 20]);
+    let decimals = async || {
+        let info = enrich_token_metadata(&s.indexer.client, &*s.store, token).await;
+        info.unwrap().decimals
+    };
+    s.node.lock().decimals = Some(6);
+    assert_eq!(decimals().await, Some(6));
+    // The contract was upgraded.
+    s.node.lock().decimals = Some(18);
+    assert_eq!(decimals().await, Some(18));
+    s.node.lock().decimals = None;
+    assert_eq!(decimals().await, None);
+    let remembered = s.store.get_token_info(token).await.unwrap().unwrap();
+    assert_eq!(remembered.decimals, Some(18));
 }
 
 #[tokio::test]

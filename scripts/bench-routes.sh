@@ -12,7 +12,7 @@ routes=(
   "/address/$addr" "/address/$token" "/token/$token" "/token/$token?a=$addr" "/token/$token?tab=holders"
   /tokens /tokentxns /blobs /blocks_forked /charts /gastracker /beacon /simulate "/simulate?tx=$tx"
   /advanced-filter "/advanced-filter?address=$addr" "/export/address/$addr"
-  /healthz /api/v1/stats /api/v1/blocks "/api/v1/blocks/$block" /api/v1/txs "/api/v1/txs/$tx" "/api/v1/txs/$tx/trace"
+  /healthz /api/v1/stats /api/v1/blocks "/api/v1/blocks/$block" /api/v1/txs "/api/v1/txs/$tx" "/api/v1/txs/$tx/trace" "/api/v1/txs/$tx/state-diff"
   "/api/v1/address/$addr" "/api/v1/approvals/$addr"
   "/api?module=account&action=balance&address=$addr"
   "/api?module=account&action=txlist&address=$addr"

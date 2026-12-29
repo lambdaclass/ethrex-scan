@@ -355,7 +355,8 @@ pub struct TokenInfo {
     pub standard: TokenStandard,
     pub name: String,
     pub symbol: String,
-    pub decimals: u8,
+    /// `None` if the contract does not say.
+    pub decimals: Option<u8>,
     pub total_supply_hex: Option<String>,
     pub transfers_count: u64,
 }
@@ -368,7 +369,7 @@ impl TokenInfo {
             standard,
             name: format!("Token {}", address.short()),
             symbol: "TOKEN".to_string(),
-            decimals: 18,
+            decimals: None,
             total_supply_hex: None,
             transfers_count: 0,
         }

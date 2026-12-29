@@ -281,7 +281,8 @@ impl PostgresStore {
         .bind(std_str)
         .bind(&info.name)
         .bind(&info.symbol)
-        .bind(info.decimals as i16)
+        // -1 stands for not known, since the column takes no NULL.
+        .bind(info.decimals.map_or(-1, i16::from))
         .bind(&info.total_supply_hex)
         .bind(info.transfers_count as i64)
         .execute(&self.pool)
@@ -356,7 +357,7 @@ fn row_to_token(r: sqlx::postgres::PgRow) -> TokenInfo {
         standard,
         name: r.get("name"),
         symbol: r.get("symbol"),
-        decimals: r.get::<i16, _>("decimals").clamp(0, 255) as u8,
+        decimals: u8::try_from(r.get::<i16, _>("decimals")).ok(),
         total_supply_hex: r.get("total_supply_hex"),
         transfers_count: r.get::<i64, _>("transfers_count").max(0) as u64,
     }
