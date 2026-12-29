@@ -269,7 +269,12 @@ pub async fn simulate_transaction(
 }
 
 fn extract_revert_from_rpc_err(err: &RpcError) -> Option<String> {
-    if let RpcError::Rpc { message, .. } = err {
+    if let RpcError::Rpc { message, data, .. } = err {
+        if let Some(data) = data.as_ref().and_then(|d| d.as_str())
+            && let Some(reason) = decode_revert_reason(&decode_hex_bytes(data))
+        {
+            return Some(reason);
+        }
         if let Some(idx) = message.find("0x") {
             let tail = &message[idx..];
             let hex_part: String = tail

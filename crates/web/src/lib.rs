@@ -17,12 +17,12 @@ use ethrex_scan_decoder::{
     lookup_event_signature, lookup_function_signature,
 };
 use ethrex_scan_indexer::{
-    enrich_token_metadata, enrich_tx_signatures, fetch_block_on_demand, fetch_erc20_balance,
-    fetch_tx_on_demand, flatten_call_trace,
+    enrich_token_metadata, enrich_tx_signatures, fetch_block_by_hash_on_demand,
+    fetch_block_on_demand, fetch_erc20_balance, fetch_tx_on_demand, flatten_call_trace,
 };
 use ethrex_scan_primitives::{
-    Address, ContractInfo, H256, format_eth, format_utc, parse_eip7702_delegation, parse_hex_u64,
-    parse_hex_u128,
+    Address, ChainStats, ContractInfo, H256, format_eth, format_utc, parse_eip7702_delegation,
+    parse_hex_u64, parse_hex_u128,
 };
 use ethrex_scan_storage::ExplorerStore;
 use ethrex_scan_verifier::{
@@ -222,6 +222,14 @@ struct PageParams {
     a: Option<String>,
 }
 
+fn unavailable(stats: &ChainStats, what: &str, err: &anyhow::Error) -> Response {
+    (
+        StatusCode::BAD_GATEWAY,
+        pages::unavailable_page(stats, what, &format!("{err:#}")),
+    )
+        .into_response()
+}
+
 async fn blocks_list(State(state): State<WebState>, Query(q): Query<PageParams>) -> HtmlPage {
     let stats = state.store.get_stats().await.unwrap();
     let page = state.store.list_blocks(q.p.unwrap_or(1), 25).await.unwrap();
@@ -235,18 +243,19 @@ async fn block_detail(
 ) -> Response {
     let stats = state.store.get_stats().await.unwrap();
     let block = if let Ok(num) = id.parse::<u64>() {
-        fetch_block_on_demand(&state.client, state.store.as_ref(), num)
-            .await
-            .ok()
-            .flatten()
+        fetch_block_on_demand(&state.client, state.store.as_ref(), num).await
     } else if let Ok(hash) = id.parse::<H256>() {
-        state.store.get_block_by_hash(hash).await.ok().flatten()
+        fetch_block_by_hash_on_demand(&state.client, state.store.as_ref(), hash).await
     } else {
-        None
+        Ok(None)
     };
 
-    let Some(b) = block else {
-        return (StatusCode::NOT_FOUND, pages::not_found_page(&stats, &id)).into_response();
+    let b = match block {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            return (StatusCode::NOT_FOUND, pages::not_found_page(&stats, &id)).into_response();
+        }
+        Err(err) => return unavailable(&stats, &format!("Block {id}"), &err),
     };
     let tab = q.tab.as_deref().unwrap_or("overview");
     let consensus = if tab == "consensus" {
@@ -295,16 +304,16 @@ async fn tx_detail(
         )
             .into_response();
     };
-    let tx_opt = fetch_tx_on_demand(&state.client, state.store.as_ref(), hash)
-        .await
-        .ok()
-        .flatten();
-    let Some(mut tx) = tx_opt else {
-        return (
-            StatusCode::NOT_FOUND,
-            pages::not_found_page(&stats, &hash_str),
-        )
-            .into_response();
+    let mut tx = match fetch_tx_on_demand(&state.client, state.store.as_ref(), hash).await {
+        Ok(Some(tx)) => tx,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                pages::not_found_page(&stats, &hash_str),
+            )
+                .into_response();
+        }
+        Err(err) => return unavailable(&stats, "This transaction", &err),
     };
 
     // Enrich unknown 4-byte method & event names live via OpenChain
@@ -408,7 +417,7 @@ async fn address_detail(
         state.client.get_code(addr),
         state.ens.reverse_resolve(&state.client, addr),
     );
-    let balance = balance_res.unwrap_or(0);
+    let balance = balance_res.ok();
     let nonce = nonce_res.unwrap_or(0);
     let code = code_res.unwrap_or_default();
     let eip7702_delegate = parse_eip7702_delegation(&code);
@@ -895,9 +904,7 @@ async fn search_redirect(
         return Redirect::to(&format!("/address/{}", addr.to_checksum())).into_response();
     }
     if let Ok(hash) = q.parse::<H256>() {
-        if state
-            .store
-            .get_block_by_hash(hash)
+        if fetch_block_by_hash_on_demand(&state.client, state.store.as_ref(), hash)
             .await
             .ok()
             .flatten()

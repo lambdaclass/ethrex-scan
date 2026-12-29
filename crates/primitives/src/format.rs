@@ -74,10 +74,12 @@ pub fn format_price_usd(price: f64) -> String {
     format!("${}.{:02}", format_u64_commas(whole), cents)
 }
 
-pub fn format_usd(wei: u128, eth_price_usd: f64) -> String {
+/// Formats a wei amount in dollars, or `None` when no ETH price is known.
+pub fn format_usd(wei: u128, eth_price_usd: Option<f64>) -> Option<String> {
+    let eth_price_usd = eth_price_usd?;
     let eth = wei as f64 / WEI_PER_ETH as f64;
     let usd = eth * eth_price_usd;
-    if usd >= 1000.0 {
+    Some(if usd >= 1000.0 {
         let whole = usd.trunc() as u64;
         let cents = ((usd.fract().abs()) * 100.0).round() as u64;
         format!("${}.{:02}", format_u64_commas(whole), cents.min(99))
@@ -85,7 +87,7 @@ pub fn format_usd(wei: u128, eth_price_usd: f64) -> String {
         format!("${usd:.2}")
     } else {
         "<$0.01".to_string()
-    }
+    })
 }
 
 pub fn format_u64_commas(n: u64) -> String {
@@ -196,6 +198,12 @@ pub fn format_age(timestamp: u64) -> String {
         let hrs = (diff % 86400) / 3600;
         format!("{days} days {hrs} hrs ago")
     }
+}
+
+/// The UTC calendar day of a timestamp, as `YYYY-MM-DD`.
+pub fn format_utc_date(timestamp: u64) -> String {
+    let dt = DateTime::<Utc>::from_timestamp(timestamp as i64, 0).unwrap_or_default();
+    dt.format("%Y-%m-%d").to_string()
 }
 
 pub fn format_utc(timestamp: u64) -> String {

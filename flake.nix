@@ -103,6 +103,7 @@
             postgresql
             clickhouse
             solc
+            foundry
             curl
             jq
           ];

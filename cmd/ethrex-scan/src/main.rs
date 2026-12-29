@@ -8,7 +8,7 @@ use ethrex_scan_backfill::{
 };
 use ethrex_scan_client::{EthlambdaClient, EthrexClient};
 use ethrex_scan_indexer::{Indexer, IndexerConfig};
-use ethrex_scan_primitives::{Address, LiveEvent};
+use ethrex_scan_primitives::{Address, LiveEvent, set_external_lookups};
 use ethrex_scan_storage::{
     ExplorerStore, clickhouse::ClickHouseStore, hybrid::HybridStore, postgres::PostgresStore,
 };
@@ -69,6 +69,15 @@ struct Args {
         default_value = "ethrex_scan"
     )]
     clickhouse_db: String,
+
+    /// Contact only the configured nodes: no Sourcify, OpenChain, price feed or web fonts
+    #[arg(
+        long,
+        global = true,
+        env = "ETHREX_SCAN_OFFLINE",
+        default_value_t = false
+    )]
+    offline: bool,
 
     /// Number of recent blocks to backfill immediately on startup
     #[arg(long, env = "INITIAL_BACKFILL_BLOCKS", default_value_t = 20)]
@@ -176,6 +185,7 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+    set_external_lookups(!args.offline);
     let client = Arc::new(EthrexClient::from_url_or_ipc(&args.ethrex_rpc));
     let hybrid = build_store(&args).await?;
     let store: Arc<dyn ExplorerStore> = hybrid.clone();

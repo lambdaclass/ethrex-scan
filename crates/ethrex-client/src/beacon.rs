@@ -139,8 +139,7 @@ impl EthlambdaClient {
                     f.data.current_justified.epoch.parse().unwrap_or(0),
                     f.data.finalized.epoch.parse().unwrap_or(0),
                 )
-            })
-            .unwrap_or((head_slot / 32, (head_slot / 32).saturating_sub(2)));
+            })?;
 
         Ok(BeaconStatus {
             client_version: version,

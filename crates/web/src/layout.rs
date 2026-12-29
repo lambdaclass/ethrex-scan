@@ -1,8 +1,8 @@
 use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use ethrex_scan_primitives::{
-    Address, ChainStats, DailyStat, format_gwei, format_price_usd, format_u64_commas,
-    lookup_label_record,
+    Address, ChainStats, DailyStat, external_lookups_enabled, format_gwei, format_price_usd,
+    format_u64_commas, lookup_label_record,
 };
 use maud::{DOCTYPE, Markup, PreEscaped, html};
 
@@ -143,16 +143,6 @@ pub fn page_shell(
     body: Markup,
 ) -> HtmlPage {
     let gas_gwei = format_gwei(stats.base_fee_wei);
-    let price_sign = if stats.eth_change_24h_pct >= 0.0 {
-        "+"
-    } else {
-        ""
-    };
-    let price_class = if stats.eth_change_24h_pct >= 0.0 {
-        "up"
-    } else {
-        "down"
-    };
 
     HtmlPage(html! {
         (DOCTYPE)
@@ -161,9 +151,11 @@ pub fn page_shell(
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 title { (title) " | ethrex-scan" }
+                @if external_lookups_enabled() {
                 link rel="preconnect" href="https://fonts.googleapis.com";
                 link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="";
                 link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap";
+                }
                 link rel="stylesheet" href="/assets/app.css";
                 script {
                     (PreEscaped("try{var t=localStorage.getItem('ethrex_scan_theme');if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}"))
@@ -174,17 +166,19 @@ pub fn page_shell(
                 div class="topbar" {
                     div class="container topbar-inner" {
                         div class="topbar-metrics" {
-                            span {
-                                "ETH Price: "
-                                a href="/" {
-                                    strong { (format_price_usd(stats.eth_price_usd)) }
+                            @if let Some(price) = stats.eth_price_usd {
+                                span {
+                                    "ETH Price: "
+                                    a href="/" { strong { (format_price_usd(price)) } }
+                                    @if let Some(change) = stats.eth_change_24h_pct {
+                                        " "
+                                        span class=(if change >= 0.0 { "up" } else { "down" }) {
+                                            (format!("({change:+.2}%)"))
+                                        }
+                                    }
                                 }
-                                " "
-                                span class=(price_class) {
-                                    "(" (price_sign) (format!("{:.2}%", stats.eth_change_24h_pct)) ")"
-                                }
+                                span class="topbar-sep" {}
                             }
-                            span class="topbar-sep" {}
                             span style="display:inline-flex;align-items:center;gap:5px;" {
                                 (icon_gas())
                                 "Gas: "
@@ -415,8 +409,12 @@ pub fn render_sparkline_svg(history: &[DailyStat]) -> Markup {
         last_x = x;
         last_y = y;
     }
-    let max_lbl = format!("{:.1}M", max / 1_000_000.0);
-    let min_lbl = format!("{:.1}M", min / 1_000_000.0);
+    let label = |n: f64| match n {
+        n if n >= 1e6 => format!("{:.1}M", n / 1e6),
+        n if n >= 1e3 => format!("{:.1}K", n / 1e3),
+        n => format!("{n:.0}"),
+    };
+    let (max_lbl, min_lbl) = (label(max), label(min));
     let area_points = format!(
         "{pad_l:.1},{:.1} {points}{:.1},{:.1}",
         h - pad_y,

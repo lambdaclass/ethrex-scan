@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use ethrex_scan_client::{EthlambdaClient, EthrexClient, RpcBlock, RpcReceipt, decode_hex_bytes};
 use ethrex_scan_decoder::{
     decode_abi_string_or_bytes32, decode_event_name, decode_method_name, extract_token_transfers,
@@ -6,7 +6,7 @@ use ethrex_scan_decoder::{
 };
 use ethrex_scan_primitives::{
     Address, AuthorizationItem, Block, CallTrace, H256, InternalTx, LiveEvent, LogEntry, TokenInfo,
-    TokenStandard, Transaction, parse_hex_u64, parse_hex_u128,
+    TokenStandard, Transaction, external_lookups_enabled, parse_hex_u64, parse_hex_u128,
 };
 use ethrex_scan_storage::ExplorerStore;
 use std::collections::HashMap;
@@ -70,11 +70,11 @@ impl Indexer {
                 .timeout(Duration::from_secs(5))
                 .build()
                 .expect("price http client");
-            loop {
+            while external_lookups_enabled() {
                 if let Some((price, change)) = fetch_live_eth_price(&http).await
                     && let Ok(mut stats) = price_store.get_stats().await
                 {
-                    stats.eth_price_usd = price;
+                    stats.eth_price_usd = Some(price);
                     stats.eth_change_24h_pct = change;
                     let _ = price_store.update_stats(stats).await;
                 }
@@ -188,28 +188,20 @@ impl Indexer {
                 stats.beacon_justified_epoch = bstatus.justified_epoch;
                 stats.beacon_sync_distance = bstatus.sync_distance;
                 stats.beacon_connected = bstatus.is_connected;
-
-                if bstatus.finalized_epoch > 0 && stats.head_block > 0 {
-                    let finalized_slot = bstatus.finalized_epoch.saturating_mul(32);
-                    let finalized_lag = bstatus.head_slot.saturating_sub(finalized_slot);
-                    let safe_slot = bstatus.justified_epoch.saturating_mul(32);
-                    let safe_lag = bstatus.head_slot.saturating_sub(safe_slot);
-
-                    stats.finalized_block = stats.head_block.saturating_sub(finalized_lag);
-                    stats.safe_block = stats.head_block.saturating_sub(safe_lag);
-
-                    if stats.finalized_block > 0
-                        && let Ok(promoted) = self
-                            .store
-                            .promote_finalized_up_to(stats.finalized_block)
-                            .await
-                        && promoted > 0
-                    {
-                        debug!(
-                            "Finality promotion: promoted {promoted} blocks <= #{} (epoch {})",
-                            stats.finalized_block, bstatus.finalized_epoch
-                        );
-                    }
+            } else {
+                stats.beacon_connected = false;
+            }
+            // The node knows which blocks are final. Slots cannot be mapped to blocks by
+            // subtraction, because a slot may have no block.
+            if let Ok(Some(safe)) = self.client.block_number_by_tag("safe").await {
+                stats.safe_block = safe;
+            }
+            if let Ok(Some(finalized)) = self.client.block_number_by_tag("finalized").await {
+                stats.finalized_block = finalized;
+                match self.store.promote_finalized_up_to(finalized).await {
+                    Ok(0) => {}
+                    Ok(promoted) => debug!("Promoted {promoted} blocks up to #{finalized}"),
+                    Err(err) => warn!("Finality promotion failed at #{finalized}: {err}"),
                 }
             }
             // Compute recent TPS over latest blocks
@@ -251,12 +243,31 @@ impl Indexer {
         let Some(rpc_block) = self.client.get_block_by_number(number).await? else {
             return Ok(None);
         };
-        let receipts = match self.client.get_block_receipts(number).await {
-            Ok(Some(r)) => r,
-            _ => Vec::new(),
-        };
+        let receipts = fetch_receipts(&self.client, &rpc_block).await?;
         Ok(Some(normalize_block(rpc_block, receipts)))
     }
+}
+
+/// The receipts of `block`, one per transaction.
+///
+/// Status, gas used and logs only exist in receipts, so a block without them is an error and
+/// is never indexed with made-up values.
+pub async fn fetch_receipts(client: &EthrexClient, block: &RpcBlock) -> Result<Vec<RpcReceipt>> {
+    if block.transactions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let number = parse_hex_u64(&block.number);
+    let receipts = client
+        .get_block_receipts(number)
+        .await
+        .with_context(|| format!("receipts of block {number}"))?
+        .with_context(|| format!("the node has no receipts for block {number}"))?;
+    ensure!(
+        receipts.len() == block.transactions.len()
+            && receipts.iter().all(|r| r.block_hash == block.hash),
+        "the receipts of block {number} do not match it (reorg while reading?)"
+    );
+    Ok(receipts)
 }
 
 /// On-demand historical block lookup (falls back directly to ethrex RPC if not yet indexed).
@@ -271,15 +282,26 @@ pub async fn fetch_block_on_demand(
     let Some(rpc_block) = client.get_block_by_number(number).await? else {
         return Ok(None);
     };
-    let receipts = client
-        .get_block_receipts(number)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+    let receipts = fetch_receipts(client, &rpc_block).await?;
     let (block, txs) = normalize_block(rpc_block, receipts);
     store.insert_block_with_txs(block.clone(), txs).await?;
     Ok(Some(block))
+}
+
+/// On-demand block lookup by hash. Only finds canonical blocks.
+pub async fn fetch_block_by_hash_on_demand(
+    client: &EthrexClient,
+    store: &dyn ExplorerStore,
+    hash: H256,
+) -> Result<Option<Block>> {
+    if let Some(b) = store.get_block_by_hash(hash).await? {
+        return Ok(Some(b));
+    }
+    let Some(rpc_block) = client.get_block_by_hash(hash).await? else {
+        return Ok(None);
+    };
+    let block = fetch_block_on_demand(client, store, parse_hex_u64(&rpc_block.number)).await?;
+    Ok(block.filter(|b| b.hash == hash))
 }
 
 /// On-demand historical transaction lookup directly from ethrex RPC.
@@ -305,7 +327,7 @@ pub async fn fetch_tx_on_demand(
 }
 
 /// Fetches live ETH/USD spot price and 24h change from public market APIs.
-async fn fetch_live_eth_price(http: &reqwest::Client) -> Option<(f64, f64)> {
+async fn fetch_live_eth_price(http: &reqwest::Client) -> Option<(f64, Option<f64>)> {
     // Try CoinGecko simple price first
     if let Ok(resp) = http
         .get("https://api.coingecko.com/api/v3/simple/price?ids=ethereum&vs_currencies=usd&include_24hr_change=true")
@@ -317,8 +339,7 @@ async fn fetch_live_eth_price(http: &reqwest::Client) -> Option<(f64, f64)> {
     {
         let chg = val
             .pointer("/ethereum/usd_24h_change")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
+            .and_then(|v| v.as_f64());
         return Some((usd, chg));
     }
     // Fallback: Coinbase spot price
@@ -331,7 +352,7 @@ async fn fetch_live_eth_price(http: &reqwest::Client) -> Option<(f64, f64)> {
         && let Some(usd_str) = val.pointer("/data/amount").and_then(|v| v.as_str())
         && let Ok(usd) = usd_str.parse::<f64>()
     {
-        return Some((usd, 0.0));
+        return Some((usd, None));
     }
     None
 }

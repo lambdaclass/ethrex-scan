@@ -3,7 +3,8 @@ use anyhow::Result;
 use async_trait::async_trait;
 use ethrex_scan_primitives::{
     Address, Block, ChainStats, ContractInfo, DailyStat, H256, InternalTx, LogEntry, TokenHolder,
-    TokenInfo, TokenStandard, TokenTransfer, Transaction, lookup_known_token, parse_hex_u128,
+    TokenInfo, TokenStandard, TokenTransfer, Transaction, format_utc_date, lookup_known_token,
+    parse_hex_u128,
 };
 use parking_lot::RwLock;
 use std::collections::{BTreeMap, HashMap};
@@ -65,8 +66,8 @@ impl MemoryStore {
                     priority_fee_wei: 0,
                     blob_base_fee_wei: 0,
                     tps: 0.0,
-                    eth_price_usd: 3250.00,
-                    eth_change_24h_pct: 1.42,
+                    eth_price_usd: None,
+                    eth_change_24h_pct: None,
                     ethrex_client_version: "ethrex".to_string(),
                     ethlambda_client_version: "ethlambda".to_string(),
                     beacon_head_slot: 0,
@@ -75,23 +76,24 @@ impl MemoryStore {
                     beacon_justified_epoch: 0,
                     beacon_sync_distance: 0,
                     beacon_connected: false,
-                    daily_tx_history: default_sparkline_history(),
+                    daily_tx_history: Vec::new(),
                 },
             }),
         }
     }
 }
 
-fn default_sparkline_history() -> Vec<DailyStat> {
-    let counts = [
-        1_142_000, 1_189_000, 1_215_000, 1_198_000, 1_240_000, 1_305_000, 1_278_000, 1_220_000,
-        1_265_000, 1_312_000, 1_295_000, 1_340_000, 1_328_000, 1_362_000,
-    ];
-    counts
-        .into_iter()
-        .enumerate()
-        .map(|(i, tx_count)| DailyStat {
-            date: format!("D-{}", 14 - i),
+/// Transactions per UTC day over the given blocks, for the last 14 days that have any.
+fn daily_tx_history<'a>(blocks: impl Iterator<Item = &'a Block>) -> Vec<DailyStat> {
+    let mut days: BTreeMap<u64, u64> = BTreeMap::new();
+    for block in blocks {
+        *days.entry(block.timestamp / 86_400).or_default() += u64::from(block.tx_count);
+    }
+    let skip = days.len().saturating_sub(14);
+    days.into_iter()
+        .skip(skip)
+        .map(|(day, tx_count)| DailyStat {
+            date: format_utc_date(day * 86_400),
             tx_count,
         })
         .collect()
@@ -208,8 +210,6 @@ impl ExplorerStore for MemoryStore {
         guard.stats.indexed_token_transfers = guard.token_transfers.len() as u64;
         if num > guard.stats.head_block {
             guard.stats.head_block = num;
-            guard.stats.safe_block = num.saturating_sub(32);
-            guard.stats.finalized_block = num.saturating_sub(64);
         }
         Ok(())
     }
@@ -516,7 +516,10 @@ impl ExplorerStore for MemoryStore {
     }
 
     async fn get_stats(&self) -> Result<ChainStats> {
-        Ok(self.inner.read().stats.clone())
+        let guard = self.inner.read();
+        let mut stats = guard.stats.clone();
+        stats.daily_tx_history = daily_tx_history(guard.blocks_by_num.values());
+        Ok(stats)
     }
 
     async fn update_stats(&self, stats: ChainStats) -> Result<()> {

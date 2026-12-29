@@ -622,6 +622,7 @@ version = "0.1.0"
 dependencies = [
  "ethrex-scan-primitives",
  "hex",
+ "parking_lot",
  "reqwest",
  "serde",
  "serde_json",
@@ -725,6 +726,7 @@ dependencies = [
 name = "ethrex-scan-web"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "axum",
  "ethrex-scan-client",
  "ethrex-scan-debugger",

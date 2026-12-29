@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use ethrex_scan_client::EthrexClient;
-use ethrex_scan_indexer::{flatten_call_trace, normalize_block};
+use ethrex_scan_indexer::{fetch_receipts, flatten_call_trace, normalize_block};
 use ethrex_scan_primitives::{Address, AddressLabelRecord, ContractInfo, ContractSourceFile};
 use ethrex_scan_storage::ExplorerStore;
 use ethrex_scan_verifier::{SourcifyClient, compute_normalized_code_hash, detect_proxy};
@@ -148,12 +148,7 @@ async fn fetch_and_store_single_block(
     let Some(rpc_block) = client.get_block_by_number(number).await? else {
         anyhow::bail!("block #{number} not found");
     };
-    let receipts = client
-        .get_block_receipts(number)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+    let receipts = fetch_receipts(client, &rpc_block).await?;
     let (block, txs) = normalize_block(rpc_block, receipts);
     let tx_count = txs.len() as u64;
 

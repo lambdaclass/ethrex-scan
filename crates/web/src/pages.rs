@@ -11,9 +11,9 @@ use ethrex_scan_decoder::{
 };
 use ethrex_scan_primitives::{
     Address, Block, CallTrace, ChainStats, ContractInfo, ForkedBlock, H256, InternalTx,
-    TokenHolder, TokenInfo, TokenTransfer, Transaction, WEI_PER_GWEI, format_age, format_eth,
-    format_eth_short, format_gwei, format_price_usd, format_token_amount, format_u64_commas,
-    format_usd, format_utc, format_utc_long, lookup_known_token, lookup_label_record,
+    TokenHolder, TokenInfo, TokenTransfer, Transaction, format_age, format_eth, format_eth_short,
+    format_gwei, format_price_usd, format_token_amount, format_u64_commas, format_usd, format_utc,
+    format_utc_long, lookup_known_token, lookup_label_record,
 };
 use ethrex_scan_storage::PageResult;
 use maud::{Markup, PreEscaped, html};
@@ -52,9 +52,11 @@ pub fn home_page(stats: &ChainStats, blocks: &[Block], txs: &[Transaction]) -> H
                 }
                 div class="cmd-chips" {
                     span class="mono xsmall" { "QUICK:" }
-                    a href="/token/0xdAC17F958D2ee523a2206206994597C13D831ec7" class="hero-chip" { "USDT" }
-                    a href="/token/0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" class="hero-chip" { "USDC" }
-                    a href="/address/0x3fC91A3afd70395Cd496C647d5a6CC9D4B2b7FAD" class="hero-chip" { "Uniswap Router" }
+                    @if stats.chain_id == 1 {
+                        a href="/token/0xdAC17F958D2ee523a2206206994597C13D831ec7" class="hero-chip" { "USDT" }
+                        a href="/token/0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" class="hero-chip" { "USDC" }
+                        a href="/address/0x3fC91A3afd70395Cd496C647d5a6CC9D4B2b7FAD" class="hero-chip" { "Uniswap Router" }
+                    }
                     a href="/gastracker" class="hero-chip" { "Gas Tracker" }
                     a href="/beacon" class="hero-chip" { "Beacon Consensus" }
                     a href="/apis" class="hero-chip" { "Etherscan V2 API" }
@@ -68,9 +70,16 @@ pub fn home_page(stats: &ChainStats, blocks: &[Block], txs: &[Transaction]) -> H
                 div class="bento-cell" {
                     div class="bento-top" {
                         span class="stat-label" { "Ether Price" }
-                        span class="pill pill-success" { (format!("{:+.2}%", stats.eth_change_24h_pct)) }
+                        @if let Some(change) = stats.eth_change_24h_pct {
+                            span class="pill pill-success" { (format!("{change:+.2}%")) }
+                        }
                     }
-                    div class="bento-big" { (format_price_usd(stats.eth_price_usd)) }
+                    div class="bento-big" {
+                        @match stats.eth_price_usd {
+                            Some(price) => (format_price_usd(price)),
+                            None => span class="muted" { "—" },
+                        }
+                    }
                     div class="bento-meta" {
                         span { "Med Gas" }
                         a href="/gastracker" style="font-weight:600;" { (format_gwei(stats.base_fee_wei)) " Gwei" }
@@ -110,8 +119,8 @@ pub fn home_page(stats: &ChainStats, blocks: &[Block], txs: &[Transaction]) -> H
 
                 div class="bento-cell" {
                     div class="bento-top" {
-                        span class="stat-label" { "14-Day Tx Activity" }
-                        span class="xsmall muted mono" { "MAINNET" }
+                        span class="stat-label" { "Indexed Daily Txns" }
+                        span class="xsmall muted mono" { (stats.network_name) }
                     }
                     (render_sparkline_svg(&stats.daily_tx_history))
                 }
@@ -149,7 +158,6 @@ pub fn home_page(stats: &ChainStats, blocks: &[Block], txs: &[Transaction]) -> H
                                             a href=(format!("/txs?block={}", b.number)) class="addr-ink" {
                                                 (b.tx_count) " txns"
                                             }
-                                            " in 12 secs"
                                         }
                                     }
                                     div {
@@ -961,14 +969,14 @@ pub fn tx_detail_page(
                             div class="kv-val" {
                                 strong { (format_eth(tx.value_wei)) " ETH" }
                                 " "
-                                span class="pill" { (format_usd(tx.value_wei, stats.eth_price_usd)) }
+                                @if let Some(usd) = format_usd(tx.value_wei, stats.eth_price_usd) { span class="pill" { (usd) } }
                             }
                         }
                         div class="kv-row" {
                             div class="kv-label" { (help_q("Amount paid to process the transaction (Gas Used * Effective Gas Price)")) "Transaction Fee:" }
                             div class="kv-val" {
                                 (format_eth(fee_wei)) " ETH "
-                                span class="pill" { (format_usd(fee_wei, stats.eth_price_usd)) }
+                                @if let Some(usd) = format_usd(fee_wei, stats.eth_price_usd) { span class="pill" { (usd) } }
                             }
                         }
                         div class="kv-row" {
@@ -1164,7 +1172,7 @@ pub fn address_page(
     address: Address,
     ens_name: Option<&str>,
     eip7702_delegate: Option<Address>,
-    balance_wei: u128,
+    balance_wei: Option<u128>,
     nonce: u64,
     is_contract: bool,
     bytecode_len: usize,
@@ -1253,13 +1261,18 @@ pub fn address_page(
                     div class="stat-label" { "ETH Balance" }
                     div class="stat-value" style="margin-bottom:10px;display:flex;align-items:center;gap:5px;" {
                         (icon_eth())
-                        (format_eth(balance_wei)) " ETH"
+                        @match balance_wei {
+                            Some(wei) => { (format_eth(wei)) " ETH" }
+                            None => span class="muted small" { "Not available from the node" }
+                        }
                     }
-                    div class="stat-label" { "ETH Value" }
-                    div class="stat-value" style="margin-bottom:10px;" {
-                        (format_usd(balance_wei, stats.eth_price_usd))
-                        " "
-                        span class="xsmall muted" { "(@" (format_price_usd(stats.eth_price_usd)) "/ETH)" }
+                    @if let (Some(wei), Some(price)) = (balance_wei, stats.eth_price_usd) {
+                        div class="stat-label" { "ETH Value" }
+                        div class="stat-value" style="margin-bottom:10px;" {
+                            (format_usd(wei, Some(price)).unwrap_or_default())
+                            " "
+                            span class="xsmall muted" { "(@" (format_price_usd(price)) "/ETH)" }
+                        }
                     }
                     div class="stat-label" { "Token Holdings" }
                     select class="token-dropdown" onchange="if(this.value)window.location=this.value;" {
@@ -2019,9 +2032,15 @@ pub fn unit_converter_page(stats: &ChainStats) -> HtmlPage {
     page_shell("Unit Converter", stats, "tools", true, body)
 }
 
+/// The cost of `gas` at `price`: in dollars when an ETH price is known, else in ETH.
+fn gas_cost(price: u128, gas: u128, stats: &ChainStats) -> String {
+    let wei = price.saturating_mul(gas);
+    format_usd(wei, stats.eth_price_usd).unwrap_or_else(|| format!("{} ETH", format_eth(wei)))
+}
+
 pub fn gas_tracker_page(stats: &ChainStats) -> HtmlPage {
     let base = stats.base_fee_wei;
-    let prio = stats.priority_fee_wei.max(WEI_PER_GWEI / 10);
+    let prio = stats.priority_fee_wei;
     let low = base.saturating_add(prio);
     let avg = base.saturating_add(prio.saturating_mul(2));
     let high = base.saturating_add(prio.saturating_mul(4));
@@ -2039,7 +2058,7 @@ pub fn gas_tracker_page(stats: &ChainStats) -> HtmlPage {
                         (format_gwei(low)) " Gwei"
                     }
                     div class="small muted" {
-                        "ETH Transfer (~21k gas): " (format_usd(low.saturating_mul(21_000), stats.eth_price_usd))
+                        "ETH Transfer (~21k gas): " (gas_cost(low, 21_000, stats))
                     }
                 }
                 div class="card card-body" style="text-align:center;" {
@@ -2048,7 +2067,7 @@ pub fn gas_tracker_page(stats: &ChainStats) -> HtmlPage {
                         (format_gwei(avg)) " Gwei"
                     }
                     div class="small muted" {
-                        "ERC-20 Transfer (~65k gas): " (format_usd(avg.saturating_mul(65_000), stats.eth_price_usd))
+                        "ERC-20 Transfer (~65k gas): " (gas_cost(avg, 65_000, stats))
                     }
                 }
                 div class="card card-body" style="text-align:center;" {
@@ -2057,7 +2076,7 @@ pub fn gas_tracker_page(stats: &ChainStats) -> HtmlPage {
                         (format_gwei(high)) " Gwei"
                     }
                     div class="small muted" {
-                        "DEX Swap (~150k gas): " (format_usd(high.saturating_mul(150_000), stats.eth_price_usd))
+                        "DEX Swap (~150k gas): " (gas_cost(high, 150_000, stats))
                     }
                 }
             }
@@ -2836,6 +2855,20 @@ pub fn opcode_tool_page(stats: &ChainStats, prefill_addr: Option<&str>) -> HtmlP
         }
     };
     page_shell("Bytecode Opcode Disassembler", stats, "apis", true, body)
+}
+
+/// The node, or the index, could not answer. Never shown for something that does not exist.
+pub fn unavailable_page(stats: &ChainStats, what: &str, reason: &str) -> HtmlPage {
+    let body = html! {
+        div class="container" {
+            div class="card card-body" style="margin-top:32px;text-align:center;padding:48px 24px;" {
+                h1 class="page-title" style="justify-content:center;margin-bottom:10px;" { (what) " is not available" }
+                p class="muted" { code { (reason) } }
+                a href="/" class="icon-btn" style="margin-top:12px;" { "Back to Home" }
+            }
+        }
+    };
+    page_shell("Not Available", stats, "", true, body)
 }
 
 pub fn not_found_page(stats: &ChainStats, query: &str) -> HtmlPage {

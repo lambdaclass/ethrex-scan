@@ -435,8 +435,9 @@ pub struct ChainStats {
     pub priority_fee_wei: u128,
     pub blob_base_fee_wei: u128,
     pub tps: f64,
-    pub eth_price_usd: f64,
-    pub eth_change_24h_pct: f64,
+    /// ETH/USD spot price, `None` until a price source has answered.
+    pub eth_price_usd: Option<f64>,
+    pub eth_change_24h_pct: Option<f64>,
     pub ethrex_client_version: String,
     pub ethlambda_client_version: String,
     pub beacon_head_slot: u64,

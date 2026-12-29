@@ -63,6 +63,9 @@ Runs a local `ethrex --dev` node using [testnet/genesis.json](testnet/genesis.js
 # or:
 nix run .#testnet
 
+# In another terminal: send transfers, deployments, token activity and a revert
+nix develop -c ./testnet/seed.sh
+
 # Or 100% containerized (ethrex + ClickHouse + PostgreSQL + Valkey + ethrex-scan)
 docker compose -f docker-compose.testnet.yml up -d
 ```
@@ -101,6 +104,7 @@ Every CLI flag can also be passed via environment variable:
 | `--clickhouse-url` | `CLICKHOUSE_URL` | *(none)* | Optional ClickHouse HTTP URL (e.g. `http://127.0.0.1:8123`) |
 | `--clickhouse-db` | `CLICKHOUSE_DB` | `ethrex_scan` | ClickHouse database name |
 | `--backfill-blocks` | `INITIAL_BACKFILL_BLOCKS` | `20` | Recent blocks to index immediately on startup |
+| `--offline` | `ETHREX_SCAN_OFFLINE` | `false` | Contact only the configured nodes: no Sourcify, OpenChain, price feed or web fonts |
 | `--poll-interval-ms` | `POLL_INTERVAL_MS` | `1500` | Polling interval in milliseconds for new head blocks |
 
 ---
@@ -135,7 +139,7 @@ ethrex-scan import-labels --file ./labels.json --postgres-url "$DATABASE_URL"
 ### Drop-In Etherscan V1 / V2 & REST API
 
 ```bash
-# Live node & sync health
+# Node & index health: 200 when the index follows the node, 503 when it is behind or the node is unreachable
 curl http://localhost:3000/healthz
 
 # Etherscan V2 drop-in: fetch verified source & proxy implementation (USDC)
@@ -206,6 +210,9 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 nix flake check --no-build
+
+# Latency of every page and API route against a running explorer
+./scripts/bench-routes.sh http://127.0.0.1:3000 ADDRESS TOKEN TX_HASH
 ```
 
 ---

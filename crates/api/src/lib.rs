@@ -1,6 +1,7 @@
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
+    http::StatusCode,
     response::sse::{Event, KeepAlive, Sse},
     routing::{get, post},
 };
@@ -76,18 +77,41 @@ pub fn router(state: ApiState) -> Router {
         .with_state(state)
 }
 
-async fn healthz(State(state): State<ApiState>) -> Json<Value> {
+/// Healthy means that the node answers and that the index follows its head.
+async fn healthz(State(state): State<ApiState>) -> (StatusCode, Json<Value>) {
     let stats = state.store.get_stats().await.ok();
-    Json(json!({
-        "status": "ok",
+    let node_head = state.client.block_number().await;
+    let indexed_head = stats.as_ref().map(|s| s.head_block).unwrap_or(0);
+    let lag = node_head
+        .as_ref()
+        .ok()
+        .map(|h| h.saturating_sub(indexed_head));
+    let status = match lag {
+        None => "node_unreachable",
+        Some(lag) if lag > 5 => "behind",
+        Some(_) => "ok",
+    };
+    let code = match status {
+        "ok" => StatusCode::OK,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    let body = json!({
+        "status": status,
+        "node_error": node_head.as_ref().err().map(|e| e.to_string()),
+        "node_head": node_head.ok(),
+        "head_block": indexed_head,
+        "lag_blocks": lag,
+        "finalized_block": stats.as_ref().map(|s| s.finalized_block),
+        "indexed_blocks": stats.as_ref().map(|s| s.indexed_blocks),
         "storage": state.store.backend_name(),
-        "execution_client": stats.as_ref().map(|s| s.ethrex_client_version.as_str()).unwrap_or("ethrex"),
-        "consensus_client": stats.as_ref().map(|s| s.ethlambda_client_version.as_str()).unwrap_or("ethlambda"),
-        "head_block": stats.as_ref().map(|s| s.head_block).unwrap_or(0),
-        "beacon_head_slot": stats.as_ref().map(|s| s.beacon_head_slot).unwrap_or(0),
-        "beacon_finalized_epoch": stats.as_ref().map(|s| s.beacon_finalized_epoch).unwrap_or(0),
-        "indexed_blocks": stats.as_ref().map(|s| s.indexed_blocks).unwrap_or(0),
-    }))
+        "execution_client": stats.as_ref().map(|s| s.ethrex_client_version.as_str()),
+        "consensus_client": stats
+            .as_ref()
+            .filter(|s| s.beacon_connected)
+            .map(|s| s.ethlambda_client_version.as_str()),
+        "beacon_head_slot": stats.as_ref().filter(|s| s.beacon_connected).map(|s| s.beacon_head_slot),
+    });
+    (code, Json(body))
 }
 
 #[derive(Deserialize, Default)]
@@ -612,10 +636,10 @@ async fn etherscan_compat_get(
         }
         ("stats", "ethprice") => {
             let stats = state.store.get_stats().await.ok();
-            let usd = stats.as_ref().map(|s| s.eth_price_usd).unwrap_or(0.0);
-            ok_resp(json!({
-                "ethusd": format!("{usd:.2}"),
-            }))
+            match stats.and_then(|s| s.eth_price_usd) {
+                Some(usd) => ok_resp(json!({ "ethusd": format!("{usd:.2}") })),
+                None => err_resp("No ETH price source has answered"),
+            }
         }
         ("proxy", "eth_blocknumber") => {
             match state.client.call_raw("eth_blockNumber", json!([])).await {
