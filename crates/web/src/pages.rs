@@ -676,7 +676,7 @@ pub fn txs_page(
                 div class="card-header" {
                     span class="small muted" {
                         @if from_node {
-                            "Transactions in this block: " (page.total_text())
+                            (if address_filter.is_some() { "Matching transactions" } else { "Transactions" }) " in this block: " (page.total_text())
                             ". It is not indexed, so they come from the node and are missing in lists of accounts."
                         } @else {
                             "Indexed transactions: " (page.total_text())

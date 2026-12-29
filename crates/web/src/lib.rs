@@ -312,25 +312,26 @@ async fn txs_list(
 ) -> Result<Response, Failed> {
     let stats = current_stats(&state).await;
     let addr = q.a.as_deref().and_then(|s| s.parse::<Address>().ok());
-    let mut page = state
-        .store
-        .list_txs(q.block, addr, q.p.unwrap_or(1), 25)
-        .await?;
-    let mut from_node = false;
-    // The block may not be indexed.
-    if let Some(number) = q.block
-        && page.items.is_empty()
-    {
-        match fetch_block_from_node(&state.client, number).await {
-            Ok(found) => {
-                let mut txs = found.map(|(_, txs)| txs).unwrap_or_default();
+    let number = q.p.unwrap_or(1);
+    let not_indexed = match q.block {
+        Some(block) if !state.store.is_indexed(block).await? => Some(block),
+        _ => None,
+    };
+    let page = match not_indexed {
+        None => state.store.list_txs(q.block, addr, number, 25).await?,
+        Some(block) => match fetch_block_from_node(&state.client, block).await {
+            Ok(Some((_, mut txs))) => {
                 txs.retain(|tx| addr.is_none_or(|a| tx.involves(a)));
-                from_node = true;
-                page = PageResult::from_all(txs, q.p.unwrap_or(1), 25);
+                PageResult::from_all(txs, number, 25)
             }
-            Err(err) => return Ok(unavailable(&stats, &format!("Block {number}"), &err)),
-        }
-    }
+            Ok(None) => {
+                let page = pages::not_found_page(&stats, &format!("block {block}"));
+                return Ok((StatusCode::NOT_FOUND, page).into_response());
+            }
+            Err(err) => return Ok(unavailable(&stats, &format!("Block {block}"), &err)),
+        },
+    };
+    let from_node = not_indexed.is_some();
     Ok(pages::txs_page(&stats, &page, q.block, addr, from_node).into_response())
 }
 
@@ -654,19 +655,27 @@ struct SimQuery {
     tx: Option<String>,
 }
 
-async fn simulate_view(State(state): State<WebState>, Query(q): Query<SimQuery>) -> HtmlPage {
+async fn simulate_view(State(state): State<WebState>, Query(q): Query<SimQuery>) -> Response {
     let stats = current_stats(&state).await;
-    let prefill = if let Some(h_str) = q.tx
-        && let Ok(h) = h_str.parse::<H256>()
-    {
-        match find_tx(&state.client, state.store.as_ref(), h).await {
-            Ok(TxLookup::Mined(tx)) => Some(*tx),
-            _ => None,
-        }
-    } else {
-        None
+    let Some(asked) = q.tx else {
+        return pages::simulate_page(&stats, None).into_response();
     };
-    pages::simulate_page(&stats, prefill.as_ref())
+    // Never falls back to another call than the one that was asked for.
+    let found = match asked.parse::<H256>() {
+        Ok(hash) => find_tx(&state.client, state.store.as_ref(), hash).await,
+        Err(_) => Ok(TxLookup::Unknown),
+    };
+    match found {
+        Ok(TxLookup::Mined(tx)) => pages::simulate_page(&stats, Some(&tx)).into_response(),
+        Ok(TxLookup::Pending) => {
+            let text = "No block includes this transaction yet, so it cannot be replayed.";
+            pages::notice_page(&stats, "Pending Transaction", text).into_response()
+        }
+        Ok(TxLookup::Unknown) => {
+            (StatusCode::NOT_FOUND, pages::not_found_page(&stats, &asked)).into_response()
+        }
+        Err(err) => unavailable(&stats, "This transaction", &err),
+    }
 }
 
 async fn unit_converter(State(state): State<WebState>) -> HtmlPage {
