@@ -4,7 +4,7 @@
 # Usage: scripts/bench-routes.sh BASE_URL ADDRESS TOKEN TX [N]
 set -euo pipefail
 base=$1 addr=$2 token=$3 tx=$4 n=${5:-40}
-block=$(curl -fsS "$base/healthz" | jq -r .head_block)
+block=$(curl -sS "$base/healthz" | jq -r .head_block)
 
 routes=(
   / /blocks "/block/$block" /txs "/txs?p=2" /txsPending /txsInternal

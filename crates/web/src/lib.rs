@@ -12,18 +12,18 @@ use axum::{
     routing::get,
 };
 use ethrex_scan_client::{EthlambdaClient, EthrexClient};
-use ethrex_scan_debugger::compute_balance_changes;
+use ethrex_scan_debugger::{TokenUnits, compute_balance_changes};
 use ethrex_scan_decoder::{
-    decode_calldata_with_abi, decode_calldata_with_signature, decode_method_name,
-    lookup_event_signature, lookup_function_signature,
+    decode_abi_string_or_bytes32, decode_calldata_with_abi, decode_calldata_with_signature,
+    decode_method_name, lookup_event_signature, lookup_function_signature,
 };
 use ethrex_scan_indexer::{
     TxLookup, enrich_token_metadata, enrich_tx_signatures, fetch_block_from_node,
     fetch_erc20_balance, find_block, find_block_by_hash, find_tx, flatten_call_trace,
 };
 use ethrex_scan_primitives::{
-    Address, ChainStats, ContractInfo, H256, format_eth, format_utc, parse_eip7702_delegation,
-    parse_hex_u64, parse_hex_u128,
+    Address, ChainStats, ContractInfo, H256, TokenStandard, TokenTransfer, format_eth, format_utc,
+    parse_eip7702_delegation, parse_hex_u64, parse_hex_u128,
 };
 use ethrex_scan_storage::{ExplorerStore, PageResult};
 use ethrex_scan_verifier::{
@@ -32,6 +32,7 @@ use ethrex_scan_verifier::{
 use execution::{ExecutionView, Failure, Functions};
 use layout::HtmlPage;
 use serde::Deserialize;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -404,6 +405,11 @@ async fn tx_detail(
         .await
         .ok()
         .flatten();
+    let units = if tab == "state" {
+        token_units(&state.client, &tx.token_transfers).await
+    } else {
+        TokenUnits::new()
+    };
     let balance_changes = compute_balance_changes(
         &tx,
         block_meta.as_ref().map(|b| b.miner),
@@ -412,6 +418,7 @@ async fn tx_detail(
             .state_diff
             .as_ref()
             .and_then(|d| d.as_deref().ok()),
+        &units,
     );
 
     pages::tx_detail_page(
@@ -424,6 +431,34 @@ async fn tx_detail(
         &execution,
     )
     .into_response()
+}
+
+/// Symbols and decimals of the ERC-20 tokens in `transfers`, from the token contracts. A token
+/// that does not say its decimals is left out.
+async fn token_units(client: &EthrexClient, transfers: &[TokenTransfer]) -> TokenUnits {
+    let tokens: BTreeSet<Address> = transfers
+        .iter()
+        .filter(|t| t.standard == TokenStandard::Erc20)
+        .map(|t| t.token_address)
+        .take(64)
+        .collect();
+    let lookups = tokens.into_iter().map(|token| async move {
+        let (decimals, symbol) = tokio::join!(
+            client.eth_call(token, &[0x31, 0x3c, 0xe5, 0x67]),
+            client.eth_call(token, &[0x95, 0xd8, 0x9b, 0x41]),
+        );
+        let word: [u8; 32] = decimals.ok()?.try_into().ok()?;
+        if word[..31] != [0; 31] {
+            return None;
+        }
+        let symbol = symbol.ok().and_then(|b| decode_abi_string_or_bytes32(&b));
+        Some((token, (symbol.unwrap_or_else(|| token.short()), word[31])))
+    });
+    futures::future::join_all(lookups)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 async fn address_detail(

@@ -8,6 +8,7 @@ pub use abi::*;
 pub use opcodes::{DisassembledOp, disassemble_bytecode};
 pub use openchain::{lookup_event_signature, lookup_function_signature};
 pub use signatures::known_function_signature;
+pub use value::DecodeBudget;
 
 use ethrex_scan_primitives::{
     Address, H256, LogEntry, TokenStandard, TokenTransfer, format_eth, format_token_amount,

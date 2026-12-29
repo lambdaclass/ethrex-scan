@@ -1,3 +1,4 @@
+use ethrex_scan_primitives::BeaconInfo;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use thiserror::Error;
@@ -8,17 +9,8 @@ pub enum BeaconError {
     Http(#[from] reqwest::Error),
     #[error("Beacon API returned status {0}")]
     Status(u16),
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct BeaconStatus {
-    pub client_version: String,
-    pub head_slot: u64,
-    pub head_epoch: u64,
-    pub sync_distance: u64,
-    pub finalized_epoch: u64,
-    pub justified_epoch: u64,
-    pub is_connected: bool,
+    #[error("Beacon API returned an invalid number: {0}")]
+    InvalidNumber(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,6 +87,11 @@ struct HeaderMessage {
     state_root: String,
 }
 
+fn number(text: &str) -> Result<u64, BeaconError> {
+    text.parse()
+        .map_err(|_| BeaconError::InvalidNumber(text.to_string()))
+}
+
 impl EthlambdaClient {
     pub fn new(base_url: String) -> Self {
         let http = reqwest::Client::builder()
@@ -121,42 +118,27 @@ impl EthlambdaClient {
         Ok(resp.json().await?)
     }
 
-    pub async fn fetch_status(&self) -> Result<BeaconStatus, BeaconError> {
+    pub async fn fetch_status(&self) -> Result<BeaconInfo, BeaconError> {
         let syncing: SyncingEnvelope = self.get_json("/eth/v1/node/syncing").await?;
-        let head_slot: u64 = syncing.data.head_slot.parse().unwrap_or(0);
-        let sync_distance: u64 = syncing.data.sync_distance.parse().unwrap_or(0);
-
-        let version = self
-            .get_json::<VersionEnvelope>("/eth/v1/node/version")
-            .await
-            .map(|v| v.data.version)
-            .unwrap_or_else(|_| "ethlambda".to_string());
-
-        let (justified_epoch, finalized_epoch) = self
-            .get_json::<FinalityEnvelope>("/eth/v1/beacon/states/head/finality_checkpoints")
-            .await
-            .map(|f| {
-                (
-                    f.data.current_justified.epoch.parse().unwrap_or(0),
-                    f.data.finalized.epoch.parse().unwrap_or(0),
-                )
-            })?;
-
-        Ok(BeaconStatus {
-            client_version: version,
+        let version: VersionEnvelope = self.get_json("/eth/v1/node/version").await?;
+        let finality: FinalityEnvelope = self
+            .get_json("/eth/v1/beacon/states/head/finality_checkpoints")
+            .await?;
+        let head_slot = number(&syncing.data.head_slot)?;
+        Ok(BeaconInfo {
+            client_version: version.data.version,
             head_slot,
             head_epoch: head_slot / 32,
-            sync_distance,
-            finalized_epoch,
-            justified_epoch,
-            is_connected: true,
+            finalized_epoch: number(&finality.data.finalized.epoch)?,
+            justified_epoch: number(&finality.data.current_justified.epoch)?,
+            sync_distance: number(&syncing.data.sync_distance)?,
         })
     }
 
     pub async fn fetch_head_header(&self) -> Result<ConsensusBlockInfo, BeaconError> {
         let env: HeaderEnvelope = self.get_json("/eth/v1/beacon/headers/head").await?;
-        let slot: u64 = env.data.header.message.slot.parse().unwrap_or(0);
-        let proposer_index: u64 = env.data.header.message.proposer_index.parse().unwrap_or(0);
+        let slot: u64 = number(&env.data.header.message.slot)?;
+        let proposer_index: u64 = number(&env.data.header.message.proposer_index)?;
         Ok(ConsensusBlockInfo {
             slot,
             epoch: slot / 32,

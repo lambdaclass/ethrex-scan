@@ -1,22 +1,29 @@
 //! What happened inside a transaction: decoded call tree, state changes and failure reason.
 
 use crate::layout::render_address_link;
-use ethrex_scan_debugger::failing_frame;
+use ethrex_scan_debugger::matching_failure;
 use ethrex_scan_decoder::{
-    AbiFunction, DecodedParam, decode_abi_values, decode_custom_error, decode_revert_reason,
-    function_from_signature, known_function_signature, lookup_function_signature,
-    parse_abi_functions,
+    AbiFunction, AbiParam, DecodeBudget, DecodedParam, decode_abi_values_within,
+    decode_custom_error, decode_revert_reason, function_from_signature, known_function_signature,
+    lookup_function_signature, parse_abi_functions,
 };
 use ethrex_scan_primitives::{
-    AccountDiff, Address, CallTrace, format_eth_short, format_token_amount, format_u64_commas,
+    AccountDiff, Address, CallTrace, Lifecycle, format_eth_short, format_token_amount,
+    format_u64_commas,
 };
 use ethrex_scan_storage::ExplorerStore;
 use futures::future::join_all;
 use maud::{Markup, html};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Unknown selectors of one trace that are looked up in the signature database.
 const MAX_LOOKUPS: usize = 16;
+/// Contracts of one trace whose ABI is looked up.
+const MAX_CONTRACTS: usize = 256;
+/// Calls of one trace that are shown.
+const MAX_CALLS: usize = 2000;
+/// 32-byte words decoded for one trace.
+const MAX_WORDS: usize = 65_536;
 
 type Selector = [u8; 4];
 
@@ -30,82 +37,105 @@ pub struct ExecutionView {
     pub failure: Option<Failure>,
 }
 
-/// Why a transaction failed, and in which contract.
+/// Why a transaction failed.
 pub struct Failure {
     pub reason: String,
-    pub contract: Option<Address>,
+    /// A called contract that failed with the same error, and may be where it comes from.
+    pub same_error_in: Option<Address>,
 }
 
-/// The functions called in a trace, by selector.
+/// The functions called in a trace.
 #[derive(Default)]
-pub struct Functions(HashMap<Selector, AbiFunction>);
+pub struct Functions {
+    /// From verified ABIs, which say what a selector means in one contract.
+    verified: HashMap<(Address, Selector), AbiFunction>,
+    /// From the selector alone. Another function can have the same one.
+    guessed: HashMap<Selector, AbiFunction>,
+}
 
 impl Functions {
     /// Finds the called functions in verified ABIs, then among well-known signatures, then in
     /// the signature database if third-party lookups are allowed.
     pub async fn resolve(store: &dyn ExplorerStore, trace: &CallTrace) -> Self {
-        let mut contracts = BTreeSet::new();
-        let mut selectors = BTreeSet::new();
+        let mut called: BTreeMap<Address, BTreeSet<Selector>> = BTreeMap::new();
         visit(trace, &mut |frame| {
             if let Some((to, selector)) = called_function(frame) {
-                contracts.insert(to);
-                selectors.insert(selector);
+                called.entry(to).or_default().insert(selector);
             }
         });
 
-        // A proxy does not have the function in its own ABI, but the implementation it delegates
-        // to is in the trace too, with the same selector.
-        let mut found = HashMap::new();
-        for address in contracts {
-            if let Ok(Some(contract)) = store.get_contract(address).await {
+        let mut functions = Self::default();
+        for (address, selectors) in called.iter().take(MAX_CONTRACTS) {
+            if let Ok(Some(contract)) = store.get_contract(*address).await {
                 for function in parse_abi_functions(&contract.abi_json) {
                     if selectors.contains(&function.selector) {
-                        found.entry(function.selector).or_insert(function);
+                        functions
+                            .verified
+                            .insert((*address, function.selector), function);
                     }
                 }
             }
         }
-        let mut unknown = Vec::new();
-        for selector in selectors {
-            if found.contains_key(&selector) {
-                continue;
+
+        let mut unknown = BTreeSet::new();
+        visit(trace, &mut |frame| {
+            if let Some((_, selector)) = called_function(frame)
+                && functions.verified(frame).is_none()
+            {
+                unknown.insert(selector);
             }
+        });
+        let mut not_known = Vec::new();
+        for selector in unknown {
             match known_function_signature(selector).and_then(function_from_signature) {
                 Some(function) => {
-                    found.insert(selector, function);
+                    functions.guessed.insert(selector, function);
                 }
-                None => unknown.push(selector),
+                None => not_known.push(selector),
             }
         }
-        unknown.truncate(MAX_LOOKUPS);
-        let looked_up = join_all(unknown.into_iter().map(lookup_function_signature)).await;
+        not_known.truncate(MAX_LOOKUPS);
+        let looked_up = join_all(not_known.into_iter().map(lookup_function_signature)).await;
         for function in looked_up
             .into_iter()
             .flatten()
             .filter_map(|signature| function_from_signature(&signature))
         {
-            found.insert(function.selector, function);
+            functions.guessed.insert(function.selector, function);
         }
-        Self(found)
+        functions
+    }
+
+    /// The function of a call according to the ABI of the called contract, or of the
+    /// implementation that it passed this very call on to.
+    fn verified(&self, frame: &CallTrace) -> Option<&AbiFunction> {
+        let key = called_function(frame)?;
+        self.verified.get(&key).or_else(|| {
+            let passed_on = frame
+                .calls
+                .iter()
+                .find(|c| c.call_type == "DELEGATECALL" && c.input == frame.input)?;
+            self.verified(passed_on)
+        })
     }
 }
 
 impl Failure {
     pub async fn find(store: &dyn ExplorerStore, trace: &CallTrace) -> Option<Self> {
-        let frame = failing_frame(trace)?;
-        let abi = match frame.to {
-            Some(to) => store.get_contract(to).await.ok().flatten(),
-            None => None,
-        };
-        let decoded = abi.and_then(|c| decode_custom_error(&frame.output, &c.abi_json));
-        let reason = match decoded.or_else(|| decode_revert_reason(&frame.output)) {
-            Some(reason) => reason,
-            // No return data, for example out of gas.
-            None => frame.error.clone()?,
-        };
+        let error = trace.error.clone()?;
+        let same_error_in = matching_failure(trace).and_then(|frame| frame.to);
+        let mut reason = None;
+        for address in [same_error_in, trace.to].into_iter().flatten() {
+            if let Ok(Some(contract)) = store.get_contract(address).await {
+                reason = reason.or_else(|| decode_custom_error(&trace.output, &contract.abi_json));
+            }
+        }
         Some(Self {
-            reason,
-            contract: frame.to,
+            // Without return data there is only the kind of failure, for example out of gas.
+            reason: reason
+                .or_else(|| decode_revert_reason(&trace.output))
+                .unwrap_or(error),
+            same_error_in,
         })
     }
 }
@@ -142,9 +172,56 @@ fn arguments(params: &[DecodedParam]) -> Markup {
     }
 }
 
-pub fn call_tree(frame: &CallTrace, functions: &Functions, depth: usize) -> Markup {
+/// What may still be shown of a trace.
+struct Remaining {
+    calls: usize,
+    words: DecodeBudget,
+}
+
+pub fn call_tree(root: &CallTrace, functions: &Functions) -> Markup {
+    let mut total = 0usize;
+    visit(root, &mut |_| total += 1);
+    let mut remaining = Remaining {
+        calls: MAX_CALLS,
+        words: DecodeBudget::new(MAX_WORDS),
+    };
+    html! {
+        (call(root, functions, 0, &mut remaining))
+        @if total > MAX_CALLS {
+            p class="muted small" {
+                "Showing the first " (format_u64_commas(MAX_CALLS as u64)) " of "
+                (format_u64_commas(total as u64)) " calls."
+            }
+        }
+    }
+}
+
+fn call(
+    frame: &CallTrace,
+    functions: &Functions,
+    depth: usize,
+    remaining: &mut Remaining,
+) -> Markup {
+    let Some(calls) = remaining.calls.checked_sub(1) else {
+        return html! {};
+    };
+    remaining.calls = calls;
     let called = called_function(frame);
-    let function = called.and_then(|(_, selector)| functions.0.get(&selector));
+    let verified = functions.verified(frame);
+    let function = verified.or_else(|| functions.guessed.get(&called?.1));
+    let mut decode = |data: &[u8], params: &[AbiParam]| {
+        arguments(&decode_abi_values_within(
+            data,
+            params,
+            &mut remaining.words,
+        ))
+    };
+    let signature = function.map(|function| {
+        let inputs = decode(&frame.input[4..], &function.inputs);
+        let outputs = (frame.error.is_none() && !function.outputs.is_empty())
+            .then(|| decode(&frame.output, &function.outputs));
+        (&function.name, inputs, outputs)
+    });
     html! {
         div class=(if depth > 0 { "trace-node" } else { "" }) {
             div class="small" style="padding:4px 0;overflow-wrap:anywhere;" {
@@ -153,12 +230,13 @@ pub fn call_tree(frame: &CallTrace, functions: &Functions, depth: usize) -> Mark
                     Some(to) => (render_address_link(to, false)),
                     None => span class="muted" { "[not created]" },
                 }
-                @if let Some(function) = function {
-                    " " strong { (function.name) }
-                    "(" (arguments(&decode_abi_values(&frame.input[4..], &function.inputs))) ")"
-                    @if frame.error.is_none() && !function.outputs.is_empty() {
-                        " → " (arguments(&decode_abi_values(&frame.output, &function.outputs)))
+                @if let Some((name, inputs, outputs)) = signature {
+                    " " strong { (name) }
+                    @if verified.is_none() {
+                        span class="muted" title="Guessed from the selector. The contract is not verified." { "?" }
                     }
+                    "(" (inputs) ")"
+                    @if let Some(outputs) = outputs { " → " (outputs) }
                 } @else if let Some((_, selector)) = called {
                     " " code { "0x" (hex::encode(selector)) }
                 }
@@ -170,8 +248,8 @@ pub fn call_tree(frame: &CallTrace, functions: &Functions, depth: usize) -> Mark
                     " " span class="pill pill-fail" { (err) }
                 }
             }
-            @for call in &frame.calls {
-                (call_tree(call, functions, depth + 1))
+            @for child in &frame.calls {
+                (call(child, functions, depth + 1, remaining))
             }
         }
     }
@@ -180,7 +258,12 @@ pub fn call_tree(frame: &CallTrace, functions: &Functions, depth: usize) -> Mark
 pub fn state_changes(accounts: &[AccountDiff]) -> Markup {
     let changed: Vec<&AccountDiff> = accounts
         .iter()
-        .filter(|a| a.nonce.is_some() || a.code_size.is_some() || !a.storage.is_empty())
+        .filter(|a| {
+            a.lifecycle.is_some()
+                || a.nonce.is_some()
+                || a.code_size.is_some()
+                || !a.storage.is_empty()
+        })
         .collect();
     html! {
         div class="card" style="margin-top:16px;" {
@@ -195,6 +278,11 @@ pub fn state_changes(accounts: &[AccountDiff]) -> Markup {
                 @for account in changed {
                     div style="padding:8px 0;border-bottom:1px solid var(--border);" {
                         (render_address_link(&account.address, true))
+                        @match account.lifecycle {
+                            Some(Lifecycle::Created) => { " " span class="pill" { "Created" } }
+                            Some(Lifecycle::Destroyed) => { " " span class="pill pill-fail" { "Destroyed" } }
+                            None => {}
+                        }
                         @if let Some(nonce) = &account.nonce {
                             div class="small" { span class="muted" { "Nonce: " } (nonce.before) " → " (nonce.after) }
                         }
@@ -202,6 +290,7 @@ pub fn state_changes(accounts: &[AccountDiff]) -> Markup {
                             div class="small" {
                                 span class="muted" { "Code: " }
                                 (format_u64_commas(code.before as u64)) " → " (format_u64_commas(code.after as u64)) " bytes"
+                                @if code.before == code.after { ", replaced by other code of the same size" }
                             }
                         }
                         @for change in &account.storage {
@@ -225,5 +314,86 @@ fn storage_word(word: &[u8; 32]) -> String {
         format_token_amount(&hex, 0)
     } else {
         hex
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ethrex_scan_primitives::ContractInfo;
+    use ethrex_scan_storage::memory::MemoryStore;
+
+    fn frame(call_type: &str, to: u8, output: u8, calls: Vec<CallTrace>) -> CallTrace {
+        let mut word = vec![0; 32];
+        word[31] = output;
+        CallTrace {
+            call_type: call_type.into(),
+            from: Address::ZERO,
+            to: Some(Address([to; 20])),
+            value_wei: 0,
+            gas: 0,
+            gas_used: 0,
+            // query()
+            input: vec![0x2c, 0x46, 0xb2, 0x05],
+            output: word,
+            error: None,
+            calls,
+        }
+    }
+
+    async fn verify(store: &MemoryStore, address: u8, output_type: &str) {
+        let info = ContractInfo {
+            address: Address([address; 20]),
+            code_hash: None,
+            name: "C".into(),
+            compiler_version: String::new(),
+            evm_version: None,
+            optimizer_enabled: false,
+            optimizer_runs: 0,
+            abi_json: format!(
+                r#"[{{"type":"function","name":"query","inputs":[],"outputs":[{{"name":"r","type":"{output_type}"}}]}}]"#
+            ),
+            source_code: String::new(),
+            source_files: vec![],
+            match_type: String::new(),
+            verified: true,
+            proxy_type: None,
+            proxy_implementation: None,
+        };
+        store.upsert_contract(info).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn each_contract_is_read_with_its_own_abi() {
+        let store = MemoryStore::new();
+        verify(&store, 1, "bool").await;
+        verify(&store, 2, "uint256").await;
+        // 3 is a proxy of 2 and 4 is not verified.
+        let calls = vec![
+            frame("CALL", 2, 42, vec![]),
+            frame("CALL", 3, 43, vec![frame("DELEGATECALL", 2, 43, vec![])]),
+            frame("CALL", 4, 44, vec![]),
+        ];
+        let trace = frame("CALL", 1, 1, calls);
+        let functions = Functions::resolve(&store, &trace).await;
+        let shown = |f: &CallTrace| {
+            let function = functions.verified(f)?;
+            let values = ethrex_scan_decoder::decode_abi_values(&f.output, &function.outputs);
+            Some(values[0].value.clone())
+        };
+        assert_eq!(shown(&trace).as_deref(), Some("true"));
+        assert_eq!(shown(&trace.calls[0]).as_deref(), Some("42"));
+        assert_eq!(shown(&trace.calls[1]).as_deref(), Some("43"));
+        assert_eq!(shown(&trace.calls[2]), None);
+    }
+
+    #[test]
+    fn a_large_trace_is_cut_and_says_so() {
+        let calls = (0..MAX_CALLS)
+            .map(|_| frame("CALL", 9, 0, vec![]))
+            .collect();
+        let html = call_tree(&frame("CALL", 9, 0, calls), &Functions::default()).into_string();
+        assert_eq!(html.matches("trace-node").count(), MAX_CALLS - 1);
+        assert!(html.contains("Showing the first 2,000 of 2,001 calls."));
     }
 }

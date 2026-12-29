@@ -1,12 +1,12 @@
 use ethrex_scan_client::{EthrexClient, RpcError, decode_hex_bytes};
 use ethrex_scan_decoder::decode_revert_reason;
 use ethrex_scan_primitives::{
-    AccountDiff, Address, CallTrace, TokenStandard, Transaction, format_eth, format_token_amount,
-    lookup_known_token, parse_hex_u128,
+    AccountDiff, Address, CallTrace, H256, TokenStandard, Transaction, format_token_amount,
 };
+use num_bigint::{BigInt, Sign};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,182 +25,143 @@ pub struct AccountBalanceChange {
     pub deltas: Vec<AssetDelta>,
 }
 
-/// The net asset changes of a transaction: ether, and ERC-20/721/1155 transfers from its logs.
+/// Symbol and decimals of a token, as far as they are known.
+pub type TokenUnits = HashMap<Address, (String, u8)>;
+
+/// The net asset changes of a transaction.
 ///
-/// With `state_diff` the ether changes are exact. Without it they are derived from the value and
-/// the fee of the transaction, which misses ether that contracts moved.
+/// With `state_diff` the ether changes are exact. Without it they are derived from the fee and,
+/// if the transaction succeeded, from its value, which misses ether that contracts moved. Token
+/// amounts are what the transfer events in the logs say. Amounts of tokens that are not in
+/// `units` are in the smallest unit.
 pub fn compute_balance_changes(
     tx: &Transaction,
     block_miner: Option<Address>,
     base_fee_per_gas: Option<u128>,
     state_diff: Option<&[AccountDiff]>,
+    units: &TokenUnits,
 ) -> Vec<AccountBalanceChange> {
-    let mut eth_net: BTreeMap<Address, i128> = BTreeMap::new();
-    let mut erc20_net: BTreeMap<(Address, Address), i128> = BTreeMap::new();
-    let mut nft_deltas: BTreeMap<Address, Vec<AssetDelta>> = BTreeMap::new();
-    let mut roles: BTreeMap<Address, String> = BTreeMap::new();
-
-    roles.insert(tx.from, "Sender".to_string());
+    let mut roles: BTreeMap<Address, &str> = BTreeMap::new();
+    roles.insert(tx.from, "Sender");
     if let Some(to) = tx.to {
-        roles
-            .entry(to)
-            .or_insert_with(|| "Recipient / Contract".to_string());
+        roles.entry(to).or_insert("Recipient / Contract");
     }
-
-    let fee_wei = tx.fee_wei();
-    let total_sender_out = tx.value_wei.saturating_add(fee_wei);
-    *eth_net.entry(tx.from).or_insert(0) -= total_sender_out as i128;
-
-    if !tx.failed()
-        && tx.value_wei > 0
-        && let Some(to) = tx.to
-    {
-        *eth_net.entry(to).or_insert(0) += tx.value_wei as i128;
-    }
-
     if let Some(miner) = block_miner {
-        let burnt = base_fee_per_gas
-            .map(|bf| bf.saturating_mul(tx.gas_used as u128))
-            .unwrap_or(0);
-        let tip = fee_wei.saturating_sub(burnt);
-        if tip > 0 {
-            *eth_net.entry(miner).or_insert(0) += tip as i128;
-            roles
-                .entry(miner)
-                .or_insert_with(|| "Fee Recipient".to_string());
-        }
+        roles.entry(miner).or_insert("Fee Recipient");
     }
 
-    for tt in &tx.token_transfers {
-        match tt.standard {
-            TokenStandard::Erc20 => {
-                let amt = parse_hex_u128(&tt.amount_hex).min(i128::MAX as u128) as i128;
-                if amt == 0 {
-                    continue;
-                }
-                if !tt.from.is_zero() {
-                    *erc20_net.entry((tt.from, tt.token_address)).or_insert(0) -= amt;
-                }
-                if !tt.to.is_zero() {
-                    *erc20_net.entry((tt.to, tt.token_address)).or_insert(0) += amt;
-                }
-            }
-            TokenStandard::Erc721 | TokenStandard::Erc1155 => {
-                let sym = lookup_known_token(&tt.token_address)
-                    .map(|t| t.symbol.clone())
-                    .unwrap_or_else(|| tt.token_address.short());
-                let tid = tt
-                    .token_id_hex
-                    .as_deref()
-                    .map(|h| format!("#{}", format_token_amount(h, 0)))
-                    .unwrap_or_default();
-                if !tt.from.is_zero() {
-                    nft_deltas.entry(tt.from).or_default().push(AssetDelta {
-                        symbol: format!("{sym} {tid}"),
-                        token_address: Some(tt.token_address),
-                        standard: tt.standard.to_string(),
-                        is_positive: false,
-                        formatted_amount: "1".to_string(),
-                    });
-                }
-                if !tt.to.is_zero() {
-                    nft_deltas.entry(tt.to).or_default().push(AssetDelta {
-                        symbol: format!("{sym} {tid}"),
-                        token_address: Some(tt.token_address),
-                        standard: tt.standard.to_string(),
-                        is_positive: true,
-                        formatted_amount: "1".to_string(),
-                    });
-                }
-            }
-        }
-    }
-
-    let mut by_addr: BTreeMap<Address, Vec<AssetDelta>> = BTreeMap::new();
-
+    let mut ether: BTreeMap<Address, BigInt> = BTreeMap::new();
     if let Some(diff) = state_diff {
         for account in diff {
-            let Some(change) = &account.balance else {
-                continue;
-            };
-            let (is_positive, amount) = change.delta();
-            by_addr
-                .entry(account.address)
-                .or_default()
-                .push(AssetDelta {
-                    symbol: "ETH".to_string(),
-                    token_address: None,
-                    standard: "Native".to_string(),
-                    is_positive,
-                    formatted_amount: format_token_amount(&amount.to_hex(), 18),
-                });
+            if let Some(change) = &account.balance {
+                let number = |word: &H256| BigInt::from_bytes_be(Sign::Plus, &word.0);
+                let net = number(&change.after) - number(&change.before);
+                ether.insert(account.address, net);
+            }
         }
-        eth_net.clear();
+    } else {
+        let fee = tx.fee_wei();
+        *ether.entry(tx.from).or_default() -= fee;
+        if let (Some(miner), Some(base_fee)) = (block_miner, base_fee_per_gas) {
+            let burnt = base_fee.saturating_mul(u128::from(tx.gas_used));
+            *ether.entry(miner).or_default() += fee.saturating_sub(burnt);
+        }
+        if tx.status == Some(true)
+            && let Some(to) = tx.to.or(tx.created_contract)
+        {
+            *ether.entry(tx.from).or_default() -= tx.value_wei;
+            *ether.entry(to).or_default() += tx.value_wei;
+        }
     }
-    for (addr, delta) in eth_net {
-        if delta == 0 {
+
+    // Netted per token and ID, so a token that comes back is no change.
+    let mut tokens: BTreeMap<(Address, Address, Option<&str>), (TokenStandard, BigInt)> =
+        BTreeMap::new();
+    for transfer in &tx.token_transfers {
+        let digits = transfer.amount_hex.trim_start_matches("0x");
+        let Some(amount) = BigInt::parse_bytes(digits.as_bytes(), 16) else {
+            continue;
+        };
+        let (token, id) = (transfer.token_address, transfer.token_id_hex.as_deref());
+        for (account, net) in [(transfer.from, -&amount), (transfer.to, amount)] {
+            // The zero address stands for tokens that are created or burnt.
+            if !account.is_zero() {
+                let entry = tokens.entry((account, token, id));
+                entry.or_insert_with(|| (transfer.standard, BigInt::ZERO)).1 += net;
+            }
+        }
+    }
+
+    let mut accounts: BTreeMap<Address, Vec<AssetDelta>> = BTreeMap::new();
+    for (account, net) in ether {
+        if net.sign() != Sign::NoSign {
+            accounts.entry(account).or_default().push(AssetDelta {
+                symbol: "ETH".to_string(),
+                token_address: None,
+                standard: "Native".to_string(),
+                is_positive: net.sign() == Sign::Plus,
+                formatted_amount: format_token_amount(&hex_amount(&net), 18),
+            });
+        }
+    }
+    for ((account, token, id), (standard, net)) in tokens {
+        if net.sign() == Sign::NoSign {
             continue;
         }
-        by_addr.entry(addr).or_default().push(AssetDelta {
-            symbol: "ETH".to_string(),
-            token_address: None,
-            standard: "Native".to_string(),
-            is_positive: delta > 0,
-            formatted_amount: format_eth(delta.unsigned_abs()),
+        let known = units.get(&token);
+        let name = known.map_or_else(|| token.short(), |(symbol, _)| symbol.clone());
+        let symbol = match (standard, id) {
+            (TokenStandard::Erc20, _) if known.is_none() => format!("{name} (smallest units)"),
+            (_, Some(id)) => format!("{name} #{}", format_token_amount(id, 0)),
+            _ => name,
+        };
+        // Only ERC-20 amounts have decimals.
+        let decimals = match standard {
+            TokenStandard::Erc20 => known.map_or(0, |(_, decimals)| *decimals),
+            _ => 0,
+        };
+        accounts.entry(account).or_default().push(AssetDelta {
+            symbol,
+            token_address: Some(token),
+            standard: standard.to_string(),
+            is_positive: net.sign() == Sign::Plus,
+            formatted_amount: format_token_amount(&hex_amount(&net), decimals),
         });
     }
 
-    for ((addr, token_addr), delta) in erc20_net {
-        if delta == 0 {
-            continue;
-        }
-        let info = lookup_known_token(&token_addr);
-        let sym = info
-            .map(|i| i.symbol.clone())
-            .unwrap_or_else(|| token_addr.short());
-        let decimals = info.map(|i| i.decimals).unwrap_or(18);
-        let hx = format!("0x{:x}", delta.unsigned_abs());
-        by_addr.entry(addr).or_default().push(AssetDelta {
-            symbol: sym,
-            token_address: Some(token_addr),
-            standard: "ERC-20".to_string(),
-            is_positive: delta > 0,
-            formatted_amount: format_token_amount(&hx, decimals),
-        });
-    }
-
-    for (addr, list) in nft_deltas {
-        by_addr.entry(addr).or_default().extend(list);
-    }
-
-    let mut out: Vec<AccountBalanceChange> = by_addr
+    let mut out: Vec<AccountBalanceChange> = accounts
         .into_iter()
         .map(|(address, deltas)| AccountBalanceChange {
-            role_hint: roles.get(&address).cloned(),
+            role_hint: roles.get(&address).map(|role| role.to_string()),
             address,
             deltas,
         })
         .collect();
-
     // Put sender first for intuitive reading
-    out.sort_by_key(|c| if c.address == tx.from { 0 } else { 1 });
+    out.sort_by_key(|c| c.address != tx.from);
     out
 }
 
-/// The call that caused a failed transaction to fail: the deepest frame that failed with the
-/// same return data as the transaction.
-pub fn failing_frame(root: &CallTrace) -> Option<&CallTrace> {
+fn hex_amount(net: &BigInt) -> String {
+    format!("0x{}", net.magnitude().to_str_radix(16))
+}
+
+/// The deepest call that returned the same error data as the transaction, following only calls
+/// that were the last thing their caller did.
+///
+/// A trace does not say that a caller passed the error on. It could also have raised an equal one
+/// itself, so this is where the error may come from, not a proof.
+pub fn matching_failure(root: &CallTrace) -> Option<&CallTrace> {
     root.error.as_ref()?;
     let mut frame = root;
-    while let Some(cause) = frame
-        .calls
-        .iter()
-        .rev()
-        .find(|c| c.error.is_some() && !c.output.is_empty() && c.output == root.output)
+    while let Some(last) = frame.calls.last()
+        && last.error.is_some()
+        && !last.output.is_empty()
+        && last.output == root.output
     {
-        frame = cause;
+        frame = last;
     }
-    Some(frame)
+    (!std::ptr::eq(frame, root)).then_some(frame)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -332,11 +293,10 @@ fn extract_revert_from_rpc_err(err: &RpcError) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ethrex_scan_primitives::{H256, TokenTransfer};
+    use ethrex_scan_primitives::TokenTransfer;
 
     #[test]
     fn computes_net_balance_changes_for_swap_tx() {
-        ethrex_scan_primitives::set_chain_id(1);
         let sender: Address = "0x1111111111111111111111111111111111111111"
             .parse()
             .unwrap();
@@ -386,7 +346,13 @@ mod tests {
             }],
         };
 
-        let changes = compute_balance_changes(&tx, None, None, None);
+        let changes = compute_balance_changes(
+            &tx,
+            None,
+            None,
+            None,
+            &TokenUnits::from([(usdc, ("USDC".to_string(), 6))]),
+        );
         assert_eq!(changes.len(), 2);
         assert_eq!(changes[0].address, sender);
         assert!(
@@ -398,8 +364,8 @@ mod tests {
     }
 
     #[test]
-    fn the_failing_frame_is_the_deepest_one_with_the_same_revert_data() {
-        let frame = |to: u8, output: &[u8], error: Option<&str>, calls: Vec<CallTrace>| CallTrace {
+    fn only_the_last_call_can_be_where_the_error_comes_from() {
+        let frame = |to: u8, output: &[u8], failed: bool, calls: Vec<CallTrace>| CallTrace {
             call_type: "CALL".into(),
             from: Address::ZERO,
             to: Some(Address([to; 20])),
@@ -408,21 +374,105 @@ mod tests {
             gas_used: 0,
             input: vec![],
             output: output.to_vec(),
-            error: error.map(str::to_string),
+            error: failed.then(|| "execution reverted".to_string()),
             calls,
         };
-        let reverted = Some("execution reverted");
-        // The first child fails for another reason, which the root handles.
-        let root = frame(
-            1,
-            &[9],
-            reverted,
-            vec![
-                frame(2, &[5], reverted, vec![]),
-                frame(3, &[9], reverted, vec![frame(4, &[9], reverted, vec![])]),
-            ],
-        );
-        assert_eq!(failing_frame(&root).unwrap().to, Some(Address([4; 20])));
-        assert!(failing_frame(&frame(1, &[], None, vec![])).is_none());
+        let nested = frame(3, &[9], true, vec![frame(4, &[9], true, vec![])]);
+        let root = frame(1, &[9], true, vec![frame(2, &[9], true, vec![]), nested]);
+        assert_eq!(matching_failure(&root).unwrap().to, Some(Address([4; 20])));
+
+        // The caller went on after the failed call, so it handled that error.
+        let handled = vec![frame(2, &[9], true, vec![]), frame(3, &[], false, vec![])];
+        assert!(matching_failure(&frame(1, &[9], true, handled)).is_none());
+        assert!(matching_failure(&frame(1, &[], false, vec![])).is_none());
+    }
+
+    fn deltas(tx: &Transaction, address: u8) -> Vec<String> {
+        compute_balance_changes(tx, None, None, None, &TokenUnits::new())
+            .into_iter()
+            .filter(|c| c.address == Address([address; 20]))
+            .flat_map(|c| c.deltas)
+            .map(|d| {
+                let sign = if d.is_positive { "+" } else { "-" };
+                format!("{sign}{} {}", d.formatted_amount, d.symbol)
+            })
+            .collect()
+    }
+
+    fn transaction(status: Option<bool>) -> Transaction {
+        Transaction {
+            hash: H256::ZERO,
+            block_number: 1,
+            block_hash: H256::ZERO,
+            tx_index: 0,
+            timestamp: 0,
+            tx_type: 2,
+            from: Address([1; 20]),
+            to: Some(Address([2; 20])),
+            created_contract: None,
+            value_wei: 1_000_000_000_000_000_000,
+            gas_limit: 50_000,
+            gas_used: 50_000,
+            gas_price: 10_000_000_000,
+            effective_gas_price: 10_000_000_000,
+            max_fee_per_gas: None,
+            max_priority_fee_per_gas: None,
+            nonce: 0,
+            input: vec![],
+            method_selector: None,
+            method_name: String::new(),
+            action_summary: None,
+            status,
+            blob_versioned_hashes: vec![],
+            authorization_list: vec![],
+            logs: vec![],
+            token_transfers: vec![],
+        }
+    }
+
+    #[test]
+    fn a_failed_transaction_only_costs_its_fee() {
+        assert_eq!(deltas(&transaction(Some(false)), 1), ["-0.0005 ETH"]);
+        assert!(deltas(&transaction(Some(false)), 2).is_empty());
+        assert_eq!(deltas(&transaction(Some(true)), 1), ["-1.0005 ETH"]);
+
+        let mut creation = transaction(Some(true));
+        creation.to = None;
+        creation.created_contract = Some(Address([3; 20]));
+        assert_eq!(deltas(&creation, 3), ["+1 ETH"]);
+    }
+
+    #[test]
+    fn token_amounts_are_exact_and_netted() {
+        let mut tx = transaction(Some(false));
+        let mut transfer = |standard, from: u8, to: u8, amount: &str, id: Option<&str>| {
+            tx.token_transfers.push(TokenTransfer {
+                standard,
+                token_address: Address([7; 20]),
+                from: Address([from; 20]),
+                to: Address([to; 20]),
+                amount_hex: amount.to_string(),
+                token_id_hex: id.map(str::to_string),
+                block_number: 1,
+                tx_hash: H256::ZERO,
+                log_index: 0,
+                timestamp: 0,
+            });
+        };
+        transfer(TokenStandard::Erc1155, 1, 3, "0x7", Some("0x5"));
+        // Goes to another account and back.
+        transfer(TokenStandard::Erc721, 3, 4, "0x1", Some("0x9"));
+        transfer(TokenStandard::Erc721, 4, 3, "0x1", Some("0x9"));
+        // The largest amount, twice.
+        let max = format!("0x{}", "f".repeat(64));
+        transfer(TokenStandard::Erc20, 0, 5, &max, None);
+        transfer(TokenStandard::Erc20, 0, 5, &max, None);
+
+        let token = Address([7; 20]).short();
+        assert_eq!(deltas(&tx, 3), [format!("+7 {token} #5")]);
+        assert!(deltas(&tx, 4).is_empty());
+        let huge = &deltas(&tx, 5)[0];
+        assert!(huge.starts_with("+231,584,178,474,632,390,"), "{huge}");
+        assert!(huge.ends_with("(smallest units)"));
     }
 }

@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::Router;
 use clap::{Parser, Subcommand};
 use ethrex_scan_api::ApiState;
@@ -22,7 +22,7 @@ use tokio::sync::broadcast;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
-use tracing::{info, warn};
+use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -154,9 +154,7 @@ async fn build_store(args: &Args) -> Result<Arc<HybridStore>> {
     {
         info!("Enabling ClickHouse ledger backend ({ch_url})");
         let ch = ClickHouseStore::new(ch_url.to_string(), args.clickhouse_db.clone());
-        if let Err(err) = ch.init_schema().await {
-            warn!("ClickHouse schema init warning (will retry on writes): {err}");
-        }
+        ch.init_schema().await.context("setting up ClickHouse")?;
         Some(ch)
     } else {
         None

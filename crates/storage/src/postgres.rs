@@ -32,6 +32,13 @@ async fn subtract_from_daily(
          FROM days WHERE d.stat_date = days.stat_date"
     ))
     .bind(block_number as i64)
+    .execute(&mut *db)
+    .await?;
+    // A day whose blocks are all gone would take the place of one with data.
+    sqlx::query(
+        "DELETE FROM daily_tx_counts d WHERE tx_count = 0 AND NOT EXISTS (
+           SELECT 1 FROM block_tx_counts b WHERE b.stat_date = d.stat_date)",
+    )
     .execute(db)
     .await?;
     Ok(())
@@ -139,9 +146,11 @@ impl PostgresStore {
         subtract_from_daily(&mut db, "block_number = $1", block.number).await?;
         let date = format_utc_date(block.timestamp);
         sqlx::query(
-            "INSERT INTO block_tx_counts (block_number, stat_date, tx_count) VALUES ($1, $2, $3)",
+            "INSERT INTO block_tx_counts (block_number, block_hash, stat_date, tx_count)
+             VALUES ($1, $2, $3, $4)",
         )
         .bind(block.number as i64)
+        .bind(block.hash.0.as_slice())
         .bind(&date)
         .bind(block.tx_count as i32)
         .execute(&mut *db)
@@ -180,6 +189,27 @@ impl PostgresStore {
             .await?;
         db.commit().await?;
         Ok(())
+    }
+
+    /// Number and hash of the newest recorded blocks, oldest first.
+    pub async fn newest_blocks(&self, limit: usize) -> Result<Vec<(u64, H256)>> {
+        let rows = sqlx::query(
+            "SELECT block_number, block_hash FROM block_tx_counts
+             ORDER BY block_number DESC LIMIT $1",
+        )
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .rev()
+            .map(|row| {
+                let hash: Vec<u8> = row.get("block_hash");
+                Ok((
+                    row.get::<i64, _>("block_number") as u64,
+                    H256::from_slice(&hash)?,
+                ))
+            })
+            .collect()
     }
 
     /// Forgets the unfinalized copies of blocks that can no longer be reorganized.
@@ -477,25 +507,11 @@ mod tests {
     use super::*;
 
     fn block(number: u64, hash: u8, tx_count: u32) -> Block {
+        let (block, _) = crate::test_data::block_with_transfer(number, 1);
         Block {
-            number,
             hash: H256([hash; 32]),
-            parent_hash: H256::ZERO,
-            state_root: H256::ZERO,
-            timestamp: 86_400,
-            miner: Address::ZERO,
-            gas_limit: 0,
-            gas_used: 0,
-            base_fee_per_gas: None,
-            blob_gas_used: None,
-            excess_blob_gas: None,
-            size: 0,
-            extra_data: vec![],
             tx_count,
-            withdrawals_count: 0,
-            total_fees_wei: 0,
-            burnt_fees_wei: 0,
-            tx_hashes: vec![],
+            ..block
         }
     }
 
@@ -525,5 +541,9 @@ mod tests {
         let forked = store.list_forked_blocks(10).await.unwrap();
         assert_eq!(forked.len(), 1);
         assert_eq!(forked[0].block_hash, H256([2; 32]));
+        assert_eq!(store.newest_blocks(1).await.unwrap(), [(2, H256([9; 32]))]);
+
+        store.rollback_from(0).await.unwrap();
+        assert!(store.list_daily_stats(14).await.unwrap().is_empty());
     }
 }

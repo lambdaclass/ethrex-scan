@@ -434,6 +434,17 @@ pub struct ForkedBlock {
     pub tx_count: u32,
 }
 
+/// State of the consensus node.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BeaconInfo {
+    pub client_version: String,
+    pub head_slot: u64,
+    pub head_epoch: u64,
+    pub finalized_epoch: u64,
+    pub justified_epoch: u64,
+    pub sync_distance: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChainStats {
     pub chain_id: u64,
@@ -446,7 +457,8 @@ pub struct ChainStats {
     pub index_error: Option<String>,
     pub indexed_blocks: u64,
     pub indexed_txs: u64,
-    pub indexed_token_transfers: u64,
+    /// `None` where the store cannot count them quickly.
+    pub indexed_token_transfers: Option<u64>,
     pub base_fee_wei: u128,
     pub priority_fee_wei: u128,
     pub blob_base_fee_wei: u128,
@@ -455,13 +467,8 @@ pub struct ChainStats {
     pub eth_price_usd: Option<f64>,
     pub eth_change_24h_pct: Option<f64>,
     pub ethrex_client_version: String,
-    pub ethlambda_client_version: String,
-    pub beacon_head_slot: u64,
-    pub beacon_head_epoch: u64,
-    pub beacon_finalized_epoch: u64,
-    pub beacon_justified_epoch: u64,
-    pub beacon_sync_distance: u64,
-    pub beacon_connected: bool,
+    /// `None` while no Beacon API answers.
+    pub beacon: Option<BeaconInfo>,
     pub daily_tx_history: Vec<DailyStat>,
 }
 
@@ -474,10 +481,10 @@ impl ChainStats {
             head_block: 0,
             safe_block: None,
             finalized_block: None,
-            index_error: None,
+            index_error: Some("waiting for the node".to_string()),
             indexed_blocks: 0,
             indexed_txs: 0,
-            indexed_token_transfers: 0,
+            indexed_token_transfers: Some(0),
             base_fee_wei: 0,
             priority_fee_wei: 0,
             blob_base_fee_wei: 0,
@@ -485,13 +492,7 @@ impl ChainStats {
             eth_price_usd: None,
             eth_change_24h_pct: None,
             ethrex_client_version: "ethrex".to_string(),
-            ethlambda_client_version: "ethlambda".to_string(),
-            beacon_head_slot: 0,
-            beacon_head_epoch: 0,
-            beacon_finalized_epoch: 0,
-            beacon_justified_epoch: 0,
-            beacon_sync_distance: 0,
-            beacon_connected: false,
+            beacon: None,
             daily_tx_history: Vec::new(),
         }
     }

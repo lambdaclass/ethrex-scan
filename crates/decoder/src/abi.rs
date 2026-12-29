@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tiny_keccak::{Hasher, Keccak};
 
-use crate::value::{AbiType, decode_values, read_dynamic_bytes, split_types};
+use crate::value::{AbiType, DecodeBudget, decode_values, read_dynamic_bytes, split_types};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AbiParam {
@@ -189,8 +189,17 @@ fn decode_calldata_with_params(
 
 /// Decodes the ABI-encoded `data` of `params`. A value that cannot be decoded says so.
 pub fn decode_abi_values(data: &[u8], params: &[AbiParam]) -> Vec<DecodedParam> {
+    decode_abi_values_within(data, params, &mut DecodeBudget::default())
+}
+
+/// Like [`decode_abi_values`], for many values that together may not take more than `budget`.
+pub fn decode_abi_values_within(
+    data: &[u8],
+    params: &[AbiParam],
+    budget: &mut DecodeBudget,
+) -> Vec<DecodedParam> {
     let types: Vec<_> = params.iter().map(|p| AbiType::parse(&p.ty)).collect();
-    decode_values(data, &types)
+    decode_values(data, &types, budget)
         .into_iter()
         .zip(params)
         .enumerate()
@@ -362,21 +371,22 @@ pub fn decode_revert_reason(data: &[u8]) -> Option<String> {
         return Some(format!("Error: {}", String::from_utf8_lossy(msg_bytes)));
     }
     // Panic(uint256) = 0x4e487b71
-    if sel == [0x4e, 0x48, 0x7b, 0x71] && data.len() >= 36 {
-        let code = data[35];
-        let desc = match code {
-            0x01 => "Assertion violated",
-            0x11 => "Arithmetic overflow or underflow",
-            0x12 => "Division or modulo by zero",
-            0x21 => "Invalid enum conversion",
-            0x22 => "Corrupted storage byte array",
-            0x31 => "Pop on empty array",
-            0x32 => "Array index out of bounds",
-            0x41 => "Out of memory",
-            0x51 => "Zero-initialized function pointer call",
+    if sel == [0x4e, 0x48, 0x7b, 0x71] && data.len() == 36 {
+        let desc = match (data[4..35].iter().all(|&b| b == 0), data[35]) {
+            (true, 0x01) => "Assertion violated",
+            (true, 0x11) => "Arithmetic overflow or underflow",
+            (true, 0x12) => "Division or modulo by zero",
+            (true, 0x21) => "Invalid enum conversion",
+            (true, 0x22) => "Corrupted storage byte array",
+            (true, 0x31) => "Pop on empty array",
+            (true, 0x32) => "Array index out of bounds",
+            (true, 0x41) => "Out of memory",
+            (true, 0x51) => "Zero-initialized function pointer call",
             _ => "Unknown panic code",
         };
-        return Some(format!("Panic(0x{code:02x}): {desc}"));
+        let hex = hex::encode(&data[4..]);
+        let code = hex.trim_start_matches('0');
+        return Some(format!("Panic(0x{code:0>2}): {desc}"));
     }
     Some(format!("CustomError(0x{})", hex::encode(sel)))
 }
@@ -442,6 +452,11 @@ mod tests {
         assert_eq!(
             decode_revert_reason(&panic_data).as_deref(),
             Some("Panic(0x11): Arithmetic overflow or underflow")
+        );
+        panic_data[34] = 1;
+        assert_eq!(
+            decode_revert_reason(&panic_data).as_deref(),
+            Some("Panic(0x111): Unknown panic code")
         );
     }
     #[test]

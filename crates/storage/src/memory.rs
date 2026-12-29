@@ -200,7 +200,7 @@ impl ExplorerStore for MemoryStore {
         guard.txs_by_block.insert(num, block_hashes);
         guard.stats.indexed_blocks = guard.blocks_by_num.len() as u64;
         guard.stats.indexed_txs = guard.txs_by_hash.len() as u64;
-        guard.stats.indexed_token_transfers = guard.token_transfers.len() as u64;
+        guard.stats.indexed_token_transfers = Some(guard.token_transfers.len() as u64);
         if num > guard.stats.head_block {
             guard.stats.head_block = num;
         }
@@ -256,7 +256,7 @@ impl ExplorerStore for MemoryStore {
 
         guard.stats.indexed_blocks = guard.blocks_by_num.len() as u64;
         guard.stats.indexed_txs = guard.txs_by_hash.len() as u64;
-        guard.stats.indexed_token_transfers = guard.token_transfers.len() as u64;
+        guard.stats.indexed_token_transfers = Some(guard.token_transfers.len() as u64);
         guard.stats.head_block = guard.blocks_by_num.keys().next_back().copied().unwrap_or(0);
         Ok(())
     }

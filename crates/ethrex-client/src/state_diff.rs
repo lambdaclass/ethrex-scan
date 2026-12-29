@@ -1,5 +1,5 @@
-use crate::{EthrexClient, RpcError, decode_hex_bytes};
-use ethrex_scan_primitives::{AccountDiff, Address, Change, H256, SlotChange, parse_hex_u64};
+use crate::{EthrexClient, RpcError, quantity_u64};
+use ethrex_scan_primitives::{AccountDiff, Address, Change, H256, Lifecycle, SlotChange};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,31 +33,39 @@ enum RawNonce {
 }
 
 impl RawAccount {
-    fn balance(&self) -> Option<H256> {
-        self.balance.as_deref().map(word)
+    fn balance(&self) -> Result<Option<H256>, RpcError> {
+        self.balance.as_deref().map(word).transpose()
     }
 
-    fn nonce(&self) -> Option<u64> {
-        self.nonce.as_ref().map(|n| match n {
-            RawNonce::Number(n) => *n,
-            RawNonce::Hex(s) => parse_hex_u64(s),
-        })
+    fn nonce(&self) -> Result<Option<u64>, RpcError> {
+        match &self.nonce {
+            None => Ok(None),
+            Some(RawNonce::Number(n)) => Ok(Some(*n)),
+            Some(RawNonce::Hex(s)) => quantity_u64(s).map(Some),
+        }
     }
 
-    fn code_size(&self) -> Option<usize> {
-        self.code.as_deref().map(|c| decode_hex_bytes(c).len())
+    fn code(&self) -> Result<Option<Vec<u8>>, RpcError> {
+        let Some(code) = self.code.as_deref() else {
+            return Ok(None);
+        };
+        hex::decode(code.trim_start_matches("0x"))
+            .map(Some)
+            .map_err(|_| RpcError::InvalidQuantity("contract code".to_string()))
     }
 }
 
 /// Left-pads a hex quantity to 32 bytes.
-fn word(hex: &str) -> H256 {
-    let digits = hex.trim_start_matches("0x");
-    format!("{digits:0>64}").parse().unwrap_or_default()
+fn word(hex: &str) -> Result<H256, RpcError> {
+    hex.strip_prefix("0x")
+        .filter(|digits| !digits.is_empty())
+        .and_then(|digits| format!("{digits:0>64}").parse().ok())
+        .ok_or_else(|| RpcError::InvalidQuantity(hex.to_string()))
 }
 
 /// Combines the two sides of a field. A field that `post` leaves out did not change, unless the
 /// whole account is gone.
-fn change<T: Copy + Default + PartialEq>(
+fn change<T: Default + PartialEq>(
     before: Option<T>,
     after: Option<T>,
     destroyed: bool,
@@ -71,42 +79,60 @@ fn change<T: Copy + Default + PartialEq>(
     (before != after).then_some(Change { before, after })
 }
 
-impl From<RawStateDiff> for Vec<AccountDiff> {
-    fn from(raw: RawStateDiff) -> Self {
+impl TryFrom<RawStateDiff> for Vec<AccountDiff> {
+    type Error = RpcError;
+
+    fn try_from(raw: RawStateDiff) -> Result<Self, RpcError> {
         let empty = RawAccount::default();
         let addresses: BTreeSet<Address> = raw.pre.keys().chain(raw.post.keys()).copied().collect();
-        addresses
-            .into_iter()
-            .map(|address| {
-                let pre = raw.pre.get(&address).unwrap_or(&empty);
-                let post = raw.post.get(&address);
-                let destroyed = post.is_none();
-                let post = post.unwrap_or(&empty);
-                let slots: BTreeSet<H256> = pre
-                    .storage
-                    .keys()
-                    .chain(post.storage.keys())
-                    .copied()
-                    .collect();
-                AccountDiff {
-                    address,
-                    balance: change(pre.balance(), post.balance(), destroyed),
-                    nonce: change(pre.nonce(), post.nonce(), destroyed),
-                    code_size: change(pre.code_size(), post.code_size(), destroyed),
-                    storage: slots
-                        .into_iter()
-                        .map(|slot| SlotChange {
-                            slot,
-                            value: Change {
-                                before: pre.storage.get(&slot).copied().unwrap_or_default(),
-                                after: post.storage.get(&slot).copied().unwrap_or_default(),
-                            },
-                        })
-                        .filter(|s| s.value.before != s.value.after)
-                        .collect(),
-                }
-            })
-            .collect()
+        let mut out = Vec::new();
+        for address in addresses {
+            let (pre, post) = (raw.pre.get(&address), raw.post.get(&address));
+            let lifecycle = match (pre, post) {
+                (None, _) => Some(Lifecycle::Created),
+                (_, None) => Some(Lifecycle::Destroyed),
+                _ => None,
+            };
+            let destroyed = post.is_none();
+            let (pre, post) = (pre.unwrap_or(&empty), post.unwrap_or(&empty));
+            let slots: BTreeSet<H256> = pre
+                .storage
+                .keys()
+                .chain(post.storage.keys())
+                .copied()
+                .collect();
+            let diff = AccountDiff {
+                address,
+                lifecycle,
+                balance: change(pre.balance()?, post.balance()?, destroyed),
+                nonce: change(pre.nonce()?, post.nonce()?, destroyed),
+                // The code itself is compared, because new code can have the same size.
+                code_size: change(pre.code()?, post.code()?, destroyed).map(|code| Change {
+                    before: code.before.len(),
+                    after: code.after.len(),
+                }),
+                storage: slots
+                    .into_iter()
+                    .map(|slot| SlotChange {
+                        slot,
+                        value: Change {
+                            before: pre.storage.get(&slot).copied().unwrap_or_default(),
+                            after: post.storage.get(&slot).copied().unwrap_or_default(),
+                        },
+                    })
+                    .filter(|s| s.value.before != s.value.after)
+                    .collect(),
+            };
+            if diff.lifecycle.is_some()
+                || diff.balance.is_some()
+                || diff.nonce.is_some()
+                || diff.code_size.is_some()
+                || !diff.storage.is_empty()
+            {
+                out.push(diff);
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -122,7 +148,7 @@ impl EthrexClient {
                 }]),
             )
             .await?;
-        Ok(raw.into())
+        raw.try_into()
     }
 }
 
@@ -147,7 +173,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let diff: Vec<AccountDiff> = raw.into();
+        let diff: Vec<AccountDiff> = raw.try_into().unwrap();
         let [changed, destroyed, created] = &diff[..] else {
             panic!("expected three accounts: {diff:?}");
         };
@@ -161,9 +187,12 @@ mod tests {
             })
         );
         assert_eq!(changed.storage.len(), 1);
-        assert_eq!(changed.storage[0].value.before, word("0x9"));
+        assert_eq!(changed.storage[0].value.before, word("0x9").unwrap());
         assert_eq!(changed.storage[0].value.after, H256::ZERO);
 
+        assert_eq!(destroyed.lifecycle, Some(Lifecycle::Destroyed));
+        assert_eq!(created.lifecycle, Some(Lifecycle::Created));
+        assert_eq!(changed.lifecycle, None);
         assert_eq!(destroyed.balance.unwrap().after, H256::ZERO);
         assert_eq!(
             destroyed.code_size,
@@ -181,5 +210,40 @@ mod tests {
                 after: 1
             })
         );
+    }
+
+    #[test]
+    fn code_of_the_same_size_counts_and_unchanged_accounts_do_not() {
+        let raw: RawStateDiff = serde_json::from_str(
+            r#"{
+              "pre": {
+                "0x0000000000000000000000000000000000000001": {"balance":"0x5","code":"0xef01"},
+                "0x0000000000000000000000000000000000000002": {"balance":"0x5"}
+              },
+              "post": {
+                "0x0000000000000000000000000000000000000001": {"code":"0xef02"},
+                "0x0000000000000000000000000000000000000002": {}
+              }
+            }"#,
+        )
+        .unwrap();
+        let diff: Vec<AccountDiff> = raw.try_into().unwrap();
+        assert_eq!(diff.len(), 1);
+        assert_eq!(
+            diff[0].code_size,
+            Some(Change {
+                before: 2,
+                after: 2
+            })
+        );
+    }
+
+    #[test]
+    fn a_malformed_balance_is_an_error() {
+        let raw: RawStateDiff = serde_json::from_str(
+            r#"{"pre":{"0x0000000000000000000000000000000000000001":{"balance":"0xzz"}},"post":{}}"#,
+        )
+        .unwrap();
+        assert!(Vec::<AccountDiff>::try_from(raw).is_err());
     }
 }

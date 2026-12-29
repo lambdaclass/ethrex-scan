@@ -36,13 +36,21 @@ pub struct SlotChange {
     pub value: Change<H256>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Lifecycle {
+    Created,
+    Destroyed,
+}
+
 /// What a transaction changed in one account. Unchanged fields are `None`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountDiff {
     pub address: Address,
+    pub lifecycle: Option<Lifecycle>,
     pub balance: Option<Change<H256>>,
     pub nonce: Option<Change<u64>>,
-    /// Size of the code in bytes.
+    /// Size of the code in bytes, if the code changed. New code can have the same size.
     pub code_size: Option<Change<usize>>,
     pub storage: Vec<SlotChange>,
 }
