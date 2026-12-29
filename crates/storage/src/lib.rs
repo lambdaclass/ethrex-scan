@@ -20,6 +20,21 @@ pub struct PageResult<T> {
 }
 
 impl<T> PageResult<T> {
+    /// Page `page`, counted from 1, of a complete list.
+    pub fn from_all(all: Vec<T>, page: usize, page_size: usize) -> Self {
+        let page = page.max(1);
+        Self {
+            total: all.len(),
+            items: all
+                .into_iter()
+                .skip((page - 1).saturating_mul(page_size))
+                .take(page_size)
+                .collect(),
+            page,
+            page_size,
+        }
+    }
+
     pub fn total_pages(&self) -> usize {
         if self.total == 0 {
             1
@@ -28,6 +43,9 @@ impl<T> PageResult<T> {
         }
     }
 }
+
+/// A change to some fields of [`ChainStats`].
+pub type StatsUpdate = Box<dyn FnOnce(&mut ChainStats) + Send>;
 
 #[async_trait]
 pub trait ExplorerStore: Send + Sync {
@@ -89,7 +107,9 @@ pub trait ExplorerStore: Send + Sync {
     async fn list_verified_contracts(&self, limit: usize) -> Result<Vec<ContractInfo>>;
 
     async fn get_stats(&self) -> Result<ChainStats>;
-    async fn update_stats(&self, stats: ChainStats) -> Result<()>;
+    /// Changes fields of the statistics in one step. The counters of indexed data belong to
+    /// the store.
+    async fn update_stats(&self, update: StatsUpdate) -> Result<()>;
 
     /// Promotes canonical unfinalized blocks `<= finalized_block` once consensus finality advances.
     async fn promote_finalized_up_to(&self, _finalized_block: u64) -> Result<u64> {

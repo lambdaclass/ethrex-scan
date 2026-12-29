@@ -662,12 +662,14 @@ name = "ethrex-scan-indexer"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "ethrex-scan-client",
  "ethrex-scan-decoder",
  "ethrex-scan-primitives",
  "ethrex-scan-storage",
  "futures",
  "hex",
+ "parking_lot",
  "reqwest",
  "serde",
  "serde_json",
@@ -701,6 +703,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
+ "tokio",
  "tracing",
 ]
 

@@ -1,11 +1,10 @@
 use anyhow::Result;
-use chrono::{DateTime, Utc};
 use ethrex_scan_primitives::{
     Address, AddressLabelRecord, Block, ContractInfo, ContractSourceFile, DailyStat, ForkedBlock,
-    H256, TokenInfo, TokenStandard, all_default_labels, register_labels,
+    H256, TokenInfo, TokenStandard, all_default_labels, format_utc_date, register_labels,
 };
 use sqlx::postgres::PgPoolOptions;
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgPool, Row};
 use std::time::Duration;
 
 const INIT_SQL: &str = include_str!("../../../migrations/postgres/001_init.sql");
@@ -15,6 +14,27 @@ const INIT_SQL: &str = include_str!("../../../migrations/postgres/001_init.sql")
 #[derive(Clone)]
 pub struct PostgresStore {
     pool: PgPool,
+}
+
+/// Removes the blocks that match `condition` from `block_tx_counts` and from their days.
+async fn subtract_from_daily(
+    db: &mut PgConnection,
+    condition: &'static str,
+    block_number: u64,
+) -> Result<()> {
+    sqlx::query(&format!(
+        "WITH gone AS (
+           DELETE FROM block_tx_counts WHERE {condition} RETURNING stat_date, tx_count
+         ), days AS (
+           SELECT stat_date, SUM(tx_count) AS tx_count FROM gone GROUP BY stat_date
+         )
+         UPDATE daily_tx_counts d SET tx_count = d.tx_count - days.tx_count
+         FROM days WHERE d.stat_date = days.stat_date"
+    ))
+    .bind(block_number as i64)
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 impl PostgresStore {
@@ -110,8 +130,33 @@ impl PostgresStore {
         Ok(rows.into_iter().map(row_to_label).collect())
     }
 
-    pub async fn record_unfinalized_block(&self, block: &Block) -> Result<()> {
-        let row = sqlx::query(
+    /// Records a canonical block and counts its transactions in the total of its day.
+    ///
+    /// `block_tx_counts` remembers what each block added, so a block that is recorded again, or
+    /// replaced by another one at its height, is never counted twice.
+    pub async fn record_block(&self, block: &Block) -> Result<()> {
+        let mut db = self.pool.begin().await?;
+        subtract_from_daily(&mut db, "block_number = $1", block.number).await?;
+        let date = format_utc_date(block.timestamp);
+        sqlx::query(
+            "INSERT INTO block_tx_counts (block_number, stat_date, tx_count) VALUES ($1, $2, $3)",
+        )
+        .bind(block.number as i64)
+        .bind(&date)
+        .bind(block.tx_count as i32)
+        .execute(&mut *db)
+        .await?;
+        sqlx::query(
+            "INSERT INTO daily_tx_counts (stat_date, tx_count) VALUES ($1, $2)
+             ON CONFLICT (stat_date) DO UPDATE SET
+               tx_count = daily_tx_counts.tx_count + EXCLUDED.tx_count",
+        )
+        .bind(&date)
+        .bind(block.tx_count as i64)
+        .execute(&mut *db)
+        .await?;
+
+        sqlx::query(
             "INSERT INTO unfinalized_blocks (block_number, block_hash, parent_hash, timestamp, tx_count, is_canonical)
              VALUES ($1, $2, $3, $4, $5, TRUE)
              ON CONFLICT (block_number) DO UPDATE SET
@@ -119,76 +164,56 @@ impl PostgresStore {
                parent_hash = EXCLUDED.parent_hash,
                timestamp = EXCLUDED.timestamp,
                tx_count = EXCLUDED.tx_count,
-               is_canonical = TRUE
-             RETURNING (xmax = 0) AS inserted",
+               is_canonical = TRUE",
         )
         .bind(block.number as i64)
         .bind(block.hash.0.as_slice())
         .bind(block.parent_hash.0.as_slice())
         .bind(block.timestamp as i64)
         .bind(block.tx_count as i32)
-        .fetch_one(&self.pool)
+        .execute(&mut *db)
         .await?;
-
-        let newly_inserted: bool = row.get("inserted");
-
-        // Keep only the latest ~128 canonical unfinalized blocks in Postgres
-        // (preserve non-canonical reorged blocks for /blocks_forked inspection)
-        let prune_below = block.number.saturating_sub(128) as i64;
-        if prune_below > 0 {
-            let _ = sqlx::query(
-                "DELETE FROM unfinalized_blocks WHERE block_number < $1 AND is_canonical = TRUE",
-            )
-            .bind(prune_below)
-            .execute(&self.pool)
-            .await;
-        }
-
-        // Accumulate real daily tx count for charts (only once per newly seen block)
-        if newly_inserted {
-            let date_str = DateTime::<Utc>::from_timestamp(block.timestamp as i64, 0)
-                .map(|dt| dt.format("%Y-%m-%d").to_string())
-                .unwrap_or_else(|| "unknown".to_string());
-            sqlx::query(
-                "INSERT INTO daily_stats (stat_date, tx_count, updated_at)
-                 VALUES ($1, $2, NOW())
-                 ON CONFLICT (stat_date) DO UPDATE SET
-                   tx_count = daily_stats.tx_count + EXCLUDED.tx_count,
-                   updated_at = NOW()",
-            )
-            .bind(date_str)
-            .bind(block.tx_count as i64)
-            .execute(&self.pool)
+        // Without finality from the node, keep the latest 128 blocks.
+        sqlx::query("DELETE FROM unfinalized_blocks WHERE block_number < $1")
+            .bind(block.number.saturating_sub(128) as i64)
+            .execute(&mut *db)
             .await?;
-        }
-
+        db.commit().await?;
         Ok(())
     }
 
-    /// Promotes canonical unfinalized blocks up to `finalized_block` once consensus finality advances.
+    /// Forgets the unfinalized copies of blocks that can no longer be reorganized.
     pub async fn promote_finalized_up_to(&self, finalized_block: u64) -> Result<u64> {
-        let res = sqlx::query(
-            "DELETE FROM unfinalized_blocks WHERE block_number <= $1 AND is_canonical = TRUE",
-        )
-        .bind(finalized_block as i64)
-        .execute(&self.pool)
-        .await?;
+        let res = sqlx::query("DELETE FROM unfinalized_blocks WHERE block_number <= $1")
+            .bind(finalized_block as i64)
+            .execute(&self.pool)
+            .await?;
         Ok(res.rows_affected())
     }
 
-    pub async fn rollback_unfinalized_from(&self, block_number: u64) -> Result<()> {
-        sqlx::query("UPDATE unfinalized_blocks SET is_canonical = FALSE WHERE block_number >= $1")
-            .bind(block_number as i64)
-            .execute(&self.pool)
-            .await?;
+    /// Takes back the blocks from `block_number` on, and remembers them as forked.
+    pub async fn rollback_from(&self, block_number: u64) -> Result<()> {
+        let mut db = self.pool.begin().await?;
+        subtract_from_daily(&mut db, "block_number >= $1", block_number).await?;
+        sqlx::query(
+            "WITH gone AS (
+               DELETE FROM unfinalized_blocks WHERE block_number >= $1
+               RETURNING block_hash, block_number, parent_hash, timestamp, tx_count
+             )
+             INSERT INTO forked_blocks (block_hash, block_number, parent_hash, timestamp, tx_count)
+             SELECT * FROM gone ON CONFLICT (block_hash) DO NOTHING",
+        )
+        .bind(block_number as i64)
+        .execute(&mut *db)
+        .await?;
+        db.commit().await?;
         Ok(())
     }
 
     pub async fn list_forked_blocks(&self, limit: usize) -> Result<Vec<ForkedBlock>> {
         let rows = sqlx::query(
             "SELECT block_number, block_hash, parent_hash, timestamp, tx_count
-             FROM unfinalized_blocks
-             WHERE is_canonical = FALSE
+             FROM forked_blocks
              ORDER BY block_number DESC
              LIMIT $1",
         )
@@ -223,7 +248,7 @@ impl PostgresStore {
 
     pub async fn list_daily_stats(&self, limit: i64) -> Result<Vec<DailyStat>> {
         let rows = sqlx::query(
-            "SELECT stat_date, tx_count FROM daily_stats ORDER BY stat_date DESC LIMIT $1",
+            "SELECT stat_date, tx_count FROM daily_tx_counts ORDER BY stat_date DESC LIMIT $1",
         )
         .bind(limit)
         .fetch_all(&self.pool)
@@ -444,5 +469,61 @@ fn row_to_token(r: sqlx::postgres::PgRow) -> TokenInfo {
         decimals: r.get::<i16, _>("decimals").clamp(0, 255) as u8,
         total_supply_hex: r.get("total_supply_hex"),
         transfers_count: r.get::<i64, _>("transfers_count").max(0) as u64,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block(number: u64, hash: u8, tx_count: u32) -> Block {
+        Block {
+            number,
+            hash: H256([hash; 32]),
+            parent_hash: H256::ZERO,
+            state_root: H256::ZERO,
+            timestamp: 86_400,
+            miner: Address::ZERO,
+            gas_limit: 0,
+            gas_used: 0,
+            base_fee_per_gas: None,
+            blob_gas_used: None,
+            excess_blob_gas: None,
+            size: 0,
+            extra_data: vec![],
+            tx_count,
+            withdrawals_count: 0,
+            total_fees_wei: 0,
+            burnt_fees_wei: 0,
+            tx_hashes: vec![],
+        }
+    }
+
+    /// Needs an empty database: `TEST_DATABASE_URL=... cargo test -- --ignored`.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL"]
+    async fn a_block_counts_once_across_restarts_and_reorgs() {
+        let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL");
+        let store = PostgresStore::connect(&url).await.unwrap();
+        let total = async || store.list_daily_stats(14).await.unwrap()[0].tx_count;
+
+        store.record_block(&block(1, 1, 3)).await.unwrap();
+        store.record_block(&block(2, 2, 5)).await.unwrap();
+        assert_eq!(total().await, 8);
+
+        // A restart indexes finalized blocks again.
+        store.promote_finalized_up_to(2).await.unwrap();
+        store.record_block(&block(1, 1, 3)).await.unwrap();
+        store.record_block(&block(2, 2, 5)).await.unwrap();
+        assert_eq!(total().await, 8);
+
+        // A reorg replaces block 2, and the old one stays visible as forked.
+        store.rollback_from(2).await.unwrap();
+        assert_eq!(total().await, 3);
+        store.record_block(&block(2, 9, 1)).await.unwrap();
+        assert_eq!(total().await, 4);
+        let forked = store.list_forked_blocks(10).await.unwrap();
+        assert_eq!(forked.len(), 1);
+        assert_eq!(forked[0].block_hash, H256([2; 32]));
     }
 }

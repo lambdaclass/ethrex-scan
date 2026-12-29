@@ -1,7 +1,7 @@
 use crate::clickhouse::ClickHouseStore;
 use crate::memory::MemoryStore;
 use crate::postgres::PostgresStore;
-use crate::{ExplorerStore, PageResult};
+use crate::{ExplorerStore, PageResult, StatsUpdate};
 use anyhow::Result;
 use async_trait::async_trait;
 use ethrex_scan_primitives::{
@@ -22,14 +22,9 @@ pub struct HybridStore {
 }
 
 impl HybridStore {
-    pub fn new(
-        chain_id: u64,
-        network_name: String,
-        postgres: Option<PostgresStore>,
-        clickhouse: Option<ClickHouseStore>,
-    ) -> Self {
+    pub fn new(postgres: Option<PostgresStore>, clickhouse: Option<ClickHouseStore>) -> Self {
         Self {
-            hot: MemoryStore::new(chain_id, network_name),
+            hot: MemoryStore::new(),
             postgres,
             clickhouse,
         }
@@ -62,27 +57,23 @@ impl ExplorerStore for HybridStore {
     }
 
     async fn insert_block_with_txs(&self, block: Block, txs: Vec<Transaction>) -> Result<()> {
-        if let Some(pg) = &self.postgres
-            && let Err(e) = pg.record_unfinalized_block(&block).await
-        {
-            warn!("Postgres unfinalized block write warning: {e}");
+        // A block counts as indexed once every store has it. Writing it again is harmless, so
+        // the caller can retry after an error.
+        if let Some(ch) = &self.clickhouse {
+            ch.write_block_ledger(&block, &txs).await?;
         }
-        if let Some(ch) = &self.clickhouse
-            && let Err(e) = ch.write_block_ledger(&block, &txs).await
-        {
-            warn!("ClickHouse ledger write warning: {e}");
+        if let Some(pg) = &self.postgres {
+            pg.record_block(&block).await?;
         }
         self.hot.insert_block_with_txs(block, txs).await
     }
 
     async fn rollback_from_block(&self, block_number: u64) -> Result<()> {
-        if let Some(pg) = &self.postgres
-            && let Err(e) = pg.rollback_unfinalized_from(block_number).await
-        {
-            warn!("Postgres rollback warning: {e}");
+        if let Some(pg) = &self.postgres {
+            pg.rollback_from(block_number).await?;
         }
         if let Some(ch) = &self.clickhouse {
-            let _ = ch.rollback_ledger_from(block_number).await;
+            ch.rollback_ledger_from(block_number).await?;
         }
         self.hot.rollback_from_block(block_number).await
     }
@@ -326,7 +317,7 @@ impl ExplorerStore for HybridStore {
         let mut stats = self.hot.get_stats().await?;
         if let Some(ch) = &self.clickhouse
             && let Ok(daily) = ch.list_daily_stats(14).await
-            && daily.len() >= 2
+            && !daily.is_empty()
         {
             stats.daily_tx_history = daily;
             return Ok(stats);
@@ -340,8 +331,8 @@ impl ExplorerStore for HybridStore {
         Ok(stats)
     }
 
-    async fn update_stats(&self, stats: ChainStats) -> Result<()> {
-        self.hot.update_stats(stats).await
+    async fn update_stats(&self, update: StatsUpdate) -> Result<()> {
+        self.hot.update_stats(update).await
     }
 
     async fn promote_finalized_up_to(&self, finalized_block: u64) -> Result<u64> {

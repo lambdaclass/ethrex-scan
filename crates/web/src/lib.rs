@@ -17,14 +17,14 @@ use ethrex_scan_decoder::{
     lookup_event_signature, lookup_function_signature,
 };
 use ethrex_scan_indexer::{
-    enrich_token_metadata, enrich_tx_signatures, fetch_block_by_hash_on_demand,
-    fetch_block_on_demand, fetch_erc20_balance, fetch_tx_on_demand, flatten_call_trace,
+    TxLookup, enrich_token_metadata, enrich_tx_signatures, fetch_block_from_node,
+    fetch_erc20_balance, find_block, find_block_by_hash, find_tx, flatten_call_trace,
 };
 use ethrex_scan_primitives::{
     Address, ChainStats, ContractInfo, H256, format_eth, format_utc, parse_eip7702_delegation,
     parse_hex_u64, parse_hex_u128,
 };
-use ethrex_scan_storage::ExplorerStore;
+use ethrex_scan_storage::{ExplorerStore, PageResult};
 use ethrex_scan_verifier::{
     EnsResolver, SourcifyClient, compute_normalized_code_hash, detect_proxy, merge_abi_jsons,
 };
@@ -243,9 +243,9 @@ async fn block_detail(
 ) -> Response {
     let stats = state.store.get_stats().await.unwrap();
     let block = if let Ok(num) = id.parse::<u64>() {
-        fetch_block_on_demand(&state.client, state.store.as_ref(), num).await
+        find_block(&state.client, state.store.as_ref(), num).await
     } else if let Ok(hash) = id.parse::<H256>() {
-        fetch_block_by_hash_on_demand(&state.client, state.store.as_ref(), hash).await
+        find_block_by_hash(&state.client, state.store.as_ref(), hash).await
     } else {
         Ok(None)
     };
@@ -270,15 +270,27 @@ async fn block_detail(
     pages::block_detail_page(&stats, &b, tab, consensus.as_ref()).into_response()
 }
 
-async fn txs_list(State(state): State<WebState>, Query(q): Query<PageParams>) -> HtmlPage {
+async fn txs_list(State(state): State<WebState>, Query(q): Query<PageParams>) -> Response {
     let stats = state.store.get_stats().await.unwrap();
     let addr = q.a.as_deref().and_then(|s| s.parse::<Address>().ok());
-    let page = state
+    let mut page = state
         .store
         .list_txs(q.block, addr, q.p.unwrap_or(1), 25)
         .await
         .unwrap();
-    pages::txs_page(&stats, &page, q.block)
+    // The block may not be indexed.
+    if let Some(number) = q.block
+        && page.total == 0
+    {
+        match fetch_block_from_node(&state.client, number).await {
+            Ok(found) => {
+                let txs = found.map(|(_, txs)| txs).unwrap_or_default();
+                page = PageResult::from_all(txs, q.p.unwrap_or(1), 25);
+            }
+            Err(err) => return unavailable(&stats, &format!("Block {number}"), &err),
+        }
+    }
+    pages::txs_page(&stats, &page, q.block).into_response()
 }
 
 async fn internal_txs_list(State(state): State<WebState>, Query(q): Query<PageParams>) -> HtmlPage {
@@ -304,9 +316,17 @@ async fn tx_detail(
         )
             .into_response();
     };
-    let mut tx = match fetch_tx_on_demand(&state.client, state.store.as_ref(), hash).await {
-        Ok(Some(tx)) => tx,
-        Ok(None) => {
+    let mut tx = match find_tx(&state.client, state.store.as_ref(), hash).await {
+        Ok(TxLookup::Mined(tx)) => *tx,
+        Ok(TxLookup::Pending) => {
+            return pages::notice_page(
+                &stats,
+                "Pending Transaction",
+                "The node has this transaction in its mempool. No block includes it yet.",
+            )
+            .into_response();
+        }
+        Ok(TxLookup::Unknown) => {
             return (
                 StatusCode::NOT_FOUND,
                 pages::not_found_page(&stats, &hash_str),
@@ -373,9 +393,7 @@ async fn tx_detail(
         (None, None)
     };
 
-    let block_meta = state
-        .store
-        .get_block_by_number(tx.block_number)
+    let block_meta = find_block(&state.client, state.store.as_ref(), tx.block_number)
         .await
         .ok()
         .flatten();
@@ -418,8 +436,12 @@ async fn address_detail(
         state.ens.reverse_resolve(&state.client, addr),
     );
     let balance = balance_res.ok();
-    let nonce = nonce_res.unwrap_or(0);
-    let code = code_res.unwrap_or_default();
+    let nonce = nonce_res.ok();
+    // Without the code it is not known whether this is a contract.
+    let code = match code_res {
+        Ok(code) => code,
+        Err(err) => return unavailable(&stats, "This address", &err.into()),
+    };
     let eip7702_delegate = parse_eip7702_delegation(&code);
     let is_contract = !code.is_empty() && eip7702_delegate.is_none();
 
@@ -498,7 +520,7 @@ async fn export_address_csv(
             format_eth(t.value_wei),
             format_eth(t.fee_wei()),
             t.method_name,
-            if t.status { "Success" } else { "Fail" }
+            t.status_label()
         ));
     }
     (
@@ -602,10 +624,10 @@ async fn simulate_view(State(state): State<WebState>, Query(q): Query<SimQuery>)
     let prefill = if let Some(h_str) = q.tx
         && let Ok(h) = h_str.parse::<H256>()
     {
-        fetch_tx_on_demand(&state.client, state.store.as_ref(), h)
-            .await
-            .ok()
-            .flatten()
+        match find_tx(&state.client, state.store.as_ref(), h).await {
+            Ok(TxLookup::Mined(tx)) => Some(*tx),
+            _ => None,
+        }
     } else {
         None
     };
@@ -793,10 +815,10 @@ async fn advanced_filter_view(
                 return false;
             }
             if let Some(st) = q.status.as_deref() {
-                if st.eq_ignore_ascii_case("success") && !tx.status {
+                if st.eq_ignore_ascii_case("success") && tx.status != Some(true) {
                     return false;
                 }
-                if st.eq_ignore_ascii_case("failed") && tx.status {
+                if st.eq_ignore_ascii_case("failed") && !tx.failed() {
                     return false;
                 }
             }
@@ -842,7 +864,7 @@ async fn advanced_filter_view(
                 tx.to.map(|a| a.to_checksum()).unwrap_or_default(),
                 format_eth(tx.value_wei),
                 format_eth(tx.fee_wei()),
-                if tx.status { "Success" } else { "Failed" }
+                tx.status_label()
             ));
         }
         return (
@@ -904,7 +926,7 @@ async fn search_redirect(
         return Redirect::to(&format!("/address/{}", addr.to_checksum())).into_response();
     }
     if let Ok(hash) = q.parse::<H256>() {
-        if fetch_block_by_hash_on_demand(&state.client, state.store.as_ref(), hash)
+        if find_block_by_hash(&state.client, state.store.as_ref(), hash)
             .await
             .ok()
             .flatten()

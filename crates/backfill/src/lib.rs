@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use ethrex_scan_client::EthrexClient;
-use ethrex_scan_indexer::{fetch_receipts, flatten_call_trace, normalize_block};
+use ethrex_scan_indexer::{fetch_block_from_node, flatten_call_trace};
 use ethrex_scan_primitives::{Address, AddressLabelRecord, ContractInfo, ContractSourceFile};
 use ethrex_scan_storage::ExplorerStore;
 use ethrex_scan_verifier::{SourcifyClient, compute_normalized_code_hash, detect_proxy};
@@ -145,21 +145,20 @@ async fn fetch_and_store_single_block(
     number: u64,
     trace_internal: bool,
 ) -> Result<(u64, u64)> {
-    let Some(rpc_block) = client.get_block_by_number(number).await? else {
-        anyhow::bail!("block #{number} not found");
-    };
-    let receipts = fetch_receipts(client, &rpc_block).await?;
-    let (block, txs) = normalize_block(rpc_block, receipts);
+    let (block, txs) = fetch_block_from_node(client, number)
+        .await?
+        .with_context(|| format!("block #{number} not found"))?;
     let tx_count = txs.len() as u64;
 
     let mut internal_count = 0u64;
     if trace_internal {
         let mut all_internal = Vec::new();
         for tx in &txs {
-            if tx.to.is_some()
-                && !tx.input.is_empty()
-                && let Ok(trace) = client.debug_trace_transaction(tx.hash).await
-            {
+            if tx.to.is_some() && !tx.input.is_empty() {
+                let trace = client
+                    .debug_trace_transaction(tx.hash)
+                    .await
+                    .with_context(|| format!("tracing {}", tx.hash))?;
                 let flat = flatten_call_trace(&trace, tx.block_number, tx.hash, tx.timestamp);
                 all_internal.extend(flat);
             }

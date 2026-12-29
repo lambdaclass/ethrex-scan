@@ -1,6 +1,7 @@
 use crate::types::{Address, AddressLabelRecord, TokenInfo, TokenStandard};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -13,6 +14,19 @@ pub struct AddressLabel {
 static LABELS: OnceLock<HashMap<Address, AddressLabel>> = OnceLock::new();
 static DYNAMIC_LABELS: OnceLock<RwLock<HashMap<Address, AddressLabelRecord>>> = OnceLock::new();
 static KNOWN_TOKENS: OnceLock<HashMap<Address, TokenInfo>> = OnceLock::new();
+
+/// The chain being explored, 0 until the node has said which one it is.
+static CHAIN_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Sets the chain being explored. The built-in labels and tokens only apply to Mainnet, because
+/// the same address can be anything on another chain.
+pub fn set_chain_id(chain_id: u64) {
+    CHAIN_ID.store(chain_id, Ordering::Relaxed);
+}
+
+fn is_mainnet() -> bool {
+    CHAIN_ID.load(Ordering::Relaxed) == 1
+}
 
 fn dynamic_labels() -> &'static RwLock<HashMap<Address, AddressLabelRecord>> {
     DYNAMIC_LABELS.get_or_init(|| RwLock::new(HashMap::new()))
@@ -31,16 +45,20 @@ pub fn register_labels(records: impl IntoIterator<Item = AddressLabelRecord>) {
 pub fn lookup_label_record(addr: &Address) -> Option<AddressLabelRecord> {
     if let Ok(guard) = dynamic_labels().read()
         && let Some(rec) = guard.get(addr)
+        // PostgreSQL also stores the built-in labels.
+        && (rec.source != "builtin" || is_mainnet())
     {
         return Some(rec.clone());
     }
-    lookup_label(addr).map(|l| AddressLabelRecord {
-        address: *addr,
-        name_tag: l.name.to_string(),
-        category: l.category.to_string(),
-        is_warning: l.is_warning,
-        source: "builtin".to_string(),
-    })
+    lookup_label(addr)
+        .filter(|_| is_mainnet())
+        .map(|l| AddressLabelRecord {
+            address: *addr,
+            name_tag: l.name.to_string(),
+            category: l.category.to_string(),
+            is_warning: l.is_warning,
+            source: "builtin".to_string(),
+        })
 }
 
 pub fn lookup_label(addr: &Address) -> Option<&'static AddressLabel> {
@@ -396,6 +414,9 @@ pub fn all_default_labels() -> Vec<(Address, &'static AddressLabel)> {
 }
 
 pub fn lookup_known_token(addr: &Address) -> Option<&'static TokenInfo> {
+    if !is_mainnet() {
+        return None;
+    }
     KNOWN_TOKENS
         .get_or_init(|| {
             let entries: &[(&str, &str, &str, u8)] = &[

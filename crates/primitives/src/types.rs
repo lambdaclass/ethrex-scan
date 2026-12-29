@@ -266,7 +266,8 @@ pub struct Transaction {
     pub method_selector: Option<[u8; 4]>,
     pub method_name: String,
     pub action_summary: Option<String>,
-    pub status: bool,
+    /// `None` for blocks before Byzantium, whose receipts do not say whether a transaction failed.
+    pub status: Option<bool>,
     pub blob_versioned_hashes: Vec<H256>,
     #[serde(default)]
     pub authorization_list: Vec<AuthorizationItem>,
@@ -275,6 +276,18 @@ pub struct Transaction {
 }
 
 impl Transaction {
+    pub fn failed(&self) -> bool {
+        self.status == Some(false)
+    }
+
+    pub fn status_label(&self) -> &'static str {
+        match self.status {
+            Some(true) => "Success",
+            Some(false) => "Fail",
+            None => "Unknown",
+        }
+    }
+
     pub fn fee_wei(&self) -> u128 {
         (self.gas_used as u128).saturating_mul(self.effective_gas_price)
     }
@@ -426,8 +439,11 @@ pub struct ChainStats {
     pub chain_id: u64,
     pub network_name: String,
     pub head_block: u64,
-    pub safe_block: u64,
-    pub finalized_block: u64,
+    /// `None` while the node reports no such block.
+    pub safe_block: Option<u64>,
+    pub finalized_block: Option<u64>,
+    /// Why the indexer cannot go on, `None` while it can.
+    pub index_error: Option<String>,
     pub indexed_blocks: u64,
     pub indexed_txs: u64,
     pub indexed_token_transfers: u64,
@@ -447,6 +463,38 @@ pub struct ChainStats {
     pub beacon_sync_distance: u64,
     pub beacon_connected: bool,
     pub daily_tx_history: Vec<DailyStat>,
+}
+
+impl ChainStats {
+    /// Statistics of a node that has not answered yet.
+    pub fn unknown() -> Self {
+        Self {
+            chain_id: 0,
+            network_name: "Unknown network".to_string(),
+            head_block: 0,
+            safe_block: None,
+            finalized_block: None,
+            index_error: None,
+            indexed_blocks: 0,
+            indexed_txs: 0,
+            indexed_token_transfers: 0,
+            base_fee_wei: 0,
+            priority_fee_wei: 0,
+            blob_base_fee_wei: 0,
+            tps: 0.0,
+            eth_price_usd: None,
+            eth_change_24h_pct: None,
+            ethrex_client_version: "ethrex".to_string(),
+            ethlambda_client_version: "ethlambda".to_string(),
+            beacon_head_slot: 0,
+            beacon_head_epoch: 0,
+            beacon_finalized_epoch: 0,
+            beacon_justified_epoch: 0,
+            beacon_sync_distance: 0,
+            beacon_connected: false,
+            daily_tx_history: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

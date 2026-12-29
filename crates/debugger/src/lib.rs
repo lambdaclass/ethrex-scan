@@ -48,7 +48,7 @@ pub fn compute_balance_changes(
     let total_sender_out = tx.value_wei.saturating_add(fee_wei);
     *eth_net.entry(tx.from).or_insert(0) -= total_sender_out as i128;
 
-    if tx.status
+    if !tx.failed()
         && tx.value_wei > 0
         && let Some(to) = tx.to
     {
@@ -298,6 +298,7 @@ mod tests {
 
     #[test]
     fn computes_net_balance_changes_for_swap_tx() {
+        ethrex_scan_primitives::set_chain_id(1);
         let sender: Address = "0x1111111111111111111111111111111111111111"
             .parse()
             .unwrap();
@@ -329,7 +330,7 @@ mod tests {
             method_selector: None,
             method_name: "Swap".to_string(),
             action_summary: None,
-            status: true,
+            status: Some(true),
             blob_versioned_hashes: Vec::new(),
             authorization_list: Vec::new(),
             logs: Vec::new(),

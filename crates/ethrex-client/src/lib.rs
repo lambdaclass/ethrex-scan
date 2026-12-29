@@ -32,6 +32,10 @@ pub enum RpcError {
     },
     #[error("missing result field in RPC response")]
     MissingResult,
+    #[error("the node answered a different request")]
+    WrongId,
+    #[error("the node returned an invalid quantity: {0}")]
+    InvalidQuantity(String),
 }
 
 #[derive(Debug, Clone)]
@@ -58,29 +62,70 @@ struct JsonRpcRequest<'a> {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(bound = "T: DeserializeOwned")]
 struct JsonRpcResponse<T> {
     #[serde(default)]
     id: Option<u64>,
-    #[serde(default = "none")]
-    result: Option<T>,
+    /// `None` when the field is missing, `Some(None)` when it is `null`.
+    #[serde(default, deserialize_with = "present")]
+    result: Option<Option<T>>,
     error: Option<JsonRpcErrorObj>,
 }
 
-fn none<T>() -> Option<T> {
-    None
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
 }
 
 impl<T> JsonRpcResponse<T> {
-    fn into_result(self) -> Result<Option<T>, RpcError> {
-        match self.error {
-            Some(err) => Err(RpcError::Rpc {
+    /// The result of the request with this `id`, `None` for `null`.
+    fn into_result(self, id: u64) -> Result<Option<T>, RpcError> {
+        // A node that could not read the request answers with an error and a null ID.
+        if let Some(err) = self.error {
+            return Err(RpcError::Rpc {
                 code: err.code,
                 message: err.message,
                 data: err.data,
-            }),
-            None => Ok(self.result),
+            });
+        }
+        if self.id != Some(id) {
+            return Err(RpcError::WrongId);
+        }
+        self.result.ok_or(RpcError::MissingResult)
+    }
+}
+
+/// Puts the answers of a batch in the order of its requests, whose IDs are `0..count`.
+fn order_batch<T>(
+    answers: Vec<JsonRpcResponse<T>>,
+    count: usize,
+) -> Result<Vec<Option<T>>, RpcError> {
+    let mut ordered: Vec<Option<JsonRpcResponse<T>>> = (0..count).map(|_| None).collect();
+    for answer in answers {
+        let slot = answer
+            .id
+            .and_then(|id| ordered.get_mut(usize::try_from(id).ok()?))
+            .ok_or(RpcError::WrongId)?;
+        if slot.replace(answer).is_some() {
+            return Err(RpcError::WrongId);
         }
     }
+    ordered
+        .into_iter()
+        .enumerate()
+        .map(|(id, answer)| answer.ok_or(RpcError::WrongId)?.into_result(id as u64))
+        .collect()
+}
+
+/// Whether the node still has its end of an unused connection open.
+fn is_open(stream: &BufReader<UnixStream>) -> bool {
+    // Nothing is expected on an unused connection. Data or an end of file both disqualify it.
+    stream.buffer().is_empty()
+        && matches!(
+            stream.get_ref().try_read(&mut [0u8; 1]),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock
+        )
 }
 
 async fn ipc_round_trip(
@@ -235,6 +280,8 @@ impl EthrexClient {
             .pool_max_idle_per_host(32)
             .tcp_nodelay(true)
             .timeout(REQUEST_TIMEOUT)
+            // Requests only go to the configured address.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("failed to build reqwest client");
         Self {
@@ -282,17 +329,18 @@ impl EthrexClient {
         }
     }
 
+    /// Never sends a request twice: after a failure it is not known whether the node has acted on
+    /// it, and it may be a transaction.
     async fn exchange_ipc(&self, path: &Path, mut payload: Vec<u8>) -> Result<Vec<u8>, RpcError> {
         payload.push(b'\n');
-        // The node may have closed an idle connection, so only a new one can fail the request.
-        let idle = self.idle_ipc.lock().pop();
-        if let Some(mut stream) = idle
-            && let Ok(line) = ipc_round_trip(&mut stream, &payload).await
-        {
-            self.idle_ipc.lock().push(stream);
-            return Ok(line);
-        }
-        let mut stream = BufReader::new(UnixStream::connect(path).await?);
+        let idle = {
+            let mut pool = self.idle_ipc.lock();
+            std::iter::from_fn(|| pool.pop()).find(is_open)
+        };
+        let mut stream = match idle {
+            Some(stream) => stream,
+            None => BufReader::new(UnixStream::connect(path).await?),
+        };
         let line = ipc_round_trip(&mut stream, &payload).await?;
         self.idle_ipc.lock().push(stream);
         Ok(line)
@@ -304,14 +352,15 @@ impl EthrexClient {
         method: &str,
         params: Value,
     ) -> Result<Option<T>, RpcError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req = JsonRpcRequest {
             jsonrpc: "2.0",
-            id: self.next_id.fetch_add(1, Ordering::Relaxed),
+            id,
             method,
             params,
         };
         let raw = self.exchange(serde_json::to_vec(&req)?).await?;
-        serde_json::from_slice::<JsonRpcResponse<T>>(&raw)?.into_result()
+        serde_json::from_slice::<JsonRpcResponse<T>>(&raw)?.into_result(id)
     }
 
     /// Calls a method that always has a result.
@@ -345,16 +394,14 @@ impl EthrexClient {
             })
             .collect();
         let raw = self.exchange(serde_json::to_vec(&reqs)?).await?;
-        let mut answers: Vec<JsonRpcResponse<T>> = serde_json::from_slice(&raw)?;
-        if answers.len() != reqs.len() {
-            return Err(RpcError::MissingResult);
-        }
-        answers.sort_by_key(|a| a.id);
-        answers.into_iter().map(|a| a.into_result()).collect()
+        order_batch(serde_json::from_slice(&raw)?, reqs.len())
     }
 
     pub async fn call_raw(&self, method: &str, params: Value) -> Result<Value, RpcError> {
-        self.call(method, params).await
+        Ok(self
+            .call_nullable(method, params)
+            .await?
+            .unwrap_or(Value::Null))
     }
 
     pub async fn client_version(&self) -> Result<String, RpcError> {
@@ -384,6 +431,28 @@ impl EthrexClient {
     pub async fn blob_base_fee(&self) -> Result<u128, RpcError> {
         let hex: String = self.call("eth_blobBaseFee", json!([])).await?;
         Ok(parse_hex_u128(&hex))
+    }
+
+    /// The oldest block whose receipts the node still has, `None` if it does not say.
+    pub async fn oldest_receipts(&self) -> Option<u64> {
+        let capabilities = self.call_raw("eth_capabilities", json!([])).await.ok()?;
+        let oldest = capabilities.pointer("/receipts/oldestBlock")?.as_str()?;
+        Some(parse_hex_u64(oldest))
+    }
+
+    /// The hash of the canonical block at `number`.
+    pub async fn block_hash(&self, number: u64) -> Result<Option<H256>, RpcError> {
+        #[derive(Deserialize)]
+        struct Header {
+            hash: H256,
+        }
+        let header: Option<Header> = self
+            .call_nullable(
+                "eth_getBlockByNumber",
+                json!([format!("0x{number:x}"), false]),
+            )
+            .await?;
+        Ok(header.map(|h| h.hash))
     }
 
     pub async fn get_block_by_number(&self, number: u64) -> Result<Option<RpcBlock>, RpcError> {
@@ -443,7 +512,9 @@ impl EthrexClient {
         let hex: String = self
             .call("eth_getBalance", json!([address.to_hex_lower(), "latest"]))
             .await?;
-        Ok(parse_hex_u128(&hex))
+        // Development networks can have balances that do not fit.
+        u128::from_str_radix(hex.trim_start_matches("0x"), 16)
+            .map_err(|_| RpcError::InvalidQuantity(hex))
     }
 
     pub async fn get_code(&self, address: Address) -> Result<Vec<u8>, RpcError> {
@@ -590,60 +661,109 @@ impl EthrexClient {
 mod tests {
     use super::*;
 
-    fn parse<T: DeserializeOwned>(s: &str) -> Result<Option<T>, RpcError> {
-        serde_json::from_str::<JsonRpcResponse<T>>(s)
+    fn parse(s: &str) -> Result<Option<String>, RpcError> {
+        serde_json::from_str::<JsonRpcResponse<String>>(s)
             .unwrap()
-            .into_result()
+            .into_result(1)
+    }
+
+    fn parse_batch(s: &str, count: usize) -> Result<Vec<Option<String>>, RpcError> {
+        order_batch(serde_json::from_str(s).unwrap(), count)
     }
 
     #[test]
-    fn null_is_not_found_and_an_error_stays_an_error() {
-        assert!(
-            parse::<String>(r#"{"jsonrpc":"2.0","id":1,"result":null}"#)
-                .unwrap()
-                .is_none()
-        );
-        let err = parse::<String>(
-            r#"{"jsonrpc":"2.0","id":1,"error":{"code":3,"message":"execution reverted","data":"0x08c379a0"}}"#,
-        )
-        .unwrap_err();
+    fn null_missing_and_error_are_told_apart() {
+        assert!(matches!(parse(r#"{"id":1,"result":null}"#), Ok(None)));
+        assert!(matches!(parse(r#"{"id":1}"#), Err(RpcError::MissingResult)));
         assert!(matches!(
-            err,
-            RpcError::Rpc {
+            parse(
+                r#"{"id":1,"error":{"code":3,"message":"execution reverted","data":"0x08c379a0"}}"#
+            ),
+            Err(RpcError::Rpc {
                 code: 3,
                 data: Some(_),
                 ..
-            }
+            })
         ));
     }
 
-    #[tokio::test]
-    async fn ipc_keeps_its_connection_and_batches_come_back_in_order() {
-        let dir = std::env::temp_dir().join(format!("ethrex-scan-ipc-{}", std::process::id()));
-        let _ = std::fs::remove_file(&dir);
-        let listener = tokio::net::UnixListener::bind(&dir).unwrap();
-        // One accepted connection has to serve every request.
+    #[test]
+    fn answers_to_other_requests_are_refused() {
+        assert!(matches!(
+            parse(r#"{"id":2,"result":"a"}"#),
+            Err(RpcError::WrongId)
+        ));
+        let swapped = r#"[{"id":1,"result":null},{"id":0,"result":"a"}]"#;
+        assert_eq!(
+            parse_batch(swapped, 2).unwrap(),
+            vec![Some("a".to_string()), None]
+        );
+        for bad in [
+            r#"[{"id":0,"result":"a"},{"id":0,"result":"b"}]"#,
+            r#"[{"id":0,"result":"a"}]"#,
+            r#"[{"id":0,"result":"a"},{"id":7,"result":"b"}]"#,
+        ] {
+            assert!(matches!(parse_batch(bad, 2), Err(RpcError::WrongId)));
+        }
+    }
+
+    /// Serves one answer per connection entry, then closes that connection.
+    async fn ipc_server(
+        name: &str,
+        connections: Vec<Vec<&'static str>>,
+    ) -> (PathBuf, tokio::task::JoinHandle<Vec<String>>) {
+        let path = std::env::temp_dir().join(format!("scan-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut stream = BufReader::new(stream);
-            for answer in [
-                r#"{"jsonrpc":"2.0","id":1,"result":"0x10"}"#,
-                r#"[{"jsonrpc":"2.0","id":1,"result":null},{"jsonrpc":"2.0","id":0,"result":"a"}]"#,
-            ] {
-                let mut line = String::new();
-                stream.read_line(&mut line).await.unwrap();
-                let answer = format!("{answer}\n");
-                stream.get_mut().write_all(answer.as_bytes()).await.unwrap();
+            let mut requests = Vec::new();
+            for answers in connections {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                for answer in answers {
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    requests.push(line);
+                    if !answer.is_empty() {
+                        let answer = format!("{answer}\n");
+                        stream.get_mut().write_all(answer.as_bytes()).await.unwrap();
+                    }
+                }
             }
+            requests
         });
-        let client = EthrexClient::from_url_or_ipc(dir.to_str().unwrap());
+        (path, server)
+    }
+
+    #[tokio::test]
+    async fn ipc_reuses_a_connection_and_replaces_a_closed_one() {
+        let (path, server) = ipc_server(
+            "reuse",
+            vec![
+                vec![r#"{"id":1,"result":"0x10"}"#, r#"{"id":2,"result":"0x11"}"#],
+                vec![r#"{"id":3,"result":"0x12"}"#],
+            ],
+        )
+        .await;
+        let client = EthrexClient::from_url_or_ipc(path.to_str().unwrap());
         assert_eq!(client.block_number().await.unwrap(), 16);
-        let out: Vec<Option<String>> = client
-            .batch(vec![("a", json!([])), ("b", json!([]))])
-            .await
-            .unwrap();
-        assert_eq!(out, vec![Some("a".to_string()), None]);
-        server.await.unwrap();
-        let _ = std::fs::remove_file(&dir);
+        assert_eq!(client.block_number().await.unwrap(), 17);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(client.block_number().await.unwrap(), 18);
+        assert_eq!(server.await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_transaction_whose_answer_is_lost_is_not_sent_again() {
+        let (path, server) =
+            ipc_server("lost", vec![vec![r#"{"id":1,"result":"0x10"}"#, ""]]).await;
+        let client = EthrexClient::from_url_or_ipc(path.to_str().unwrap());
+        client.block_number().await.unwrap();
+        assert!(client.send_raw_transaction("0x00").await.is_err());
+        // The listener is gone with the server, so a second attempt would fail to connect. What
+        // matters is that the node saw the transaction once.
+        let requests = server.await.unwrap();
+        let sent = requests.iter().filter(|r| r.contains("sendRaw")).count();
+        assert_eq!(sent, 1);
     }
 }

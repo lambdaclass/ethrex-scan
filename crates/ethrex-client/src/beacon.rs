@@ -99,6 +99,7 @@ impl EthlambdaClient {
     pub fn new(base_url: String) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(8))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("failed to build ethlambda HTTP client");
         Self {

@@ -103,17 +103,26 @@ pub fn home_page(stats: &ChainStats, blocks: &[Block], txs: &[Transaction]) -> H
 
                 div class="bento-cell" {
                     div class="bento-top" {
-                        span class="stat-label" { "Finality (CL)" }
-                        a href="/beacon" class="pill" { "Epoch " (format_u64_commas(stats.beacon_head_epoch)) }
+                        span class="stat-label" { "Finalized Block" }
+                        @if stats.beacon_connected {
+                            a href="/beacon" class="pill" { "Epoch " (format_u64_commas(stats.beacon_head_epoch)) }
+                        }
                     }
                     div class="bento-big" {
-                        a href=(format!("/block/{}", stats.finalized_block)) style="color:var(--text-primary);" {
-                            "#" (format_u64_commas(stats.finalized_block))
+                        @match stats.finalized_block {
+                            Some(number) => a href=(format!("/block/{number}")) style="color:var(--text-primary);" {
+                                "#" (format_u64_commas(number))
+                            },
+                            None => span class="muted" { "—" },
                         }
                     }
                     div class="bento-meta" {
-                        span { "Safe #" (format_u64_commas(stats.safe_block)) }
-                        span { "Slot " (format_u64_commas(stats.beacon_head_slot)) }
+                        @if let Some(number) = stats.safe_block {
+                            span { "Safe #" (format_u64_commas(number)) }
+                        }
+                        @if stats.beacon_connected {
+                            span { "Slot " (format_u64_commas(stats.beacon_head_slot)) }
+                        }
                     }
                 }
 
@@ -131,7 +140,9 @@ pub fn home_page(stats: &ChainStats, blocks: &[Block], txs: &[Transaction]) -> H
                 div class="card" {
                     div class="card-header" {
                         span { "Latest Blocks" }
-                        a href="/beacon" class="xsmall muted" { "Slot #" (format_u64_commas(stats.beacon_head_slot)) }
+                        @if stats.beacon_connected {
+                            a href="/beacon" class="xsmall muted" { "Slot #" (format_u64_commas(stats.beacon_head_slot)) }
+                        }
                     }
                     div {
                         @if blocks.is_empty() {
@@ -310,9 +321,12 @@ pub fn block_detail_page(
     active_tab: &str,
     consensus: Option<&ConsensusBlockInfo>,
 ) -> HtmlPage {
-    let status = if block.number <= stats.finalized_block {
+    let reached = |tag: Option<u64>| tag.is_some_and(|number| block.number <= number);
+    let status = if stats.finalized_block.is_none() && stats.safe_block.is_none() {
+        ("Finality unknown", "pill")
+    } else if reached(stats.finalized_block) {
         ("Finalized", "pill pill-success")
-    } else if block.number <= stats.safe_block {
+    } else if reached(stats.safe_block) {
         ("Safe", "pill pill-success")
     } else {
         ("Unfinalized", "pill")
@@ -560,7 +574,7 @@ pub fn tx_table(txs: &[Transaction], perspective_addr: Option<Address>) -> Marku
                                 button type="button" class="preview-btn" title="Quick Preview"
                                     onclick="showTxPreview(this)"
                                     data-hash=(tx.hash.to_hex())
-                                    data-status=(if tx.status { "Success" } else { "Fail" })
+                                    data-status=(tx.status_label())
                                     data-method=(tx.method_name)
                                     data-fee=(fee_str)
                                     data-gas=(gas_str)
@@ -570,7 +584,7 @@ pub fn tx_table(txs: &[Transaction], perspective_addr: Option<Address>) -> Marku
                                 { (icon_eye()) }
                             }
                             td class="mono" {
-                                @if !tx.status {
+                                @if tx.failed() {
                                     span class="pill pill-fail" style="margin-right:4px;" title="Reverted" { "!" }
                                 }
                                 a href=(format!("/tx/{}", tx.hash)) title=(tx.hash.to_hex()) {
@@ -860,10 +874,10 @@ pub fn tx_detail_page(
                         div class="kv-row" {
                             div class="kv-label" { (help_q("The execution status of the transaction")) "Status:" }
                             div class="kv-val" {
-                                @if tx.status {
-                                    span class="pill pill-success" { "✓ Success" }
-                                } @else {
-                                    span class="pill pill-fail" { "✕ Fail" }
+                                @match tx.status {
+                                    Some(true) => span class="pill pill-success" { "✓ Success" },
+                                    Some(false) => span class="pill pill-fail" { "✕ Fail" },
+                                    None => span class="pill" { "Unknown (receipts had no status before Byzantium)" },
                                 }
                             }
                         }
@@ -1173,7 +1187,7 @@ pub fn address_page(
     ens_name: Option<&str>,
     eip7702_delegate: Option<Address>,
     balance_wei: Option<u128>,
-    nonce: u64,
+    nonce: Option<u64>,
     is_contract: bool,
     bytecode_len: usize,
     contract: Option<&ContractInfo>,
@@ -1302,7 +1316,7 @@ pub fn address_page(
                     }
                     div class="stat-label" { "Account Nonce / Type" }
                     div class="small" {
-                        "Nonce: " strong { (nonce) } " • "
+                        "Nonce: " strong { (nonce.map_or("not available".to_string(), |n| n.to_string())) } " • "
                         @if is_contract {
                             "Smart Contract (" (format_u64_commas(bytecode_len as u64)) " bytes)"
                         } @else {
@@ -1934,6 +1948,7 @@ pub fn beacon_page(stats: &ChainStats, head: Option<&ConsensusBlockInfo>) -> Htm
                     span class="pill" { "Waiting for ethlambda on :5052" }
                 }
             }
+            @if stats.beacon_connected {
             div class="summary-grid-3" {
                 div class="card card-body" {
                     div class="stat-label" { "Current Slot / Epoch" }
@@ -1954,6 +1969,9 @@ pub fn beacon_page(stats: &ChainStats, head: Option<&ConsensusBlockInfo>) -> Htm
                     div class="stat-value" { (format_u64_commas(stats.beacon_sync_distance)) " slots" }
                 }
             }
+            } @else {
+                div class="card card-body muted" { "No Beacon API is connected. Set " code { "--ethlambda-beacon" } " to see consensus data." }
+            }
             div class="card" {
                 div class="card-header" { span { "LambdaClass Full-Stack Node Status" } }
                 div class="kv-list" {
@@ -1963,7 +1981,7 @@ pub fn beacon_page(stats: &ChainStats, head: Option<&ConsensusBlockInfo>) -> Htm
                     }
                     div class="kv-row" {
                         div class="kv-label" { "Consensus Layer (CL):" }
-                        div class="kv-val" { strong { (stats.ethlambda_client_version) } }
+                        div class="kv-val" { strong { (if stats.beacon_connected { stats.ethlambda_client_version.as_str() } else { "Not connected" }) } }
                     }
                     @if let Some(h) = head {
                         div class="kv-sep" {}
@@ -2383,7 +2401,9 @@ pub fn forked_blocks_page(stats: &ChainStats, forked: &[ForkedBlock]) -> HtmlPag
             div class="card" {
                 div class="card-header" {
                     span { "Recorded Non-Canonical Blocks (" (forked.len()) ")" }
-                    span class="xsmall muted" { "Finalized Height: #" (format_u64_commas(stats.finalized_block)) }
+                    @if let Some(number) = stats.finalized_block {
+                        span class="xsmall muted" { "Finalized Height: #" (format_u64_commas(number)) }
+                    }
                 }
                 div class="table-wrap" {
                     table class="data-table" {
@@ -2855,6 +2875,19 @@ pub fn opcode_tool_page(stats: &ChainStats, prefill_addr: Option<&str>) -> HtmlP
         }
     };
     page_shell("Bytecode Opcode Disassembler", stats, "apis", true, body)
+}
+
+/// A page that only says something about what was asked for.
+pub fn notice_page(stats: &ChainStats, title: &str, text: &str) -> HtmlPage {
+    let body = html! {
+        div class="container" {
+            div class="card card-body" style="margin-top:32px;text-align:center;padding:48px 24px;" {
+                h1 class="page-title" style="justify-content:center;margin-bottom:10px;" { (title) }
+                p class="muted" { (text) }
+            }
+        }
+    };
+    page_shell(title, stats, "", true, body)
 }
 
 /// The node, or the index, could not answer. Never shown for something that does not exist.

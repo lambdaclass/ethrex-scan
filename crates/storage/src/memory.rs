@@ -1,4 +1,4 @@
-use crate::{ExplorerStore, PageResult};
+use crate::{ExplorerStore, PageResult, StatsUpdate};
 use anyhow::Result;
 use async_trait::async_trait;
 use ethrex_scan_primitives::{
@@ -28,14 +28,74 @@ struct Inner {
     stats: ChainStats,
 }
 
+impl Inner {
+    fn index_transfer(&mut self, transfer: TokenTransfer) {
+        let idx = self.token_transfers.len();
+        let (token, from, to) = (transfer.token_address, transfer.from, transfer.to);
+        self.transfers_by_token.entry(token).or_default().push(idx);
+        self.transfers_by_address.entry(from).or_default().push(idx);
+        if to != from {
+            self.transfers_by_address.entry(to).or_default().push(idx);
+        }
+        if transfer.standard == TokenStandard::Erc20 {
+            let amount = parse_hex_u128(&transfer.amount_hex);
+            let holders = self.token_balances.entry(token).or_default();
+            if !from.is_zero() {
+                let balance = holders.entry(from).or_insert(0);
+                *balance = balance.saturating_sub(amount);
+            }
+            if !to.is_zero() {
+                let balance = holders.entry(to).or_insert(0);
+                *balance = balance.saturating_add(amount);
+            }
+        }
+        let info = self.tokens.entry(token).or_insert_with(|| {
+            lookup_known_token(&token)
+                .cloned()
+                .unwrap_or_else(|| TokenInfo {
+                    address: token,
+                    standard: transfer.standard,
+                    name: format!("Token {}", token.short()),
+                    symbol: "TOKEN".to_string(),
+                    decimals: 18,
+                    total_supply_hex: None,
+                    transfers_count: 0,
+                })
+        });
+        info.transfers_count += 1;
+        self.token_transfers.push(transfer);
+    }
+
+    fn index_internal_tx(&mut self, tx: InternalTx) {
+        let idx = self.internal_txs.len();
+        self.internal_by_tx.entry(tx.tx_hash).or_default().push(idx);
+        self.internal_by_address
+            .entry(tx.from)
+            .or_default()
+            .push(idx);
+        if let Some(to) = tx.to
+            && to != tx.from
+        {
+            self.internal_by_address.entry(to).or_default().push(idx);
+        }
+        self.internal_txs.push(tx);
+    }
+}
+
 /// Ultra-fast in-memory indexed store (sub-microsecond lookups, zero setup).
 /// Used as the hot unfinalized cache or standalone dev/fast-explorer backend.
 pub struct MemoryStore {
     inner: RwLock<Inner>,
 }
 
+impl Default for MemoryStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MemoryStore {
-    pub fn new(chain_id: u64, network_name: String) -> Self {
+    pub fn new() -> Self {
         Self {
             inner: RwLock::new(Inner {
                 blocks_by_num: BTreeMap::new(),
@@ -53,31 +113,7 @@ impl MemoryStore {
                 internal_by_address: HashMap::new(),
                 tokens: HashMap::new(),
                 contracts: HashMap::new(),
-                stats: ChainStats {
-                    chain_id,
-                    network_name,
-                    head_block: 0,
-                    safe_block: 0,
-                    finalized_block: 0,
-                    indexed_blocks: 0,
-                    indexed_txs: 0,
-                    indexed_token_transfers: 0,
-                    base_fee_wei: 0,
-                    priority_fee_wei: 0,
-                    blob_base_fee_wei: 0,
-                    tps: 0.0,
-                    eth_price_usd: None,
-                    eth_change_24h_pct: None,
-                    ethrex_client_version: "ethrex".to_string(),
-                    ethlambda_client_version: "ethlambda".to_string(),
-                    beacon_head_slot: 0,
-                    beacon_head_epoch: 0,
-                    beacon_finalized_epoch: 0,
-                    beacon_justified_epoch: 0,
-                    beacon_sync_distance: 0,
-                    beacon_connected: false,
-                    daily_tx_history: Vec::new(),
-                },
+                stats: ChainStats::unknown(),
             }),
         }
     }
@@ -155,50 +191,7 @@ impl ExplorerStore for MemoryStore {
             }
 
             for transfer in &tx.token_transfers {
-                let idx = guard.token_transfers.len();
-                let token_addr = transfer.token_address;
-                let from = transfer.from;
-                let to = transfer.to;
-                guard.token_transfers.push(transfer.clone());
-                guard
-                    .transfers_by_token
-                    .entry(token_addr)
-                    .or_default()
-                    .push(idx);
-                guard
-                    .transfers_by_address
-                    .entry(from)
-                    .or_default()
-                    .push(idx);
-                if to != from {
-                    guard.transfers_by_address.entry(to).or_default().push(idx);
-                }
-                if transfer.standard == TokenStandard::Erc20 {
-                    let amt = parse_hex_u128(&transfer.amount_hex);
-                    let holders = guard.token_balances.entry(token_addr).or_default();
-                    if !from.is_zero() {
-                        let bal = holders.entry(from).or_insert(0);
-                        *bal = bal.saturating_sub(amt);
-                    }
-                    if !to.is_zero() {
-                        let bal = holders.entry(to).or_insert(0);
-                        *bal = bal.saturating_add(amt);
-                    }
-                }
-                let entry = guard.tokens.entry(token_addr).or_insert_with(|| {
-                    lookup_known_token(&token_addr)
-                        .cloned()
-                        .unwrap_or_else(|| TokenInfo {
-                            address: token_addr,
-                            standard: transfer.standard,
-                            name: format!("Token {}", token_addr.short()),
-                            symbol: "TOKEN".to_string(),
-                            decimals: 18,
-                            total_supply_hex: None,
-                            transfers_count: 0,
-                        })
-                });
-                entry.transfers_count += 1;
+                guard.index_transfer(transfer.clone());
             }
 
             guard.txs_by_hash.insert(tx_hash, tx);
@@ -237,11 +230,34 @@ impl ExplorerStore for MemoryStore {
         for list in guard.txs_by_address.values_mut() {
             list.retain(|h| valid_hashes.contains(h));
         }
+        guard.txs_by_address.retain(|_, list| !list.is_empty());
+
+        // Positions in the lists below change, so build them and what depends on them again.
+        let transfers = std::mem::take(&mut guard.token_transfers);
+        guard.transfers_by_token.clear();
+        guard.transfers_by_address.clear();
+        guard.token_balances.clear();
+        for token in guard.tokens.values_mut() {
+            token.transfers_count = 0;
+        }
+        for transfer in transfers {
+            if transfer.block_number < block_number {
+                guard.index_transfer(transfer);
+            }
+        }
+        let internal_txs = std::mem::take(&mut guard.internal_txs);
+        guard.internal_by_tx.clear();
+        guard.internal_by_address.clear();
+        for tx in internal_txs {
+            if tx.block_number < block_number {
+                guard.index_internal_tx(tx);
+            }
+        }
+
         guard.stats.indexed_blocks = guard.blocks_by_num.len() as u64;
         guard.stats.indexed_txs = guard.txs_by_hash.len() as u64;
-        if let Some((&top, _)) = guard.blocks_by_num.iter().next_back() {
-            guard.stats.head_block = top;
-        }
+        guard.stats.indexed_token_transfers = guard.token_transfers.len() as u64;
+        guard.stats.head_block = guard.blocks_by_num.keys().next_back().copied().unwrap_or(0);
         Ok(())
     }
 
@@ -353,23 +369,8 @@ impl ExplorerStore for MemoryStore {
 
     async fn insert_internal_txs(&self, txs: Vec<InternalTx>) -> Result<()> {
         let mut guard = self.inner.write();
-        for itx in txs {
-            let idx = guard.internal_txs.len();
-            let txh = itx.tx_hash;
-            let from = itx.from;
-            let to = itx.to;
-            guard.internal_txs.push(itx);
-            guard.internal_by_tx.entry(txh).or_default().push(idx);
-            guard.internal_by_address.entry(from).or_default().push(idx);
-            if let Some(to_addr) = to
-                && to_addr != from
-            {
-                guard
-                    .internal_by_address
-                    .entry(to_addr)
-                    .or_default()
-                    .push(idx);
-            }
+        for tx in txs {
+            guard.index_internal_tx(tx);
         }
         Ok(())
     }
@@ -522,8 +523,8 @@ impl ExplorerStore for MemoryStore {
         Ok(stats)
     }
 
-    async fn update_stats(&self, stats: ChainStats) -> Result<()> {
-        self.inner.write().stats = stats;
+    async fn update_stats(&self, update: StatsUpdate) -> Result<()> {
+        update(&mut self.inner.write().stats);
         Ok(())
     }
 }
