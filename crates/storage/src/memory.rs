@@ -1,4 +1,4 @@
-use crate::{ExplorerStore, PageResult, StatsUpdate};
+use crate::{ExplorerStore, PageResult, StatsUpdate, page_bounds};
 use anyhow::Result;
 use async_trait::async_trait;
 use ethrex_scan_primitives::{
@@ -38,15 +38,7 @@ impl Inner {
         let info = self.tokens.entry(token).or_insert_with(|| {
             lookup_known_token(&token)
                 .cloned()
-                .unwrap_or_else(|| TokenInfo {
-                    address: token,
-                    standard: transfer.standard,
-                    name: format!("Token {}", token.short()),
-                    symbol: "TOKEN".to_string(),
-                    decimals: None,
-                    total_supply_hex: None,
-                    transfers_count: 0,
-                })
+                .unwrap_or_else(|| TokenInfo::unknown(token, transfer.standard))
         });
         info.transfers_count += 1;
         self.token_transfers.push(transfer);
@@ -121,20 +113,13 @@ fn daily_tx_history<'a>(blocks: impl Iterator<Item = &'a Block>) -> Vec<DailySta
 }
 
 fn paginate<T: Clone>(items: &[T], page: usize, page_size: usize) -> PageResult<T> {
-    let page = page.max(1);
-    let page_size = page_size.clamp(1, 100);
-    let total = items.len();
-    let start = (page - 1).saturating_mul(page_size);
-    let slice = if start >= total {
-        Vec::new()
-    } else {
-        let end = (start + page_size).min(total);
-        items[start..end].to_vec()
-    };
+    let (page, page_size) = page_bounds(page, page_size);
+    let start = (page - 1).saturating_mul(page_size).min(items.len());
+    let end = start.saturating_add(page_size).min(items.len());
     PageResult {
-        items: slice,
-        total,
-        has_unknown_rest: false,
+        items: items[start..end].to_vec(),
+        total: Some(items.len()),
+        has_more: end < items.len(),
         page,
         page_size,
     }
@@ -307,7 +292,7 @@ impl ExplorerStore for MemoryStore {
         Ok(PageResult {
             items,
             total: page_hashes.total,
-            has_unknown_rest: false,
+            has_more: page_hashes.has_more,
             page: page_hashes.page,
             page_size: page_hashes.page_size,
         })
@@ -357,7 +342,7 @@ impl ExplorerStore for MemoryStore {
         Ok(PageResult {
             items,
             total: page_idxs.total,
-            has_unknown_rest: false,
+            has_more: page_idxs.has_more,
             page: page_idxs.page,
             page_size: page_idxs.page_size,
         })
@@ -399,7 +384,7 @@ impl ExplorerStore for MemoryStore {
         Ok(PageResult {
             items,
             total: page_idxs.total,
-            has_unknown_rest: false,
+            has_more: page_idxs.has_more,
             page: page_idxs.page,
             page_size: page_idxs.page_size,
         })

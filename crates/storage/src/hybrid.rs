@@ -1,8 +1,8 @@
 use crate::clickhouse::ClickHouseStore;
 use crate::memory::MemoryStore;
 use crate::postgres::PostgresStore;
-use crate::{ExplorerStore, PageResult, StatsUpdate, StoredBlock};
-use anyhow::Result;
+use crate::{ExplorerStore, LedgerRange, PageResult, StatsUpdate, StoredBlock};
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use ethrex_scan_primitives::{
     Address, AddressLabelRecord, Block, ChainStats, ContractInfo, ForkedBlock, H256, InternalTx,
@@ -45,6 +45,12 @@ impl HybridStore {
         self.postgres.as_ref()
     }
 
+    fn ledger(&self) -> Result<&ClickHouseStore> {
+        self.clickhouse
+            .as_ref()
+            .context("this needs --clickhouse-url, because nothing else keeps the blocks")
+    }
+
     pub fn clickhouse(&self) -> Option<&ClickHouseStore> {
         self.clickhouse.as_ref()
     }
@@ -74,6 +80,18 @@ impl ExplorerStore for HybridStore {
             ch.rollback_ledger_from(block_number).await?;
         }
         self.hot.rollback_from_block(block_number).await
+    }
+
+    async fn check_ledger(&self) -> Result<Option<LedgerRange>> {
+        self.ledger()?.check_ledger().await
+    }
+
+    async fn prepend_blocks(&self, blocks: Vec<(Block, Vec<Transaction>)>) -> Result<()> {
+        self.ledger()?.prepend_blocks(&blocks).await
+    }
+
+    async fn delete_unfinished_before(&self, first_block: u64) -> Result<()> {
+        self.ledger()?.delete_unfinished_before(first_block).await
     }
 
     async fn ledger_tail(&self, limit: usize) -> Result<Option<Vec<StoredBlock>>> {
@@ -230,16 +248,18 @@ impl ExplorerStore for HybridStore {
     }
 
     async fn list_tokens(&self, limit: usize) -> Result<Vec<TokenInfo>> {
-        let hot = self.hot.list_tokens(limit).await?;
-        if !hot.is_empty() {
-            return Ok(hot);
+        let Some(ch) = &self.clickhouse else {
+            return self.hot.list_tokens(limit).await;
+        };
+        let mut tokens = Vec::new();
+        for token in ch.token_activity(limit).await? {
+            let info = self.get_token_info(token.address).await?;
+            tokens.push(TokenInfo {
+                transfers_count: token.transfers,
+                ..info.unwrap_or_else(|| TokenInfo::unknown(token.address, token.standard))
+            });
         }
-        if let Some(pg) = &self.postgres
-            && let Ok(rows) = pg.list_tokens(limit).await
-        {
-            return Ok(rows);
-        }
-        Ok(hot)
+        Ok(tokens)
     }
 
     async fn get_contract(&self, address: Address) -> Result<Option<ContractInfo>> {
@@ -289,14 +309,10 @@ impl ExplorerStore for HybridStore {
     async fn get_stats(&self) -> Result<ChainStats> {
         let mut stats = self.hot.get_stats().await?;
         if let Some(ch) = &self.clickhouse {
-            match ch.summary().await {
-                Ok(ledger) => {
-                    stats.daily_tx_history = ledger.daily;
-                    stats.indexed_blocks = ledger.blocks;
-                    stats.indexed_txs = ledger.txs;
-                }
-                Err(err) => warn!("ClickHouse totals are not available: {err:#}"),
-            }
+            let ledger = ch.summary().await?;
+            stats.daily_tx_history = ledger.daily;
+            stats.indexed_blocks = ledger.blocks;
+            stats.indexed_txs = ledger.txs;
             // Counting the transfers of a whole ledger takes too long.
             stats.indexed_token_transfers = None;
             return Ok(stats);

@@ -25,8 +25,27 @@ pub struct AccountBalanceChange {
     pub deltas: Vec<AssetDelta>,
 }
 
-/// Symbol and decimals of a token, as far as they are known.
-pub type TokenUnits = HashMap<Address, (String, u8)>;
+/// Symbol and decimals of a token at some block.
+#[derive(Debug, Clone)]
+pub struct TokenUnit {
+    pub symbol: String,
+    pub decimals: u8,
+    /// The node no longer has the state of that block, so these are the units of today.
+    pub current: bool,
+}
+
+impl TokenUnit {
+    /// The symbol, with a remark if the units may have been others at the time.
+    pub fn label(&self) -> String {
+        match self.current {
+            true => format!("{} (current units)", self.symbol),
+            false => self.symbol.clone(),
+        }
+    }
+}
+
+/// Units by token and block, as far as they are known. A contract can change them.
+pub type TokenUnits = HashMap<(Address, u64), TokenUnit>;
 
 /// The net asset changes of a transaction.
 ///
@@ -108,8 +127,8 @@ pub fn compute_balance_changes(
         if net.sign() == Sign::NoSign {
             continue;
         }
-        let known = units.get(&token);
-        let name = known.map_or_else(|| token.short(), |(symbol, _)| symbol.clone());
+        let known = units.get(&(token, tx.block_number));
+        let name = known.map_or_else(|| token.short(), TokenUnit::label);
         let symbol = match (standard, id) {
             (TokenStandard::Erc20, _) if known.is_none() => format!("{name} (smallest units)"),
             (_, Some(id)) => format!("{name} #{}", format_units_exact(id, 0)),
@@ -117,7 +136,7 @@ pub fn compute_balance_changes(
         };
         // Only ERC-20 amounts have decimals.
         let decimals = match standard {
-            TokenStandard::Erc20 => known.map_or(0, |(_, decimals)| *decimals),
+            TokenStandard::Erc20 => known.map_or(0, |unit| unit.decimals),
             _ => 0,
         };
         accounts.entry(account).or_default().push(AssetDelta {
@@ -351,7 +370,14 @@ mod tests {
             None,
             None,
             None,
-            &TokenUnits::from([(usdc, ("USDC".to_string(), 6))]),
+            &TokenUnits::from([(
+                (usdc, 100),
+                TokenUnit {
+                    symbol: "USDC".to_string(),
+                    decimals: 6,
+                    current: false,
+                },
+            )]),
         );
         assert_eq!(changes.len(), 2);
         assert_eq!(changes[0].address, sender);

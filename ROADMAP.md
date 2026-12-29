@@ -71,7 +71,7 @@ We measure competitiveness objectively—not by guesswork:
 - [x] **PostgreSQL Repository (`sqlx`)**: Persist `verified_contracts`, `tokens`, `address_labels`, and `forked_blocks` via 3-tier `HybridStore` (`memory+postgres+clickhouse`)
 - [x] **Reorg handling**: ClickHouse alone holds the canonical blocks. The indexer compares them with the node on every pass and after a restart, rolls back to the common ancestor, and records orphaned blocks for `/blocks_forked`
 - [x] **Parallel Historical Backfill & Bulk Importers (`crates/backfill`)**:
-  - `ethrex-scan backfill` parallel range indexer (`--from-block`, `--to-block`, `--concurrency`, `--trace-internal`) writing to ClickHouse
+  - `ethrex-scan backfill` parallel range indexer (`--from-block`, `--concurrency`, `--trace-internal`) writing to ClickHouse
   - Full ClickHouse write & read pipelines for `blocks`, `transactions`, `address_transactions`, `token_transfers`, `logs`, and `internal_traces` with bloom-filter skipping indexes + auto schema init
   - `ethrex-scan import-contracts` bulk verifier (`--jsonl` Verifier Alliance / Sourcify exports or `--top-mainnet` / `--addresses` live Sourcify v2 + automatic proxy & implementation resolution)
   - `ethrex-scan import-labels` bulk importer for community tags & ScamSniffer security warnings into Postgres `address_labels`

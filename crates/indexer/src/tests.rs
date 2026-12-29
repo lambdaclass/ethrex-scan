@@ -4,7 +4,7 @@ use super::*;
 use axum::{Json, Router, extract::State, routing::post};
 use ethrex_scan_primitives::{ContractInfo, TokenHolder, TokenTransfer};
 use ethrex_scan_storage::memory::MemoryStore;
-use ethrex_scan_storage::{PageResult, StatsUpdate, StoredBlock};
+use ethrex_scan_storage::{LedgerRange, PageResult, StatsUpdate, StoredBlock};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 
@@ -149,16 +149,6 @@ impl Setup {
         self.indexer = Self::indexer(self.indexer.client.clone(), self.store.clone(), 1);
     }
 
-    /// Advances until the node's lower head is believed.
-    async fn settle(&mut self) {
-        for _ in 0..IndexedChain::PASSES_BEHIND {
-            if self.advance().await.is_ok() {
-                return;
-            }
-        }
-        self.advance().await.unwrap();
-    }
-
     /// Stores blocks of the node without the indexer, like a backfill.
     async fn store_directly(&self, numbers: std::ops::RangeInclusive<u64>) {
         for number in numbers {
@@ -225,6 +215,16 @@ impl ExplorerStore for Disk {
         }
         self.incomplete.lock().take_if(|n| *n >= number);
         self.memory.rollback_from_block(number).await
+    }
+    async fn check_ledger(&self) -> Result<Option<LedgerRange>> {
+        let tail = self.ledger_tail(1000).await?.unwrap();
+        for pair in tail.windows(2) {
+            ensure!(pair[1].parent_hash == pair[0].hash, "not one chain");
+        }
+        Ok(tail.first().map(|&first| LedgerRange {
+            first,
+            last: *tail.last().unwrap(),
+        }))
     }
     async fn ledger_tail(&self, limit: usize) -> Result<Option<Vec<StoredBlock>>> {
         let incomplete = *self.incomplete.lock();
@@ -340,20 +340,38 @@ async fn follows_reorgs_to_a_higher_equal_and_lower_head() {
         let mut s = Setup::new(chain(6, NO_FORK), 100).await;
         s.advance().await.unwrap();
         s.node.lock().blocks = chain(head, 3);
-        s.settle().await;
+        s.advance().await.unwrap();
         s.assert_follows_node().await;
     }
 }
 
 #[tokio::test]
-async fn follows_a_node_that_went_back() {
-    let mut s = Setup::new(chain(4, NO_FORK), 100).await;
+async fn a_node_that_is_behind_deletes_nothing() {
+    for restart in [false, true] {
+        let mut s = Setup::new(chain(30, NO_FORK), 100).await;
+        s.advance().await.unwrap();
+        if restart {
+            s.restart();
+        }
+        for head in 0..30 {
+            s.node.lock().blocks = chain(head, NO_FORK);
+            let err = s.advance().await.unwrap_err();
+            assert!(format!("{err:#}").contains("behind the index at 30"));
+        }
+        s.node.lock().blocks = chain(31, NO_FORK);
+        s.advance().await.unwrap();
+        s.assert_follows_node().await;
+    }
+}
+
+#[tokio::test]
+async fn a_node_that_was_rewound_is_followed_once_it_diverges() {
+    let mut s = Setup::new(chain(6, NO_FORK), 100).await;
     s.advance().await.unwrap();
-    s.node.lock().blocks = chain(1, NO_FORK);
-    // Nothing is deleted while the node may only be starting.
+    s.node.lock().blocks = chain(2, NO_FORK);
     assert!(s.advance().await.is_err());
-    assert_eq!(s.store.get_stats().await.unwrap().indexed_blocks, 5);
-    s.settle().await;
+    s.node.lock().blocks = chain(3, 3);
+    s.advance().await.unwrap();
     s.assert_follows_node().await;
 }
 
@@ -461,13 +479,13 @@ async fn an_interrupted_rollback_is_finished_even_if_the_old_fork_returns() {
 
 #[tokio::test]
 async fn a_restart_goes_on_from_the_common_ancestor() {
-    // The chain while the explorer was off: grown, forked, or gone back.
-    for new in [chain(9, NO_FORK), chain(7, 4), chain(2, NO_FORK)] {
+    // The chain while the explorer was off: grown, or forked to a higher or lower head.
+    for new in [chain(9, NO_FORK), chain(7, 4), chain(4, 3)] {
         let mut s = Setup::new(chain(5, NO_FORK), 100).await;
         s.advance().await.unwrap();
         s.node.lock().blocks = new;
         s.restart();
-        s.settle().await;
+        s.advance().await.unwrap();
         s.assert_follows_node().await;
     }
 }
@@ -499,35 +517,20 @@ async fn stored_blocks_of_another_chain_are_not_deleted() {
 }
 
 #[tokio::test]
-async fn a_restart_repairs_a_ledger_with_two_forks() {
-    let mut s = Setup::new(chain(2, NO_FORK), 100).await;
-    s.store_directly(0..=2).await;
-    // Block 3 is canonical, but not a child of the stored block 2.
-    s.node.lock().blocks = chain(5, 2);
-    s.store_directly(3..=3).await;
-    s.advance().await.unwrap();
-    s.assert_follows_node().await;
-}
-
-#[tokio::test]
-async fn a_restart_checks_the_blocks_before_a_gap() {
-    let mut s = Setup::new(chain(2, NO_FORK), 100).await;
-    s.store_directly(0..=2).await;
-    s.node.lock().blocks = chain(7, 2);
-    s.store_directly(5..=6).await;
-    s.advance().await.unwrap();
-    s.assert_follows_node().await;
-}
-
-#[tokio::test]
-async fn a_block_after_a_gap_can_be_reorganized() {
-    let mut s = Setup::new(chain(6, NO_FORK), 100).await;
-    s.store_directly(0..=2).await;
-    s.store_directly(6..=6).await;
-    s.node.lock().blocks = chain(6, 5);
-    // The newest stored block that is still canonical is before the gap.
-    s.advance().await.unwrap();
-    s.assert_follows_node().await;
+async fn a_ledger_that_is_not_one_chain_is_refused() {
+    // A gap, and a block that is not the child of the one before it.
+    for (then, numbers) in [(chain(6, NO_FORK), 5..=6), (chain(6, 2), 3..=6)] {
+        let mut s = Setup::new(chain(2, NO_FORK), 100).await;
+        s.store_directly(0..=2).await;
+        s.node.lock().blocks = then;
+        s.store_directly(numbers).await;
+        let before = s.store.get_stats().await.unwrap().indexed_blocks;
+        for _ in 0..2 {
+            let err = s.advance().await.unwrap_err();
+            assert!(format!("{err:#}").contains("not one chain"));
+        }
+        assert_eq!(s.store.get_stats().await.unwrap().indexed_blocks, before);
+    }
 }
 
 #[tokio::test]

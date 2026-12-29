@@ -26,6 +26,8 @@ const MAX_CALLS: usize = 2000;
 const MAX_WORDS: usize = 65_536;
 /// Storage slots of one transaction that are shown.
 const MAX_SLOTS: usize = 2000;
+/// Accounts with changes that are shown.
+const MAX_ACCOUNTS: usize = 500;
 
 type Selector = [u8; 4];
 
@@ -123,7 +125,9 @@ impl Functions {
         let passed_on = only.call_type == "DELEGATECALL"
             && only.input == frame.input
             && only.output == frame.output
-            && only.error.is_some() == frame.error.is_some();
+            && only.error == frame.error
+            // Failures without data all look the same.
+            && (frame.error.is_none() || !frame.output.is_empty());
         if !passed_on {
             return None;
         }
@@ -289,10 +293,11 @@ pub fn state_changes(accounts: &[AccountDiff]) -> Markup {
                 || !a.storage.is_empty()
         })
         .collect();
+    let accounts = changed.len();
     let total: usize = changed.iter().map(|a| a.storage.len()).sum();
     // How many slots of each account are shown.
     let mut left = MAX_SLOTS;
-    let changed = changed.into_iter().take(MAX_SLOTS).map(|account| {
+    let changed = changed.into_iter().take(MAX_ACCOUNTS).map(|account| {
         let shown = account.storage.len().min(left);
         left -= shown;
         (account, &account.storage[..shown])
@@ -307,6 +312,12 @@ pub fn state_changes(accounts: &[AccountDiff]) -> Markup {
             div class="card-body" {
                 @if changed.is_empty() {
                     p class="muted" { "Nothing but balances changed." }
+                }
+                @if accounts > MAX_ACCOUNTS {
+                    p class="muted small" {
+                        "Showing the first " (MAX_ACCOUNTS) " of "
+                        (format_u64_commas(accounts as u64)) " accounts. The API has all of them."
+                    }
                 }
                 @if total > MAX_SLOTS {
                     p class="muted small" {
@@ -434,6 +445,11 @@ mod tests {
         assert_eq!(shown(&other).as_deref(), Some("43"));
         other.calls[0].error = Some("execution reverted".into());
         assert_eq!(shown(&other), None);
+        // Both failed without data, which can have different reasons.
+        other.error = Some("execution reverted".into());
+        other.output.clear();
+        other.calls[0].output.clear();
+        assert!(functions.of_implementation(&other).is_none());
     }
 
     #[test]

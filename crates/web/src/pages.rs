@@ -6,7 +6,7 @@ use crate::layout::{
     render_address_link_subtle, render_copy_btn, render_pager, render_sparkline_svg,
 };
 use ethrex_scan_client::ConsensusBlockInfo;
-use ethrex_scan_debugger::{AccountBalanceChange, TokenUnits};
+use ethrex_scan_debugger::{AccountBalanceChange, TokenUnit, TokenUnits};
 use ethrex_scan_decoder::{
     AbiFunction, DecodedCalldata, parse_abi_functions, split_calldata_words,
 };
@@ -738,7 +738,7 @@ pub fn tx_detail_page(
                 div class="card" {
                     div class="card-header" {
                         span { "Contract Internal Transactions" }
-                        @if internal_txs.total > internal_txs.items.len() {
+                        @if internal_txs.has_more {
                             span class="xsmall muted" {
                                 "Showing the first " (internal_txs.items.len()) " of " (internal_txs.total_text())
                             }
@@ -1158,16 +1158,13 @@ pub fn tx_detail_page(
 
 /// Symbol and exact amount of a transfer.
 fn transfer_amount(transfer: &TokenTransfer, units: &TokenUnits) -> (String, String) {
-    let known = units.get(&transfer.token_address);
+    let known = units.get(&(transfer.token_address, transfer.block_number));
     let decimals = match transfer.standard {
-        TokenStandard::Erc20 => known.map(|(_, decimals)| *decimals),
+        TokenStandard::Erc20 => known.map(|unit| unit.decimals),
         // Whole pieces.
         TokenStandard::Erc721 | TokenStandard::Erc1155 => Some(0),
     };
-    let symbol = known.map_or_else(
-        || transfer.token_address.short(),
-        |(symbol, _)| symbol.clone(),
-    );
+    let symbol = known.map_or_else(|| transfer.token_address.short(), TokenUnit::label);
     (symbol, format_token_units(&transfer.amount_hex, decimals))
 }
 

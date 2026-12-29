@@ -1,13 +1,14 @@
 use ethrex_scan_primitives::{Address, Block, H256, TokenStandard, TokenTransfer, Transaction};
 
-/// Block `number` with one transaction that moves one token.
+/// Block `number` with one transaction that moves one token. The child of the block before it.
 pub fn block_with_transfer(number: u64, fork: u8) -> (Block, Vec<Transaction>) {
-    let id = |kind: u8| {
+    let id_at = |kind: u8, number: u64| {
         let mut h = [fork; 32];
         h[0] = kind;
         h[24..].copy_from_slice(&number.to_be_bytes());
         H256(h)
     };
+    let id = |kind| id_at(kind, number);
     let (from, to) = (Address([1; 20]), Address([2; 20]));
     let tx = Transaction {
         hash: id(2),
@@ -51,7 +52,9 @@ pub fn block_with_transfer(number: u64, fork: u8) -> (Block, Vec<Transaction>) {
     let block = Block {
         number,
         hash: id(1),
-        parent_hash: H256::ZERO,
+        parent_hash: number
+            .checked_sub(1)
+            .map_or(H256::ZERO, |parent| id_at(1, parent)),
         state_root: H256::ZERO,
         timestamp: 86_400,
         miner: Address::ZERO,

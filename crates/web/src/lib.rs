@@ -11,8 +11,8 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
-use ethrex_scan_client::{EthlambdaClient, EthrexClient, quantity, quantity_u64};
-use ethrex_scan_debugger::{TokenUnits, compute_balance_changes};
+use ethrex_scan_client::{EthlambdaClient, EthrexClient, RpcError, quantity, quantity_u64};
+use ethrex_scan_debugger::{TokenUnit, TokenUnits, compute_balance_changes};
 use ethrex_scan_decoder::{
     decode_abi_string_or_bytes32, decode_calldata_with_abi, decode_calldata_with_signature,
     decode_method_name, lookup_event_signature, lookup_function_signature,
@@ -202,7 +202,7 @@ async fn serve_js() -> impl IntoResponse {
 }
 
 async fn home(State(state): State<WebState>) -> Result<HtmlPage, Failed> {
-    let stats = state.store.get_stats().await.unwrap();
+    let stats = current_stats(&state).await;
     let blocks = state.store.list_blocks(1, 6).await?.items;
     let txs = state.store.list_txs(None, None, 1, 6).await?.items;
     Ok(pages::home_page(&stats, &blocks, &txs))
@@ -214,6 +214,15 @@ struct PageParams {
     block: Option<u64>,
     tab: Option<String>,
     a: Option<String>,
+}
+
+/// The statistics for the frame of a page. When they are not available, the page still renders
+/// and shows none.
+async fn current_stats(state: &WebState) -> ChainStats {
+    state.store.get_stats().await.unwrap_or_else(|err| {
+        tracing::warn!("Statistics are not available: {err:#}");
+        ChainStats::unknown()
+    })
 }
 
 /// A page whose data the index did not return.
@@ -243,7 +252,7 @@ async fn blocks_list(
     State(state): State<WebState>,
     Query(q): Query<PageParams>,
 ) -> Result<HtmlPage, Failed> {
-    let stats = state.store.get_stats().await.unwrap();
+    let stats = current_stats(&state).await;
     let page = state.store.list_blocks(q.p.unwrap_or(1), 25).await?;
     Ok(pages::blocks_page(&stats, &page))
 }
@@ -253,7 +262,7 @@ async fn block_detail(
     Path(id): Path<String>,
     Query(q): Query<PageParams>,
 ) -> Response {
-    let stats = state.store.get_stats().await.unwrap();
+    let stats = current_stats(&state).await;
     let block = if let Ok(num) = id.parse::<u64>() {
         find_block(&state.client, state.store.as_ref(), num).await
     } else if let Ok(hash) = id.parse::<H256>() {
@@ -286,7 +295,7 @@ async fn txs_list(
     State(state): State<WebState>,
     Query(q): Query<PageParams>,
 ) -> Result<Response, Failed> {
-    let stats = state.store.get_stats().await.unwrap();
+    let stats = current_stats(&state).await;
     let addr = q.a.as_deref().and_then(|s| s.parse::<Address>().ok());
     let mut page = state
         .store
@@ -294,7 +303,7 @@ async fn txs_list(
         .await?;
     // The block may not be indexed.
     if let Some(number) = q.block
-        && page.total == 0
+        && page.items.is_empty()
     {
         match fetch_block_from_node(&state.client, number).await {
             Ok(found) => {
@@ -311,7 +320,7 @@ async fn internal_txs_list(
     State(state): State<WebState>,
     Query(q): Query<PageParams>,
 ) -> Result<HtmlPage, Failed> {
-    let stats = state.store.get_stats().await.unwrap();
+    let stats = current_stats(&state).await;
     let page = state
         .store
         .list_internal_txs(None, None, q.p.unwrap_or(1), 25)
@@ -327,7 +336,7 @@ async fn tx_detail(
     Path(hash_str): Path<String>,
     Query(q): Query<PageParams>,
 ) -> Response {
-    let stats = state.store.get_stats().await.unwrap();
+    let stats = current_stats(&state).await;
     let Ok(hash) = hash_str.parse::<H256>() else {
         return (
             StatusCode::NOT_FOUND,
@@ -422,7 +431,7 @@ async fn tx_detail(
         .ok()
         .flatten();
     let units = if matches!(tab, "state" | "overview") {
-        token_units(&state.client, &tx.token_transfers, Some(tx.block_number)).await
+        token_units(&state.client, &tx.token_transfers).await
     } else {
         TokenUnits::new()
     };
@@ -450,28 +459,29 @@ async fn tx_detail(
     .into_response()
 }
 
-/// Symbols and decimals of the ERC-20 tokens in `transfers`, from the token contracts at `block`.
-/// A token that does not say its decimals there is left out.
-async fn token_units(
-    client: &EthrexClient,
-    transfers: &[TokenTransfer],
-    block: Option<u64>,
-) -> TokenUnits {
-    let tokens: BTreeSet<Address> = transfers
+/// Units that are read for one page.
+const MAX_UNITS: usize = 128;
+
+/// Symbols and decimals of the ERC-20 tokens in `transfers`, from the token contracts at the block
+/// of each transfer. A token that does not say its decimals there is left out.
+async fn token_units(client: &EthrexClient, transfers: &[TokenTransfer]) -> TokenUnits {
+    let wanted: BTreeSet<(Address, u64)> = transfers
         .iter()
         .filter(|t| t.standard == TokenStandard::Erc20)
-        .map(|t| t.token_address)
+        .map(|t| (t.token_address, t.block_number))
         .collect();
-    let block = &block.map_or("latest".to_string(), |number| format!("0x{number:x}"));
-    let lookups = tokens.into_iter().take(64).map(|token| async move {
-        let read = |selector: &str| {
-            let call = json!({ "to": token.to_hex_lower(), "data": selector });
-            client.eth_call_obj(call, block)
+    let lookups = wanted.into_iter().take(MAX_UNITS);
+    let lookups = lookups.map(|(token, number)| async move {
+        let then = token_unit(client, token, &format!("0x{number:x}")).await;
+        let unit = match then {
+            Ok(unit) => unit?,
+            // Nodes drop old state. The units of today are most likely the same, and are marked.
+            Err(_) => TokenUnit {
+                current: true,
+                ..token_unit(client, token, "latest").await.ok()??
+            },
         };
-        let (decimals, symbol) = tokio::join!(read("0x313ce567"), read("0x95d89b41"));
-        let decimals = decode_decimals(&decimals.ok()?)?;
-        let symbol = symbol.ok().and_then(|b| decode_abi_string_or_bytes32(&b));
-        Some((token, (symbol.unwrap_or_else(|| token.short()), decimals)))
+        Some(((token, number), unit))
     });
     futures::future::join_all(lookups)
         .await
@@ -480,12 +490,38 @@ async fn token_units(
         .collect()
 }
 
+/// The units of a token at a block, `None` if the contract does not have any. An error if the
+/// node could not run the call.
+async fn token_unit(
+    client: &EthrexClient,
+    token: Address,
+    block: &str,
+) -> Result<Option<TokenUnit>, RpcError> {
+    let read = |selector: &str| {
+        let call = json!({ "to": token.to_hex_lower(), "data": selector });
+        client.eth_call_obj(call, block)
+    };
+    let (decimals, symbol) = tokio::join!(read("0x313ce567"), read("0x95d89b41"));
+    let decimals = match decimals {
+        Ok(answer) => decode_decimals(&answer),
+        // Execution reverted.
+        Err(RpcError::Rpc { code: 3, .. }) => None,
+        Err(err) => return Err(err),
+    };
+    let symbol = symbol.ok().and_then(|b| decode_abi_string_or_bytes32(&b));
+    Ok(decimals.map(|decimals| TokenUnit {
+        symbol: symbol.unwrap_or_else(|| token.short()),
+        decimals,
+        current: false,
+    }))
+}
+
 async fn address_detail(
     State(state): State<WebState>,
     Path(addr_str): Path<String>,
     Query(q): Query<PageParams>,
 ) -> Result<Response, Failed> {
-    let stats = state.store.get_stats().await.unwrap();
+    let stats = current_stats(&state).await;
     let Ok(addr) = addr_str.parse::<Address>() else {
         return Ok((
             StatusCode::NOT_FOUND,
@@ -530,7 +566,7 @@ async fn address_detail(
         .store
         .list_token_transfers(None, Some(addr), page_num, 25)
         .await?;
-    let units = token_units(&state.client, &transfers.items, None).await;
+    let units = token_units(&state.client, &transfers.items).await;
     let tab = q.tab.as_deref().unwrap_or("txs");
     Ok(pages::address_page(
         &stats,
@@ -602,7 +638,7 @@ async fn token_detail(
     Path(addr_str): Path<String>,
     Query(q): Query<PageParams>,
 ) -> Result<Response, Failed> {
-    let stats = state.store.get_stats().await.unwrap();
+    let stats = current_stats(&state).await;
     let Ok(addr) = addr_str.parse::<Address>() else {
         return Ok((
             StatusCode::NOT_FOUND,
@@ -626,7 +662,7 @@ async fn token_detail(
         .list_token_holders(addr, 50)
         .await
         .map_err(|err| format!("{err:#}"));
-    let units = token_units(&state.client, &transfers.items, None).await;
+    let units = token_units(&state.client, &transfers.items).await;
     let tab = q.tab.as_deref().unwrap_or("transfers");
     Ok(pages::token_page(
         &stats,
@@ -643,7 +679,7 @@ async fn token_detail(
 }
 
 async fn tokens_list(State(state): State<WebState>) -> Result<HtmlPage, Failed> {
-    let stats = state.store.get_stats().await.unwrap();
+    let stats = current_stats(&state).await;
     let tokens = state.store.list_tokens(100).await?;
     Ok(pages::tokens_list_page(&stats, &tokens))
 }
@@ -652,17 +688,17 @@ async fn tokentxns_list(
     State(state): State<WebState>,
     Query(q): Query<PageParams>,
 ) -> Result<HtmlPage, Failed> {
-    let stats = state.store.get_stats().await.unwrap();
+    let stats = current_stats(&state).await;
     let page = state
         .store
         .list_token_transfers(None, None, q.p.unwrap_or(1), 25)
         .await?;
-    let units = token_units(&state.client, &page.items, None).await;
+    let units = token_units(&state.client, &page.items).await;
     Ok(pages::tokentxns_page(&stats, &page, &units))
 }
 
 async fn beacon_status(State(state): State<WebState>) -> HtmlPage {
-    let stats = state.store.get_stats().await.unwrap();
+    let stats = current_stats(&state).await;
     let head = if let Some(beacon) = &state.beacon {
         beacon.fetch_head_header().await.ok()
     } else {
@@ -677,7 +713,7 @@ struct SimQuery {
 }
 
 async fn simulate_view(State(state): State<WebState>, Query(q): Query<SimQuery>) -> HtmlPage {
-    let stats = state.store.get_stats().await.unwrap();
+    let stats = current_stats(&state).await;
     let prefill = if let Some(h_str) = q.tx
         && let Ok(h) = h_str.parse::<H256>()
     {
@@ -692,22 +728,22 @@ async fn simulate_view(State(state): State<WebState>, Query(q): Query<SimQuery>)
 }
 
 async fn unit_converter(State(state): State<WebState>) -> HtmlPage {
-    let stats = state.store.get_stats().await.unwrap();
+    let stats = current_stats(&state).await;
     pages::unit_converter_page(&stats)
 }
 
 async fn gas_tracker(State(state): State<WebState>) -> HtmlPage {
-    let stats = state.store.get_stats().await.unwrap();
+    let stats = current_stats(&state).await;
     pages::gas_tracker_page(&stats)
 }
 
 async fn verify_contract(State(state): State<WebState>, Query(q): Query<PageParams>) -> HtmlPage {
-    let stats = state.store.get_stats().await.unwrap();
+    let stats = current_stats(&state).await;
     pages::verify_contract_page(&stats, q.a.as_deref())
 }
 
 async fn apis_docs(State(state): State<WebState>) -> HtmlPage {
-    let stats = state.store.get_stats().await.unwrap();
+    let stats = current_stats(&state).await;
     pages::apis_page(&stats)
 }
 
@@ -717,19 +753,19 @@ struct SearchParams {
 }
 
 async fn charts_page(State(state): State<WebState>) -> HtmlPage {
-    let stats = state.store.get_stats().await.unwrap();
+    let stats = current_stats(&state).await;
     let backend = state.store.backend_name();
     pages::charts_page(&stats, &backend)
 }
 
 async fn forked_blocks_list(State(state): State<WebState>) -> Result<HtmlPage, Failed> {
-    let stats = state.store.get_stats().await.unwrap();
+    let stats = current_stats(&state).await;
     let forked = state.store.list_forked_blocks(50).await?;
     Ok(pages::forked_blocks_page(&stats, &forked))
 }
 
 async fn blobs_explorer(State(state): State<WebState>) -> Result<HtmlPage, Failed> {
-    let stats = state.store.get_stats().await.unwrap();
+    let stats = current_stats(&state).await;
     let txs = state.store.list_txs(None, None, 1, 500).await?.items;
     let blob_txs: Vec<_> = txs
         .into_iter()
@@ -739,7 +775,7 @@ async fn blobs_explorer(State(state): State<WebState>) -> Result<HtmlPage, Faile
 }
 
 async fn pending_txs_list(State(state): State<WebState>) -> HtmlPage {
-    let stats = state.store.get_stats().await.unwrap();
+    let stats = current_stats(&state).await;
     let raw = state.client.get_pending_transactions(50).await;
     let items: Vec<pages::PendingTxView> = raw
         .into_iter()
@@ -767,7 +803,7 @@ async fn token_approval_checker(
     State(state): State<WebState>,
     Query(q): Query<PageParams>,
 ) -> HtmlPage {
-    let stats = state.store.get_stats().await.unwrap();
+    let stats = current_stats(&state).await;
     pages::token_approval_checker_page(&stats, q.a.as_deref())
 }
 
@@ -790,7 +826,7 @@ async fn advanced_filter_view(
     State(state): State<WebState>,
     Query(q): Query<AdvancedFilterParams>,
 ) -> Result<Response, Failed> {
-    let stats = state.store.get_stats().await.unwrap();
+    let stats = current_stats(&state).await;
     let addr_filter = q
         .address
         .as_deref()
@@ -940,12 +976,12 @@ async fn advanced_filter_view(
 }
 
 async fn push_tx_view(State(state): State<WebState>) -> HtmlPage {
-    let stats = state.store.get_stats().await.unwrap();
+    let stats = current_stats(&state).await;
     pages::push_tx_page(&stats)
 }
 
 async fn opcode_tool_view(State(state): State<WebState>, Query(q): Query<PageParams>) -> HtmlPage {
-    let stats = state.store.get_stats().await.unwrap();
+    let stats = current_stats(&state).await;
     pages::opcode_tool_page(&stats, q.a.as_deref())
 }
 
@@ -997,6 +1033,63 @@ async fn search_redirect(
             return Redirect::to(&format!("/token/{addr}")).into_response();
         }
     }
-    let stats = state.store.get_stats().await.unwrap();
+    let stats = current_stats(&state).await;
     (StatusCode::NOT_FOUND, pages::not_found_page(&stats, q)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Json, routing::post};
+    use serde_json::Value;
+
+    /// A token with six decimals until block 20 and eighteen after. The node has no state before
+    /// block 10, and the token does not exist before block 15.
+    async fn node(Json(req): Json<Value>) -> Json<Value> {
+        let block = req["params"][1].as_str().unwrap();
+        let number = match block {
+            "latest" => 100,
+            hex => quantity_u64(hex).unwrap(),
+        };
+        let decimals = if number <= 20 { 6 } else { 18 };
+        let answer = match req["params"][0]["data"].as_str().unwrap() {
+            "0x313ce567" => format!("0x{decimals:064x}"),
+            _ => format!("0x{:0<64}", hex::encode("TOK")),
+        };
+        Json(match number {
+            ..10 => json!({ "id": req["id"], "error": { "code": -32000, "message": "no state" } }),
+            10..15 => json!({ "id": req["id"], "result": "0x" }),
+            _ => json!({ "id": req["id"], "result": answer }),
+        })
+    }
+
+    #[tokio::test]
+    async fn units_are_those_of_the_block_of_each_transfer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route("/", post(node));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = Address([7; 20]);
+        let transfers: Vec<_> = [5, 12, 17, 30]
+            .into_iter()
+            .map(|block_number| TokenTransfer {
+                standard: TokenStandard::Erc20,
+                token_address: token,
+                from: Address::ZERO,
+                to: Address::ZERO,
+                amount_hex: "0x1".to_string(),
+                token_id_hex: None,
+                block_number,
+                tx_hash: H256::ZERO,
+                log_index: 0,
+                timestamp: 0,
+            })
+            .collect();
+        let units = token_units(&EthrexClient::from_url_or_ipc(&url), &transfers).await;
+        let shown = |block| units.get(&(token, block)).map(|u| (u.decimals, u.label()));
+        assert_eq!(shown(5), Some((18, "TOK (current units)".to_string())));
+        assert_eq!(shown(12), None);
+        assert_eq!(shown(17), Some((6, "TOK".to_string())));
+        assert_eq!(shown(30), Some((18, "TOK".to_string())));
+    }
 }

@@ -125,8 +125,9 @@ Every CLI flag can also be passed via environment variable:
 ### Data Backfill & Bulk Import CLI
 
 ```bash
-# Parallel historical block ingestion into ClickHouse, up to the finalized block
-ethrex-scan backfill --from-block 22000000 --to-block 22001000 --concurrency 16 --clickhouse-url "$CLICKHOUSE_URL"
+# Extend the ClickHouse ledger to older blocks. Run the explorer once before, and beside it if you like.
+# Stopping is safe, and running it again goes on from there.
+ethrex-scan backfill --from-block 22000000 --concurrency 16 --clickhouse-url "$CLICKHOUSE_URL"
 
 # Warm local PostgreSQL cache with Top Mainnet verified contracts (+ proxy implementations)
 ethrex-scan import-contracts --top-mainnet --postgres-url "$DATABASE_URL"
