@@ -180,12 +180,15 @@ pub fn page_shell(
                                 }
                                 span class="topbar-sep" {}
                             }
-                            span style="display:inline-flex;align-items:center;gap:5px;" {
-                                (icon_gas())
-                                "Gas: "
-                                a href="/gastracker" { strong { (gas_gwei) " Gwei" } }
+                            // The node has not said anything yet.
+                            @if stats.chain_id != 0 {
+                                span style="display:inline-flex;align-items:center;gap:5px;" {
+                                    (icon_gas())
+                                    "Gas: "
+                                    a href="/gastracker" { strong { (gas_gwei) " Gwei" } }
+                                }
+                                span class="topbar-sep" {}
                             }
-                            span class="topbar-sep" {}
                             span class="xsmall" title="LambdaClass Execution + Consensus Stack" {
                                 "Stack: "
                                 a href="/beacon" {

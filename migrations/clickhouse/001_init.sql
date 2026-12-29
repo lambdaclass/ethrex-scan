@@ -1,8 +1,7 @@
 CREATE DATABASE IF NOT EXISTS ethrex_scan;
 
 CREATE TABLE IF NOT EXISTS ethrex_scan.ledger_info (
-    version UInt32,
-    id      UUID DEFAULT generateUUIDv4()
+    version UInt32
 ) ENGINE = MergeTree()
 ORDER BY version;
 

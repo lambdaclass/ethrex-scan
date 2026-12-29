@@ -226,20 +226,25 @@ impl ClickHouseStore {
              empty database with --clickhouse-db"
         );
         self.execute_ddl(&format!(
-            "INSERT INTO {db}.ledger_info (version) VALUES ({LEDGER_FORMAT})"
+            "INSERT INTO {db}.ledger_info VALUES ({LEDGER_FORMAT})"
         ))
         .await
     }
 
-    /// What identifies this ledger, however its address is written.
+    /// What identifies this ledger, however its address is written. ClickHouse gives each database
+    /// an ID when it is created.
     pub async fn ledger_id(&self) -> Result<String> {
-        // Two processes that set up a new ledger at once can each have written a row.
         let sql = format!(
-            "SELECT min(toString(id)) AS id FROM {}.ledger_info",
+            "SELECT toString(uuid) AS id FROM system.databases WHERE name = '{}'",
             self.database
         );
         let rows = self.select_json_each_row::<ChIdRow>(&sql).await?;
-        let row = rows.into_iter().next().context("the ledger has no ID")?;
+        let row = rows.into_iter().next().context("the database is gone")?;
+        anyhow::ensure!(
+            row.id.bytes().any(|b| b != b'0' && b != b'-'),
+            "the ClickHouse database {} has no ID. Use one with the Atomic engine",
+            self.database
+        );
         Ok(row.id)
     }
 
@@ -338,8 +343,8 @@ impl ClickHouseStore {
     fn is_complete(&self) -> String {
         let db = &self.database;
         format!(
-            "block_number BETWEEN (SELECT min(block_number) FROM {db}.blocks) \
-                              AND (SELECT max(block_number) FROM {db}.blocks)"
+            "block_number BETWEEN (SELECT minOrNull(block_number) FROM {db}.blocks) \
+                              AND (SELECT maxOrNull(block_number) FROM {db}.blocks)"
         )
     }
 
@@ -1198,6 +1203,23 @@ mod tests {
         let store = ClickHouseStore::new(url, "scan_links".to_string());
         store.init_schema().await.unwrap();
         assert_eq!(store.check_ledger().await.unwrap(), None);
+        // Without any complete block, not even rows of block 0 are shown.
+        let (_, txs) = crate::test_data::block_with_transfer(0, 1);
+        let rows: Vec<_> = txs[0]
+            .token_transfers
+            .iter()
+            .map(token_transfer_to_ch_row)
+            .collect();
+        store
+            .insert_json_each_row("token_transfers", &rows)
+            .await
+            .unwrap();
+        let page = store
+            .query_token_transfers(None, None, 1, 25)
+            .await
+            .unwrap();
+        assert_eq!(page.total, Some(0));
+        store.rollback_ledger_from(0).await.unwrap();
         // Across a partition boundary, in descending order.
         let chain = |numbers: std::ops::RangeInclusive<u64>| {
             let blocks = numbers.rev().map(|n| {

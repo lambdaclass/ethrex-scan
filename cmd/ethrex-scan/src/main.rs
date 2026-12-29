@@ -6,7 +6,7 @@ use ethrex_scan_backfill::{
     BackfillOptions, TOP_MAINNET_CONTRACTS, import_contracts_from_jsonl,
     import_contracts_from_sourcify, import_labels_from_file, run_backfill,
 };
-use ethrex_scan_client::{EthlambdaClient, EthrexClient};
+use ethrex_scan_client::{EthlambdaClient, EthrexClient, redacted_url};
 use ethrex_scan_indexer::{Indexer, IndexerConfig};
 use ethrex_scan_primitives::{Address, LiveEvent, set_chain_id, set_external_lookups};
 use ethrex_scan_storage::{
@@ -149,7 +149,10 @@ async fn build_store(args: &Args) -> Result<Arc<HybridStore>> {
         .as_deref()
         .filter(|s| !s.trim().is_empty())
     {
-        info!("Enabling ClickHouse ledger backend ({ch_url})");
+        info!(
+            "Enabling ClickHouse ledger backend ({})",
+            redacted_url(ch_url)
+        );
         let ch = ClickHouseStore::new(ch_url.to_string(), args.clickhouse_db.clone());
         ch.init_schema().await.context("setting up ClickHouse")?;
         Some(ch)
@@ -188,6 +191,11 @@ async fn main() -> Result<()> {
         store.check_ledger().await.context("checking the ledger")?;
     }
 
+    let node = client.endpoint_label();
+    let beacon_label = match args.ethlambda_beacon.trim() {
+        "" => "none".to_string(),
+        url => redacted_url(url),
+    };
     let beacon = if args.ethlambda_beacon.trim().is_empty() {
         None
     } else {
@@ -237,7 +245,7 @@ async fn main() -> Result<()> {
 
     info!(
         "ethrex-scan listening on http://{} (EL: ethrex @ {}, CL: ethlambda @ {})",
-        args.bind, args.ethrex_rpc, args.ethlambda_beacon
+        args.bind, node, beacon_label
     );
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
     axum::serve(listener, app)

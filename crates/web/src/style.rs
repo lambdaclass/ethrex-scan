@@ -1361,7 +1361,8 @@ pub const INLINE_JS: &str = r##"
           block_tag: form.block_tag.value
         })
       });
-      var d = escapeHtml(await res.json());
+      var raw = await res.json();
+      var d = escapeHtml(raw);
       if (lat) lat.textContent = d.elapsed_ms + ' ms';
       var badge = d.ok
         ? '<span class="pill pill-success">✓ Success</span>'
@@ -1375,7 +1376,7 @@ pub const INLINE_JS: &str = r##"
       }
       html += '<div class="stat-label" style="margin-bottom:4px;">Return Data</div><div class="code-box">' + d.return_data + '</div>';
       if (d.trace) {
-        html += '<div class="stat-label" style="margin:12px 0 4px;">Call Trace</div><div class="code-box">' + JSON.stringify(d.trace, null, 2) + '</div>';
+        html += '<div class="stat-label" style="margin:12px 0 4px;">Call Trace</div><div class="code-box">' + escapeHtml(JSON.stringify(raw.trace, null, 2)) + '</div>';
       }
       if (out) out.innerHTML = html;
     } catch(err) {
@@ -1486,8 +1487,12 @@ pub const INLINE_JS: &str = r##"
         out.innerHTML = '<div class="warning-banner">' + d.error + '</div>';
         return false;
       }
+      var note = 'Searched blocks ' + d.from_block + ' to ' + d.to_block + ' and recent indexed approvals. Older ones are not listed.';
+      if (d.not_checked) {
+        note += ' <strong>' + d.not_checked + ' more were found, but their allowance could not be read.</strong>';
+      }
       if (!d.items || !d.items.length) {
-        out.innerHTML = '<div class="card card-body muted small">No active ERC-20 token approvals found in indexed history / recent 2,000 blocks for <code>' + d.owner + '</code>.</div>';
+        out.innerHTML = '<div class="card card-body muted small">No active ERC-20 approvals found for <code>' + d.owner + '</code>. ' + note + '</div>';
         return false;
       }
       var rows = d.items.map(function(it) {
@@ -1506,7 +1511,7 @@ pub const INLINE_JS: &str = r##"
       out.innerHTML =
         '<div class="card"><div class="card-header"><span>Active Allowances (' + d.count + ')</span><span class="xsmall muted">1-click wallet revoke calls approve(spender, 0)</span></div>' +
         '<div class="table-wrap"><table class="data-table"><thead><tr><th>Token</th><th>Approved Spender</th><th>Allowance</th><th>Updated Block</th><th>Action</th></tr></thead><tbody>' +
-        rows + '</tbody></table></div></div>';
+        rows + '</tbody></table></div><div class="card-body muted small">' + note + '</div></div>';
     } catch(err) {
       out.innerHTML = '<div class="warning-banner">Scan failed: ' + escapeHtml(String(err)) + '</div>';
     }

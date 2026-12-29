@@ -439,7 +439,15 @@ impl ExplorerStore for MemoryStore {
     }
 
     async fn upsert_token_info(&self, info: TokenInfo) -> Result<()> {
-        self.inner.write().tokens.insert(info.address, info);
+        let mut guard = self.inner.write();
+        // The count belongs to the index, which may have moved on since `info` was read.
+        let known = guard.tokens.get(&info.address);
+        let transfers_count = known.map_or(0, |t| t.transfers_count);
+        let info = TokenInfo {
+            transfers_count,
+            ..info
+        };
+        guard.tokens.insert(info.address, info);
         Ok(())
     }
 
