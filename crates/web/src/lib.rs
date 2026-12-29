@@ -244,6 +244,7 @@ impl From<anyhow::Error> for Failed {
 
 impl IntoResponse for Failed {
     fn into_response(self) -> Response {
+        tracing::warn!("A page could not be shown: {:#}", self.0);
         // The page itself says what is wrong.
         let stats = ChainStats {
             index_error: None,
