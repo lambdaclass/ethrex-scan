@@ -1289,6 +1289,14 @@ pub const INLINE_JS: &str = r##"
 
   // EIP-6963 / window.ethereum Wallet Connect + Interactive Write Contract
   var connectedAccount = null;
+
+  // Exact, because a number would round the last digits of what is sent.
+  function parseEther(text) {
+    var parts = /^(\d*)(?:\.(\d{0,18}))?$/.exec(text);
+    if (!parts || !(parts[1] || parts[2])) return null;
+    return BigInt((parts[1] || '0') + (parts[2] || '').padEnd(18, '0'));
+  }
+
   window.connectWallet = async function() {
     var statusEl = document.getElementById('wallet-status');
     if (!window.ethereum) {
@@ -1333,8 +1341,10 @@ pub const INLINE_JS: &str = r##"
       var enc = await res.json();
       if (!enc.ok) { out.textContent = 'Encode error: ' + enc.error; return false; }
       var txParams = { from: connectedAccount, to: enc.to, data: enc.data };
-      if (valueEth && parseFloat(valueEth) > 0) {
-        txParams.value = '0x' + BigInt(Math.round(parseFloat(valueEth) * 1e18)).toString(16);
+      if (valueEth.trim()) {
+        var wei = parseEther(valueEth.trim());
+        if (wei === null) { out.textContent = 'Not an amount of ETH: ' + valueEth; return false; }
+        if (wei > 0n) txParams.value = '0x' + wei.toString(16);
       }
       out.textContent = 'Waiting for wallet signature...';
       var txHash = await window.ethereum.request({ method: 'eth_sendTransaction', params: [txParams] });
@@ -1366,11 +1376,11 @@ pub const INLINE_JS: &str = r##"
       if (lat) lat.textContent = d.elapsed_ms + ' ms';
       var badge = d.ok
         ? '<span class="pill pill-success">✓ Success</span>'
-        : '<span class="pill pill-fail">✕ Reverted</span>';
+        : '<span class="pill pill-fail">✕ ' + (d.reverted ? 'Reverted' : 'Not executed') + '</span>';
       var html = '<div style="display:flex;gap:8px;align-items:center;margin-bottom:12px;">' + badge +
         (d.gas_estimate ? '<span class="pill">Gas Estimate: ' + d.gas_estimate.toLocaleString() + '</span>' : '') + '</div>';
       if (d.decoded_revert) {
-        html += '<div class="warning-banner" style="margin-bottom:10px;">Revert: ' + d.decoded_revert + '</div>';
+        html += '<div class="warning-banner" style="margin-bottom:10px;">' + (d.reverted ? 'Revert: ' : '') + d.decoded_revert + '</div>';
       } else if (d.error) {
         html += '<div class="warning-banner" style="margin-bottom:10px;">' + d.error + '</div>';
       }
@@ -1504,13 +1514,13 @@ pub const INLINE_JS: &str = r##"
           '<td><a href="/token/' + it.token + '"><strong>' + it.token_symbol + '</strong></a><div class="xsmall mono muted">' + it.token.slice(0,14) + '...</div></td>' +
           '<td><a class="mono small" href="/address/' + it.spender + '">' + spenderTxt + '</a></td>' +
           '<td>' + badge + '</td>' +
-          '<td class="mono small">#' + it.last_updated_block + '</td>' +
+          '<td class="mono small">#' + it.last_approval_block + '</td>' +
           '<td><button type="button" class="fn-btn" style="margin:0;padding:4px 10px;font-size:0.75rem;" onclick="revokeApproval(\'' + it.token + '\',\'' + it.spender + '\',this)">Revoke</button></td>' +
         '</tr>';
       }).join('');
       out.innerHTML =
         '<div class="card"><div class="card-header"><span>Active Allowances (' + d.count + ')</span><span class="xsmall muted">1-click wallet revoke calls approve(spender, 0)</span></div>' +
-        '<div class="table-wrap"><table class="data-table"><thead><tr><th>Token</th><th>Approved Spender</th><th>Allowance</th><th>Updated Block</th><th>Action</th></tr></thead><tbody>' +
+        '<div class="table-wrap"><table class="data-table"><thead><tr><th>Token</th><th>Approved Spender</th><th>Allowance</th><th>Last Approval Event</th><th>Action</th></tr></thead><tbody>' +
         rows + '</tbody></table></div><div class="card-body muted small">' + note + '</div></div>';
     } catch(err) {
       out.innerHTML = '<div class="warning-banner">Scan failed: ' + escapeHtml(String(err)) + '</div>';

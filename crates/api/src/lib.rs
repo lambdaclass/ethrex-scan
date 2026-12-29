@@ -1195,7 +1195,8 @@ async fn api_token_approvals(
             for log in logs {
                 if is_erc20(&log.topics) && log.topics[1].as_address() == owner {
                     let pair = (log.address, log.topics[2].as_address());
-                    pairs.entry(pair).or_insert(log.block_number);
+                    let last = pairs.entry(pair).or_default();
+                    *last = log.block_number.max(*last);
                 }
             }
         }
@@ -1224,7 +1225,8 @@ async fn api_token_approvals(
             .as_deref()
             .and_then(|n| quantity_u64(n).ok());
         let pair = (log.address, log.topics[2].as_address());
-        pairs.insert(pair, number.unwrap_or(head));
+        let last = pairs.entry(pair).or_default();
+        *last = number.unwrap_or(head).max(*last);
     }
 
     // The newest first, so that a cut leaves out the oldest.
@@ -1235,8 +1237,8 @@ async fn api_token_approvals(
     for ((token, spender), block_number) in pairs.into_iter().take(MAX_ALLOWANCES) {
         let allow_hex = match state.client.erc20_allowance(token, owner, spender).await {
             Ok(Some(allowance)) => allowance,
-            Ok(None) => continue,
-            Err(_) => {
+            // Only an answer of zero means that there is no allowance.
+            Ok(None) | Err(_) => {
                 not_checked += 1;
                 continue;
             }
@@ -1273,7 +1275,8 @@ async fn api_token_approvals(
             "allowance_hex": allow_hex,
             "allowance_formatted": formatted,
             "is_unlimited": is_unlimited,
-            "last_updated_block": block_number,
+            // Spending an allowance also changes it, often without an event.
+            "last_approval_block": block_number,
         }));
     }
 

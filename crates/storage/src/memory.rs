@@ -6,7 +6,7 @@ use ethrex_scan_primitives::{
     TokenInfo, TokenStandard, TokenTransfer, Transaction, format_utc_date, lookup_known_token,
 };
 use parking_lot::RwLock;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 struct Inner {
     blocks_by_num: BTreeMap<u64, Block>,
@@ -204,8 +204,7 @@ impl ExplorerStore for MemoryStore {
                 }
             }
         }
-        let valid_hashes: std::collections::HashSet<H256> =
-            guard.txs_by_hash.keys().copied().collect();
+        let valid_hashes: HashSet<H256> = guard.txs_by_hash.keys().copied().collect();
         guard.tx_order.retain(|h| valid_hashes.contains(h));
         for list in guard.txs_by_address.values_mut() {
             list.retain(|h| valid_hashes.contains(h));
@@ -350,8 +349,17 @@ impl ExplorerStore for MemoryStore {
 
     async fn insert_internal_txs(&self, txs: Vec<InternalTx>) -> Result<()> {
         let mut guard = self.inner.write();
+        // Two requests can trace the same transaction at once. Its calls are always stored
+        // together, so what is there is complete.
+        let known: HashSet<H256> = txs
+            .iter()
+            .map(|t| t.tx_hash)
+            .filter(|hash| guard.internal_by_tx.contains_key(hash))
+            .collect();
         for tx in txs {
-            guard.index_internal_tx(tx);
+            if !known.contains(&tx.tx_hash) {
+                guard.index_internal_tx(tx);
+            }
         }
         Ok(())
     }
@@ -498,5 +506,35 @@ impl ExplorerStore for MemoryStore {
     async fn update_stats(&self, update: StatsUpdate) -> Result<()> {
         update(&mut self.inner.write().stats);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_calls_of_a_transaction_are_stored_once() {
+        let store = MemoryStore::new();
+        let call = |id: &str| InternalTx {
+            block_number: 1,
+            tx_hash: H256([1; 32]),
+            trace_id: id.to_string(),
+            call_type: "CALL".to_string(),
+            from: Address::ZERO,
+            to: None,
+            value_wei: 0,
+            gas: 0,
+            gas_used: 0,
+            is_error: false,
+            error: None,
+            timestamp: 0,
+        };
+        for _ in 0..2 {
+            let calls = vec![call("0"), call("1")];
+            store.insert_internal_txs(calls).await.unwrap();
+        }
+        let page = store.list_internal_txs(None, None, 1, 25).await.unwrap();
+        assert_eq!(page.total, Some(2));
     }
 }

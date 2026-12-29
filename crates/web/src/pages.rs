@@ -1561,7 +1561,7 @@ fn render_abi_interaction(
                 }
                 div class="fn-card-body" {
                     form data-target=(target_addr) data-abi=(abi_addr) data-sig=(f.signature)
-                         onsubmit=(if is_write { "return writeContractFn(this)" } else { "return queryContractFn(this)" }) {
+                         onsubmit=(if is_write { "event.preventDefault(); writeContractFn(this)" } else { "event.preventDefault(); queryContractFn(this)" }) {
                         @if is_write && f.state_mutability == "payable" {
                             div style="margin-bottom:8px;" {
                                 label class="xsmall muted" { "payableAmount (ETH)" }
@@ -2150,7 +2150,7 @@ pub fn verify_contract_page(stats: &ChainStats, prefill_addr: Option<&str>) -> H
             }
             div class="feed-grid" {
                 div class="card card-body" {
-                    form onsubmit="return submitVerifyContract(this)" {
+                    form onsubmit="event.preventDefault(); submitVerifyContract(this)" {
                         div style="margin-bottom:12px;" {
                             div class="stat-label" { "Contract Address" }
                             input name="contractaddress" type="text" class="fn-input" required
@@ -2284,7 +2284,7 @@ pub fn simulate_page(stats: &ChainStats, prefill_tx: Option<&Transaction>) -> Ht
 
             div class="feed-grid" style="margin-top:0;" {
                 div class="card card-body" {
-                    form id="sim-form" onsubmit="return runSimulation(this)" {
+                    form id="sim-form" onsubmit="event.preventDefault(); runSimulation(this)" {
                         div style="margin-bottom:12px;" {
                             div class="stat-label" { "From (Caller Address)" }
                             input name="from" type="text" class="fn-input" value=(from);
@@ -2697,7 +2697,7 @@ pub fn token_approval_checker_page(stats: &ChainStats, prefill: Option<&str>) ->
             }
 
             div class="card card-body" style="margin-bottom:16px;" {
-                form onsubmit="return checkApprovals(this)" style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;" {
+                form onsubmit="event.preventDefault(); checkApprovals(this)" style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;" {
                     input name="address" type="text" class="fn-input" required
                         value=(prefill.unwrap_or(""))
                         placeholder="Enter wallet address (0x...)"
@@ -2835,7 +2835,7 @@ pub fn push_tx_page(stats: &ChainStats) -> HtmlPage {
                 }
             }
             div class="card card-body" style="max-width:780px;" {
-                form onsubmit="return broadcastRawTx(this)" {
+                form onsubmit="event.preventDefault(); broadcastRawTx(this)" {
                     div style="margin-bottom:12px;" {
                         div class="stat-label" { "Signed Transaction Hex (0x...)" }
                         textarea name="raw_tx" rows="6" class="fn-input" required
@@ -2865,7 +2865,7 @@ pub fn opcode_tool_page(stats: &ChainStats, prefill_addr: Option<&str>) -> HtmlP
 
             div class="feed-grid" {
                 div class="card card-body" {
-                    form onsubmit="return runDisassemble(this)" {
+                    form onsubmit="event.preventDefault(); runDisassemble(this)" {
                         div style="margin-bottom:12px;" {
                             div class="stat-label" { "Contract Address (Optional — fetches live bytecode from ethrex)" }
                             input name="address" type="text" class="fn-input"
@@ -2937,4 +2937,21 @@ pub fn not_found_page(stats: &ChainStats, query: &str) -> HtmlPage {
         }
     };
     page_shell("Not Found", stats, "", true, body)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn forms_do_not_wait_for_a_promise_to_cancel_the_submission() {
+        // The handlers are async, so `return handler(this)` returns a promise, which counts as
+        // true and lets the browser reload the page.
+        let source = include_str!("pages.rs");
+        let attribute = ["onsubmit", "="].concat();
+        let forms: Vec<_> = source.lines().filter(|l| l.contains(&attribute)).collect();
+        assert_eq!(forms.len(), 6);
+        for form in forms {
+            assert!(form.contains("event.preventDefault(); "), "{form}");
+            assert!(!form.contains("return "), "{form}");
+        }
+    }
 }

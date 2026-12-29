@@ -195,12 +195,29 @@ pub struct SimulationRequest {
 #[derive(Debug, Clone, Serialize)]
 pub struct SimulationResult {
     pub ok: bool,
+    /// The call ran and reverted. If neither this nor `ok` is set, it did not run.
+    pub reverted: bool,
     pub gas_estimate: Option<u64>,
     pub return_data: String,
     pub decoded_revert: Option<String>,
     pub error: Option<String>,
     pub trace: Option<CallTrace>,
     pub elapsed_ms: u64,
+}
+
+impl SimulationResult {
+    fn not_executed(error: String) -> Self {
+        Self {
+            ok: false,
+            reverted: false,
+            gas_estimate: None,
+            return_data: "0x".to_string(),
+            decoded_revert: None,
+            error: Some(error),
+            trace: None,
+            elapsed_ms: 0,
+        }
+    }
 }
 
 /// Executes a live transaction simulation against `ethrex` (`eth_call` + `eth_estimateGas` + `debug_traceCall`).
@@ -232,10 +249,14 @@ pub async fn simulate_transaction(
         let trimmed = val.trim();
         let hex_val = if trimmed.starts_with("0x") {
             trimmed.to_string()
-        } else if let Ok(v) = trimmed.parse::<u128>() {
-            format!("0x{v:x}")
         } else {
-            "0x0".to_string()
+            match trimmed.parse::<u128>() {
+                Ok(v) => format!("0x{v:x}"),
+                Err(_) => {
+                    let error = format!("the value is not a number of wei: {trimmed}");
+                    return SimulationResult::not_executed(error);
+                }
+            }
         };
         call_obj.insert("value".into(), json!(hex_val));
     }
@@ -252,7 +273,7 @@ pub async fn simulate_transaction(
     let obj_val = serde_json::Value::Object(call_obj);
     let (call_res, gas_res, trace_res) = tokio::join!(
         client.eth_call_obj(obj_val.clone(), &block_tag),
-        client.estimate_gas(obj_val.clone()),
+        client.estimate_gas(obj_val.clone(), &block_tag),
         client.debug_trace_call(obj_val, &block_tag),
     );
 
@@ -263,6 +284,7 @@ pub async fn simulate_transaction(
     match call_res {
         Ok(ret_bytes) => SimulationResult {
             ok: true,
+            reverted: false,
             gas_estimate,
             return_data: format!("0x{}", hex::encode(&ret_bytes)),
             decoded_revert: None,
@@ -275,6 +297,8 @@ pub async fn simulate_transaction(
             let decoded_revert = extract_revert_from_rpc_err(&err);
             SimulationResult {
                 ok: false,
+                // Everything else is a problem of the node or of the request.
+                reverted: matches!(err, RpcError::Rpc { code: 3, .. }),
                 gas_estimate,
                 return_data: "0x".to_string(),
                 decoded_revert,
