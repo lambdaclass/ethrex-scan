@@ -447,20 +447,19 @@ pub fn render_sparkline_svg(history: &[DailyStat]) -> Markup {
 
 pub fn render_pager<T>(base_url: &str, result: &PageResult<T>) -> Markup {
     let sep = if base_url.contains('?') { "&" } else { "?" };
-    let (page, last) = (result.page, result.total_pages());
+    let (page, last) = (result.page, result.last_page());
     let link = |to: usize, text: &str, enabled: bool| {
         html! {
             a href=(format!("{base_url}{sep}p={to}")) class=(if enabled { "" } else { "disabled" }) { (text) }
         }
     };
-    let exact = result.exact_total().is_some();
     html! {
         div class="pager" {
             (link(1, "First", page > 1))
             (link(page.saturating_sub(1).max(1), "‹", page > 1))
-            span class="num" { "Page " (page) @if exact { " of " (last) } }
-            (link((page + 1).min(last), "›", page < last))
-            @if exact { (link(last, "Last", page < last)) }
+            span class="num" { "Page " (page) @if let Some(last) = last { " of " (last) } }
+            (link(page.saturating_add(1), "›", result.has_more))
+            @if let Some(last) = last { (link(last, "Last", result.has_more)) }
         }
     }
 }

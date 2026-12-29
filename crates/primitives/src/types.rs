@@ -355,6 +355,21 @@ pub struct TokenInfo {
     pub transfers_count: u64,
 }
 
+impl TokenInfo {
+    /// A token whose contract has not been asked yet.
+    pub fn unknown(address: Address, standard: TokenStandard) -> Self {
+        Self {
+            address,
+            standard,
+            name: format!("Token {}", address.short()),
+            symbol: "TOKEN".to_string(),
+            decimals: 18,
+            total_supply_hex: None,
+            transfers_count: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContractSourceFile {
     pub path: String,

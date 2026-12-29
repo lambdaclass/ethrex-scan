@@ -172,109 +172,74 @@ impl Indexer {
             .ledger_tail(IndexedChain::DEPTH)
             .await
             .context("reading the stored blocks")?;
-        indexed.restored = true;
         let Some(tail) = tail else {
+            indexed.restored = true;
             return Ok(());
         };
-        indexed.durable = true;
-        // Two forks can be mixed in a ledger that an older version or a backfill wrote. From the
-        // first block that is not the child of the one before it, nothing can be relied on.
-        let broken = tail
-            .windows(2)
-            .find(|w| w[1].number == w[0].number + 1 && w[1].parent_hash != w[0].hash)
-            .map(|w| w[1].number);
-        if let Some(number) = broken {
-            warn!("Stored block {number} is not the child of the one before it");
+        // The rest of the indexer relies on a ledger being one chain without gaps.
+        let range = self.store.check_ledger().await?;
+        if let Some(range) = range {
+            info!(
+                "The ledger has blocks {}..={}",
+                range.first.number, range.last.number
+            );
         }
         indexed.blocks = tail.iter().map(|b| (b.number, b.hash)).collect();
         // The run may have stopped in the middle of the block after the last one. Without any
         // complete block, all there can be is the rest of the first one.
-        let unfinished = tail.last().map_or(0, |b| b.number + 1);
-        indexed.rollback_from = Some(broken.unwrap_or(unfinished));
-        if let Some(tip) = tail.last() {
-            info!("The ledger goes up to block {}", tip.number);
-        }
+        indexed.rollback_from = Some(tail.last().map_or(0, |b| b.number + 1));
+        indexed.durable = true;
+        indexed.restored = true;
         Ok(())
     }
 
-    /// Goes back to the newest indexed block that is still canonical, and deletes everything after
-    /// it. Nothing is deleted before such a block is found.
+    /// Deletes the blocks after the newest indexed one that is still canonical. That takes a
+    /// block for which the node has another hash. A node that merely has fewer blocks is behind,
+    /// and says nothing about the ones that it does not have yet.
     async fn take_back_reorged_blocks(&self, indexed: &mut IndexedChain, head: u64) -> Result<()> {
-        // What has to go anyway says nothing about the chain.
-        let trusted = match indexed.rollback_from {
-            Some(from) => indexed.blocks.partition_point(|(number, _)| *number < from),
-            None => indexed.blocks.len(),
-        };
-        if let Some(&(tip, _)) = indexed.blocks[..trusted].last()
-            && tip > head
-        {
-            // A node that is starting can report an old head for a moment.
-            indexed.passes_behind += 1;
-            ensure!(
-                !indexed.durable || indexed.passes_behind > IndexedChain::PASSES_BEHIND,
-                "the node is at block {head}, behind the index at {tip}"
-            );
-        } else {
-            indexed.passes_behind = 0;
-        }
-
-        let mut kept = trusted;
+        let blocks = &indexed.blocks;
+        let comparable = blocks.partition_point(|(number, _)| *number <= head);
+        let mut kept = comparable;
         while let Some(i) = kept.checked_sub(1) {
-            let (number, hash) = indexed.blocks[i];
-            if number <= head && self.canonical_hash(number).await? == hash {
-                // Blocks before a gap can be from another fork than those after it.
-                match self.fork_before_gap(&indexed.blocks[..kept]).await? {
-                    Some(bad) => {
-                        kept = bad;
-                        continue;
-                    }
-                    None => break,
-                }
+            let (number, hash) = blocks[i];
+            if self.canonical_hash(number).await? == hash {
+                break;
             }
             kept = i;
         }
-        let from = match kept.checked_sub(1) {
-            Some(i) if kept < trusted => Some(indexed.blocks[i].0 + 1),
-            // Nothing was taken back, but there can be an unfinished block.
-            _ if kept == trusted => indexed.rollback_from,
-            _ => {
-                // More likely another chain, or a node that is behind, than such a deep reorg.
-                ensure!(
-                    !indexed.durable,
-                    "none of the {} newest stored blocks is on the chain of the node, whose head \
-                     is {head}. If this is intended, use an empty database",
-                    indexed.blocks.len()
-                );
-                Some(0)
+
+        if let Some(&(tip, _)) = blocks.last() {
+            let diverged = kept < comparable;
+            // Without a ledger, a development node that has started over is followed at once.
+            let started_over = comparable == 0 && !indexed.durable;
+            if comparable < blocks.len() && !diverged && !started_over {
+                bail!("the node is at block {head}, behind the index at {tip}. Waiting for it");
             }
-        };
-        let Some(from) = from else {
-            return Ok(());
-        };
+            // More likely another chain than such a deep reorg.
+            ensure!(
+                kept > 0 || !indexed.durable,
+                "none of the {comparable} newest stored blocks up to {head} is on the chain of the \
+                 node. If this is intended, use an empty database"
+            );
+            if diverged || started_over {
+                let from = kept.checked_sub(1).map_or(0, |i| blocks[i].0 + 1);
+                warn!("Reorg: taking back the indexed blocks from {from} on");
+                indexed.rollback_from = Some(from);
+            }
+        }
+
         // Stays set until the rollback succeeds. An interrupted one has to be repeated, even if
         // the old fork is canonical again by then.
-        indexed.rollback_from = Some(from);
-        if kept < trusted {
-            warn!("Reorg: taking back the indexed blocks from {from} on");
-        }
+        let Some(from) = indexed.rollback_from else {
+            return Ok(());
+        };
+        indexed.blocks.retain(|(number, _)| *number < from);
         self.store
             .rollback_from_block(from)
             .await
             .with_context(|| format!("rolling back from block {from}"))?;
-        indexed.blocks.truncate(kept);
         indexed.rollback_from = None;
         Ok(())
-    }
-
-    /// The index of the first block that is right before a gap in `blocks` and not canonical.
-    async fn fork_before_gap(&self, blocks: &[(u64, H256)]) -> Result<Option<usize>> {
-        for (i, pair) in blocks.windows(2).enumerate() {
-            let ((number, hash), (next, _)) = (pair[0], pair[1]);
-            if next != number + 1 && self.canonical_hash(number).await? != hash {
-                return Ok(Some(i));
-            }
-        }
-        Ok(None)
     }
 
     /// The hash that the node has at a height up to its head. Not having the block says nothing
@@ -356,7 +321,7 @@ impl Indexer {
 /// What the indexer knows about its own progress.
 #[derive(Default)]
 struct IndexedChain {
-    /// Number and hash of the newest indexed blocks, oldest first. Only a backfill leaves gaps.
+    /// Number and hash of the newest indexed blocks, oldest first and without gaps.
     blocks: Vec<(u64, H256)>,
     /// Everything from this block on has to be deleted before indexing goes on.
     rollback_from: Option<u64>,
@@ -366,16 +331,11 @@ struct IndexedChain {
     restored: bool,
     /// The index outlives this process.
     durable: bool,
-    /// Passes in a row in which the node was behind the index.
-    passes_behind: u32,
 }
 
 impl IndexedChain {
     /// Blocks to remember, which is also the deepest reorg that can be followed.
     const DEPTH: usize = 1024;
-
-    /// Passes to wait for a node that is behind before its lower head is believed.
-    const PASSES_BEHIND: u32 = 10;
 
     fn tip(&self) -> Option<(u64, H256)> {
         self.blocks.last().copied()

@@ -1,4 +1,4 @@
-use crate::{PageResult, StoredBlock, holders};
+use crate::{LedgerRange, PageResult, StoredBlock, holders, page_bounds};
 use anyhow::{Context, Result};
 use ethrex_scan_primitives::{
     Address, Block, DailyStat, H256, InternalTx, LogEntry, TokenHolder, TokenStandard,
@@ -20,6 +20,7 @@ pub struct ClickHouseStore {
     database: String,
     http: reqwest::Client,
     summary: Mutex<Option<(Instant, LedgerSummary)>>,
+    activity: Mutex<Option<(Instant, usize, Vec<TokenActivity>)>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -116,6 +117,36 @@ struct ChDailyStatRow {
 }
 
 #[derive(Deserialize)]
+struct ChFormatRow {
+    version: u32,
+    blocks: u64,
+}
+
+#[derive(Deserialize)]
+struct ChLinksRow {
+    blocks: u64,
+    broken: u64,
+    first_broken: u64,
+}
+
+#[derive(Deserialize)]
+struct ChTokenActivityRow {
+    token_address: String,
+    standard: String,
+    transfers: u64,
+}
+
+/// How often a token was transferred.
+#[derive(Debug, Clone)]
+pub struct TokenActivity {
+    pub address: Address,
+    pub standard: TokenStandard,
+    pub transfers: u64,
+}
+
+const ACTIVITY_MAX_AGE: Duration = Duration::from_secs(30);
+
+#[derive(Deserialize)]
 struct ChCountsRow {
     blocks: u64,
     txs: u64,
@@ -131,26 +162,11 @@ pub struct LedgerSummary {
 
 const SUMMARY_MAX_AGE: Duration = Duration::from_secs(5);
 
-/// Makes a page of `rows`, which were read with one row more than the page has. That row says that
-/// there is a next page, but not how many.
-fn page_of<R, T>(
-    rows: Vec<R>,
-    convert: impl Fn(R) -> T,
-    page: usize,
-    page_size: usize,
-) -> PageResult<T> {
-    let page = page.max(1);
-    let total = (page - 1) * page_size + rows.len();
-    let has_unknown_rest = rows.len() > page_size;
-    let items = rows.into_iter().take(page_size).map(convert).collect();
-    PageResult {
-        items,
-        total,
-        has_unknown_rest,
-        page,
-        page_size,
-    }
-}
+/// The way blocks are written. Raise it when a ledger from before cannot be trusted any more.
+const LEDGER_FORMAT: u32 = 2;
+
+/// Blocks per partition of `blocks`, as in the migration.
+const PARTITION_BLOCKS: u64 = 1_000_000;
 
 /// The `status` column: 0 failed, 1 succeeded, 2 not known.
 fn status_code(status: Option<bool>) -> u8 {
@@ -169,6 +185,7 @@ impl ClickHouseStore {
             database,
             http,
             summary: Mutex::new(None),
+            activity: Mutex::new(None),
         }
     }
 
@@ -182,7 +199,31 @@ impl ClickHouseStore {
             }
             self.execute_ddl(trimmed).await?;
         }
-        Ok(())
+        self.check_format().await
+    }
+
+    /// Refuses a ledger that an older version has written. Those could mix two forks, and nothing
+    /// in them says so.
+    async fn check_format(&self) -> Result<()> {
+        let db = &self.database;
+        let sql = format!(
+            "SELECT (SELECT max(version) FROM {db}.ledger_format) AS version, \
+                    (SELECT count() FROM {db}.blocks) AS blocks"
+        );
+        let rows = self.select_json_each_row::<ChFormatRow>(&sql).await?;
+        let found = rows.first().context("ClickHouse returned no format")?;
+        if found.version == LEDGER_FORMAT {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            found.version == 0 && found.blocks == 0,
+            "the ClickHouse database {db} was written by another version of ethrex-scan. Use an \
+             empty database with --clickhouse-db"
+        );
+        self.execute_ddl(&format!(
+            "INSERT INTO {db}.ledger_format VALUES ({LEDGER_FORMAT})"
+        ))
+        .await
     }
 
     pub async fn ping(&self) -> bool {
@@ -222,7 +263,11 @@ impl ClickHouseStore {
         let resp = self
             .http
             .post(&self.url)
-            .query(&[("query", query.as_str())])
+            .query(&[
+                ("query", query.as_str()),
+                // Newer servers collect inserts for a while by default, which only delays them.
+                ("async_insert", "0"),
+            ])
             .body(body)
             .send()
             .await?;
@@ -261,27 +306,41 @@ impl ClickHouseStore {
             .collect()
     }
 
-    /// Writes a block plus all transactions, address indices, token transfers, and logs into ClickHouse
-    /// without mutating the internal hot memory cache (used by `HybridStore` & `BackfillRunner`).
     pub async fn write_block_ledger(&self, block: &Block, txs: &[Transaction]) -> Result<()> {
-        let ch_block = ChBlockRow {
-            block_number: block.number,
-            block_hash: block.hash.to_hex(),
-            parent_hash: block.parent_hash.to_hex(),
-            timestamp: block.timestamp,
-            miner: block.miner.to_hex_lower(),
-            gas_limit: block.gas_limit,
-            gas_used: block.gas_used,
-            base_fee_per_gas: block.base_fee_per_gas.unwrap_or(0) as u64,
-            tx_count: block.tx_count,
-            extra_data: block.extra_data_utf8(),
-        };
-        let mut ch_txs = Vec::with_capacity(txs.len());
-        let mut ch_addr_txs = Vec::with_capacity(txs.len() * 2);
+        self.write_blocks([(block, txs)].into_iter()).await
+    }
+
+    /// Writes blocks with everything that belongs to them. The rows in `blocks` go last, and in
+    /// one insert, which ClickHouse does completely or not at all within a partition. So a block
+    /// that has its row is complete.
+    async fn write_blocks<'a>(
+        &self,
+        blocks: impl Iterator<Item = (&'a Block, &'a [Transaction])>,
+    ) -> Result<()> {
+        let mut ch_blocks = Vec::new();
+        let mut ch_txs = Vec::new();
+        let mut ch_addr_txs = Vec::new();
         let mut ch_transfers = Vec::new();
         let mut ch_logs = Vec::new();
 
-        for tx in txs {
+        let mut all_txs = Vec::new();
+        for (block, txs) in blocks {
+            ch_blocks.push(ChBlockRow {
+                block_number: block.number,
+                block_hash: block.hash.to_hex(),
+                parent_hash: block.parent_hash.to_hex(),
+                timestamp: block.timestamp,
+                miner: block.miner.to_hex_lower(),
+                gas_limit: block.gas_limit,
+                gas_used: block.gas_used,
+                base_fee_per_gas: u64::try_from(block.base_fee_per_gas.unwrap_or(0))
+                    .context("the base fee does not fit into the ledger")?,
+                tx_count: block.tx_count,
+                extra_data: block.extra_data_utf8(),
+            });
+            all_txs.extend(txs);
+        }
+        for tx in all_txs {
             ch_txs.push(ChTxRow {
                 block_number: tx.block_number,
                 tx_index: tx.tx_index,
@@ -362,8 +421,7 @@ impl ClickHouseStore {
         self.insert_json_each_row("token_transfers", &ch_transfers)
             .await?;
         self.insert_json_each_row("logs", &ch_logs).await?;
-        // The row in `blocks` goes last. It says that the rest of the block is complete.
-        self.insert_json_each_row("blocks", &[ch_block]).await
+        self.insert_json_each_row("blocks", &ch_blocks).await
     }
 
     pub async fn write_internal_traces(&self, txs: &[InternalTx]) -> Result<()> {
@@ -420,7 +478,8 @@ impl ClickHouseStore {
         page: usize,
         page_size: usize,
     ) -> Result<PageResult<TokenTransfer>> {
-        let offset = (page.max(1) - 1) * page_size;
+        let (page, page_size) = page_bounds(page, page_size);
+        let offset = (page - 1).saturating_mul(page_size);
         let mut clauses = Vec::new();
         if let Some(tok) = token_filter {
             clauses.push(format!("token_address = '{}'", tok.to_hex_lower()));
@@ -444,7 +503,11 @@ impl ClickHouseStore {
         let rows = self
             .select_json_each_row::<ChTokenTransferRow>(&sql)
             .await?;
-        Ok(page_of(rows, ch_row_to_token_transfer, page, page_size))
+        Ok(PageResult::from_rows(
+            rows.into_iter().map(ch_row_to_token_transfer).collect(),
+            page,
+            page_size,
+        ))
     }
 
     pub async fn query_internal_txs(
@@ -454,7 +517,8 @@ impl ClickHouseStore {
         page: usize,
         page_size: usize,
     ) -> Result<PageResult<InternalTx>> {
-        let offset = (page.max(1) - 1) * page_size;
+        let (page, page_size) = page_bounds(page, page_size);
+        let offset = (page - 1).saturating_mul(page_size);
         let mut clauses = Vec::new();
         if let Some(tx) = tx_filter {
             clauses.push(format!("tx_hash = '{}'", tx.to_hex()));
@@ -470,7 +534,8 @@ impl ClickHouseStore {
         };
         let sql = format!(
             "SELECT * FROM {}.internal_traces FINAL {where_sql} \
-             ORDER BY block_number DESC, tx_hash DESC, trace_id ASC \
+             ORDER BY block_number DESC, tx_hash DESC, \
+                      arrayMap(i -> toUInt32(i), splitByChar('_', trace_id)) ASC \
              LIMIT {} OFFSET {offset}",
             self.database,
             page_size + 1
@@ -478,7 +543,11 @@ impl ClickHouseStore {
         let rows = self
             .select_json_each_row::<ChInternalTraceRow>(&sql)
             .await?;
-        Ok(page_of(rows, ch_row_to_internal_tx, page, page_size))
+        Ok(PageResult::from_rows(
+            rows.into_iter().map(ch_row_to_internal_tx).collect(),
+            page,
+            page_size,
+        ))
     }
 
     pub async fn query_logs(
@@ -509,6 +578,105 @@ impl ClickHouseStore {
         Ok(rows.into_iter().map(ch_row_to_log).collect())
     }
 
+    /// See [`crate::ExplorerStore::prepend_blocks`].
+    pub async fn prepend_blocks(&self, blocks: &[(Block, Vec<Transaction>)]) -> Result<()> {
+        // An insert into two partitions can succeed in only one of them, so it is split there,
+        // with the higher blocks first.
+        let partition = |entry: &(Block, Vec<Transaction>)| entry.0.number / PARTITION_BLOCKS;
+        for part in blocks.chunk_by(|a, b| partition(a) == partition(b)) {
+            self.write_blocks(part.iter().map(|(block, txs)| (block, &txs[..])))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// See [`crate::ExplorerStore::delete_unfinished_before`].
+    pub async fn delete_unfinished_before(&self, first_block: u64) -> Result<()> {
+        // Not `blocks`: a row there means that the block is complete.
+        for table in [
+            "transactions",
+            "address_transactions",
+            "token_transfers",
+            "logs",
+        ] {
+            let db = &self.database;
+            self.execute_ddl(&format!(
+                "DELETE FROM {db}.{table} WHERE block_number < {first_block}"
+            ))
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// See [`crate::ExplorerStore::check_ledger`].
+    pub async fn check_ledger(&self) -> Result<Option<LedgerRange>> {
+        let sql = format!(
+            "SELECT count() AS blocks, countIf(NOT linked) AS broken, \
+                    minIf(block_number, NOT linked) AS first_broken \
+             FROM (SELECT block_number, \
+                          row_number() OVER w = 1 \
+                          OR (lagInFrame(block_hash) OVER w = parent_hash \
+                              AND lagInFrame(block_number) OVER w + 1 = block_number) AS linked \
+                   FROM {}.blocks FINAL \
+                   WINDOW w AS (ORDER BY block_number \
+                                ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW))",
+            self.database
+        );
+        let rows = self.select_json_each_row::<ChLinksRow>(&sql).await?;
+        let links = rows.first().context("ClickHouse returned no counts")?;
+        if links.blocks == 0 {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            links.broken == 0,
+            "block {} of the ledger does not follow the one before it, so the ledger cannot be \
+             trusted. Use an empty database with --clickhouse-db",
+            links.first_broken
+        );
+        let end = async |order: &str| {
+            let sql = format!(
+                "SELECT * FROM {}.blocks FINAL ORDER BY block_number {order} LIMIT 1",
+                self.database
+            );
+            let rows = self.select_json_each_row::<ChBlockRow>(&sql).await?;
+            let row = rows.first().context("the ledger became empty")?;
+            stored_block(row)
+        };
+        Ok(Some(LedgerRange {
+            first: end("ASC").await?,
+            last: end("DESC").await?,
+        }))
+    }
+
+    /// The most transferred tokens, at most half a minute old. This reads all transfers.
+    pub async fn token_activity(&self, limit: usize) -> Result<Vec<TokenActivity>> {
+        if let Some((read_at, read_limit, tokens)) = &*self.activity.lock()
+            && read_at.elapsed() < ACTIVITY_MAX_AGE
+            && *read_limit >= limit
+        {
+            return Ok(tokens.iter().take(limit).cloned().collect());
+        }
+        let sql = format!(
+            "SELECT token_address, any(standard) AS standard, count() AS transfers \
+             FROM {}.token_transfers FINAL GROUP BY token_address \
+             ORDER BY transfers DESC, token_address LIMIT {limit}",
+            self.database
+        );
+        let rows = self
+            .select_json_each_row::<ChTokenActivityRow>(&sql)
+            .await?;
+        let tokens = rows.into_iter().map(|row| {
+            Ok(TokenActivity {
+                address: row.token_address.parse()?,
+                standard: parse_standard(&row.standard),
+                transfers: row.transfers,
+            })
+        });
+        let tokens = tokens.collect::<Result<Vec<_>>>()?;
+        *self.activity.lock() = Some((Instant::now(), limit, tokens.clone()));
+        Ok(tokens)
+    }
+
     /// The newest complete blocks, oldest first.
     pub async fn newest_blocks(&self, limit: usize) -> Result<Vec<StoredBlock>> {
         let sql = format!(
@@ -518,25 +686,24 @@ impl ClickHouseStore {
         let rows = self.select_json_each_row::<ChBlockRow>(&sql).await?;
         rows.into_iter()
             .rev()
-            .map(|row| {
-                Ok(StoredBlock {
-                    number: row.block_number,
-                    hash: row.block_hash.parse()?,
-                    parent_hash: row.parent_hash.parse()?,
-                })
-            })
+            .map(|row| stored_block(&row))
             .collect()
     }
 
     pub async fn query_blocks(&self, page: usize, page_size: usize) -> Result<PageResult<Block>> {
-        let offset = (page.max(1) - 1) * page_size;
+        let (page, page_size) = page_bounds(page, page_size);
+        let offset = (page - 1).saturating_mul(page_size);
         let sql = format!(
             "SELECT * FROM {}.blocks FINAL ORDER BY block_number DESC LIMIT {} OFFSET {offset}",
             self.database,
             page_size + 1
         );
         let rows = self.select_json_each_row::<ChBlockRow>(&sql).await?;
-        Ok(page_of(rows, ch_row_to_block, page, page_size))
+        Ok(PageResult::from_rows(
+            rows.into_iter().map(ch_row_to_block).collect(),
+            page,
+            page_size,
+        ))
     }
 
     pub async fn query_txs(
@@ -547,7 +714,8 @@ impl ClickHouseStore {
         page_size: usize,
     ) -> Result<PageResult<Transaction>> {
         let db = &self.database;
-        let offset = (page.max(1) - 1) * page_size;
+        let (page, page_size) = page_bounds(page, page_size);
+        let offset = (page - 1).saturating_mul(page_size);
         let limit = page_size + 1;
         let sql = match (block_filter, address_filter) {
             (Some(number), _) => format!(
@@ -574,7 +742,11 @@ impl ClickHouseStore {
             ),
         };
         let rows = self.select_json_each_row::<ChTxRow>(&sql).await?;
-        Ok(page_of(rows, ch_row_to_tx, page, page_size))
+        Ok(PageResult::from_rows(
+            rows.into_iter().map(ch_row_to_tx).collect(),
+            page,
+            page_size,
+        ))
     }
 
     /// Totals of the ledger, at most a few seconds old. They scan all blocks, and every page
@@ -622,6 +794,22 @@ impl ClickHouseStore {
     }
 }
 
+fn stored_block(row: &ChBlockRow) -> Result<StoredBlock> {
+    Ok(StoredBlock {
+        number: row.block_number,
+        hash: row.block_hash.parse()?,
+        parent_hash: row.parent_hash.parse()?,
+    })
+}
+
+fn parse_standard(standard: &str) -> TokenStandard {
+    match standard {
+        "erc721" => TokenStandard::Erc721,
+        "erc1155" => TokenStandard::Erc1155,
+        _ => TokenStandard::Erc20,
+    }
+}
+
 fn token_transfer_to_ch_row(tr: &TokenTransfer) -> ChTokenTransferRow {
     let standard = match tr.standard {
         TokenStandard::Erc20 => "erc20",
@@ -643,11 +831,7 @@ fn token_transfer_to_ch_row(tr: &TokenTransfer) -> ChTokenTransferRow {
 }
 
 fn ch_row_to_token_transfer(r: ChTokenTransferRow) -> TokenTransfer {
-    let standard = match r.standard.as_str() {
-        "erc721" => TokenStandard::Erc721,
-        "erc1155" => TokenStandard::Erc1155,
-        _ => TokenStandard::Erc20,
-    };
+    let standard = parse_standard(&r.standard);
     TokenTransfer {
         standard,
         token_address: r.token_address.parse().unwrap_or(Address::ZERO),
@@ -917,15 +1101,46 @@ mod tests {
         let page = store.query_txs(None, Some(from), 1, 2).await.unwrap();
         let numbers: Vec<u64> = page.items.iter().map(|t| t.block_number).collect();
         assert_eq!(numbers, [5, 4]);
-        assert_eq!(page.total_pages(), 2, "there is a next page");
+        assert!(page.has_more);
         let last = store.query_txs(None, Some(from), 3, 2).await.unwrap();
-        assert_eq!((last.items.len(), last.exact_total()), (1, Some(5)));
-        assert_eq!(page.exact_total(), None);
+        assert_eq!((last.items.len(), last.total), (1, Some(5)));
+        assert_eq!(page.total, None);
         let transfers = async || {
             let page = store.query_token_transfers(None, Some(from), 1, 25).await;
             page.unwrap().items.len()
         };
         assert_eq!(transfers().await, 5);
+        let beyond = store.query_txs(None, Some(from), 9, 2).await.unwrap();
+        assert_eq!((beyond.items.len(), beyond.total), (0, None));
+        let one = store.query_txs(None, None, 0, 0).await.unwrap();
+        assert_eq!(one.items.len(), 1);
+        let range = store.check_ledger().await.unwrap().unwrap();
+        assert_eq!((range.first.number, range.last.number), (1, 5));
+        let activity = store.token_activity(10).await.unwrap();
+        assert_eq!((activity.len(), activity[0].transfers), (1, 5));
+
+        // Calls come back in the order of the trace.
+        let calls = (0..101).map(|i| InternalTx {
+            block_number: 5,
+            tx_hash: txs[0].hash,
+            trace_id: i.to_string(),
+            call_type: "CALL".to_string(),
+            from,
+            to: None,
+            value_wei: 0,
+            gas: 0,
+            gas_used: 0,
+            is_error: false,
+            error: None,
+            timestamp: 0,
+        });
+        let calls: Vec<_> = calls.collect();
+        store.write_internal_traces(&calls).await.unwrap();
+        let hash = Some(txs[0].hash);
+        let page = store.query_internal_txs(hash, None, 1, 100).await.unwrap();
+        let ids: Vec<String> = page.items.iter().map(|c| c.trace_id.clone()).collect();
+        assert_eq!(ids, (0..100).map(|i| i.to_string()).collect::<Vec<_>>());
+
         let summary = store.summary().await.unwrap();
         assert_eq!((summary.blocks, summary.txs), (5, 5));
         assert_eq!(summary.daily[0].tx_count, 5);
@@ -942,5 +1157,63 @@ mod tests {
         assert_eq!(transfers().await, 2);
         let left = store.query_txs(None, None, 1, 25).await.unwrap();
         assert_eq!(left.items.len(), 2);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ClickHouse"]
+    async fn only_a_linked_ledger_of_this_version_is_accepted() {
+        let url = std::env::var("TEST_CLICKHOUSE_URL").expect("TEST_CLICKHOUSE_URL");
+        let store = ClickHouseStore::new(url, "scan_links".to_string());
+        store.init_schema().await.unwrap();
+        assert_eq!(store.check_ledger().await.unwrap(), None);
+        // Across a partition boundary, in descending order.
+        let chain = |numbers: std::ops::RangeInclusive<u64>| {
+            let blocks = numbers.rev().map(|n| {
+                let (mut block, txs) = crate::test_data::block_with_transfer(n, 1);
+                block.parent_hash = crate::test_data::block_with_transfer(n - 1, 1).0.hash;
+                (block, txs)
+            });
+            blocks.collect::<Vec<_>>()
+        };
+        store
+            .prepend_blocks(&chain(999_998..=1_000_001))
+            .await
+            .unwrap();
+        let range = store.check_ledger().await.unwrap().unwrap();
+        assert_eq!(range.first.number, 999_998);
+
+        // Rows of a block that never got its row in `blocks`.
+        let (_, txs) = crate::test_data::block_with_transfer(999_997, 1);
+        store.write_blocks([].into_iter()).await.unwrap();
+        let rows: Vec<_> = txs[0]
+            .token_transfers
+            .iter()
+            .map(token_transfer_to_ch_row)
+            .collect();
+        store
+            .insert_json_each_row("token_transfers", &rows)
+            .await
+            .unwrap();
+        store.delete_unfinished_before(999_998).await.unwrap();
+        let transfers = store
+            .query_token_transfers(None, None, 1, 25)
+            .await
+            .unwrap();
+        assert_eq!(transfers.total, Some(4));
+
+        store
+            .prepend_blocks(&chain(999_990..=999_990))
+            .await
+            .unwrap();
+        let err = store.check_ledger().await.unwrap_err();
+        assert!(err.to_string().contains("block 999998 of the ledger"));
+
+        store.init_schema().await.unwrap();
+        store
+            .execute_ddl("TRUNCATE TABLE scan_links.ledger_format")
+            .await
+            .unwrap();
+        let err = store.init_schema().await.unwrap_err();
+        assert!(err.to_string().contains("another version"));
     }
 }

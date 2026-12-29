@@ -889,8 +889,8 @@ async fn api_blocks(State(state): State<ApiState>, Query(q): Query<PageQuery>) -
             "page": p.page,
             "page_size": p.page_size,
             // `null` if there are more, but it is not known how many.
-            "total": p.exact_total(),
-            "has_more": p.page < p.total_pages(),
+            "total": p.total,
+            "has_more": p.has_more,
             "items": p.items,
         })),
         Err(e) => Json(json!({ "error": e.to_string() })),
@@ -916,8 +916,8 @@ async fn api_txs(State(state): State<ApiState>, Query(q): Query<PageQuery>) -> J
             "page": p.page,
             "page_size": p.page_size,
             // `null` if there are more, but it is not known how many.
-            "total": p.exact_total(),
-            "has_more": p.page < p.total_pages(),
+            "total": p.total,
+            "has_more": p.has_more,
             "items": p.items,
         })),
         Err(e) => Json(json!({ "error": e.to_string() })),
@@ -966,7 +966,7 @@ async fn api_address_summary(
         "balance_wei": balance.map(|b| b.to_string()),
         "nonce": nonce,
         "is_contract": is_contract,
-        "indexed_tx_count": txs.as_ref().and_then(|t| t.exact_total()),
+        "indexed_tx_count": txs.as_ref().and_then(|t| t.total),
     }))
 }
 

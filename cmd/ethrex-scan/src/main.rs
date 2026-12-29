@@ -94,14 +94,11 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Parallel historical block ingestion (`from_block..=to_block`) into ClickHouse & PostgreSQL
+    /// Extend the ClickHouse ledger to older blocks. Can run beside the explorer
     Backfill {
-        /// First block to index (defaults to `to_block - 100` when omitted)
+        /// The oldest block to index. Blocks are added from the first one of the ledger down
         #[arg(long)]
-        from_block: Option<u64>,
-        /// Last block to index (defaults to the finalized block)
-        #[arg(long)]
-        to_block: Option<u64>,
+        from_block: u64,
         /// Number of concurrent block fetch/index workers
         #[arg(long, default_value_t = 12)]
         concurrency: usize,
@@ -179,6 +176,11 @@ async fn main() -> Result<()> {
     let hybrid = build_store(&args).await?;
     let store: Arc<dyn ExplorerStore> = hybrid.clone();
 
+    let _lock = match &args.command {
+        None => lock_ledger(&args, "explorer")?,
+        Some(Command::Backfill { .. }) => lock_ledger(&args, "backfill")?,
+        Some(_) => None,
+    };
     if let Some(cmd) = args.command {
         return run_subcommand(cmd, client, store).await;
     }
@@ -241,6 +243,28 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Makes sure that only one process on this machine writes to one end of a ledger: the explorer
+/// adds blocks at the top, a backfill at the bottom.
+fn lock_ledger(args: &Args, end: &str) -> Result<Option<std::fs::File>> {
+    let Some(url) = args
+        .clickhouse_url
+        .as_deref()
+        .filter(|u| !u.trim().is_empty())
+    else {
+        return Ok(None);
+    };
+    let ledger: String = format!("{url}-{}", args.clickhouse_db)
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let path = std::env::temp_dir().join(format!("ethrex-scan-{end}-{ledger}.lock"));
+    let file = std::fs::File::create(&path)
+        .with_context(|| format!("creating the lock file {}", path.display()))?;
+    file.try_lock()
+        .map_err(|_| anyhow::anyhow!("another ethrex-scan is writing to this ledger"))?;
+    Ok(Some(file))
+}
+
 async fn run_subcommand(
     cmd: Command,
     client: Arc<EthrexClient>,
@@ -249,42 +273,26 @@ async fn run_subcommand(
     match cmd {
         Command::Backfill {
             from_block,
-            to_block,
             concurrency,
             trace_internal,
         } => {
             set_chain_id(client.chain_id().await?);
-            let tip = match to_block {
-                Some(n) => n,
-                None => client
-                    .block_number_by_tag("finalized")
-                    .await?
-                    .context("the node does not report a finalized block")?,
-            };
-            let start = from_block.unwrap_or_else(|| tip.saturating_sub(100));
             let report = run_backfill(
                 client,
                 store,
                 BackfillOptions {
-                    from_block: start,
-                    to_block: tip,
+                    from_block,
                     concurrency,
                     trace_internal,
                 },
             )
             .await?;
             println!(
-                "Backfill complete: {} blocks, {} txs, {} internal txs, {} errors in {:.2}s",
+                "Backfill complete: {} blocks, {} txs, {} internal txs in {:.2}s",
                 report.blocks_indexed,
                 report.txs_indexed,
                 report.internal_txs_indexed,
-                report.errors,
                 report.elapsed_secs
-            );
-            anyhow::ensure!(
-                report.errors == 0,
-                "{} blocks were not indexed",
-                report.errors
             );
             Ok(())
         }

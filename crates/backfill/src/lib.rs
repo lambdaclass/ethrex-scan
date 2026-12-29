@@ -1,10 +1,12 @@
 use anyhow::{Context, Result, ensure};
 use ethrex_scan_client::EthrexClient;
 use ethrex_scan_indexer::{fetch_block_from_node, flatten_call_trace};
-use ethrex_scan_primitives::{Address, AddressLabelRecord, ContractInfo, ContractSourceFile};
+use ethrex_scan_primitives::{
+    Address, AddressLabelRecord, Block, ContractInfo, ContractSourceFile, InternalTx, Transaction,
+};
 use ethrex_scan_storage::ExplorerStore;
 use ethrex_scan_verifier::{SourcifyClient, compute_normalized_code_hash, detect_proxy};
-use futures::stream::{self, StreamExt};
+use futures::stream::{self, StreamExt, TryStreamExt};
 use serde::Deserialize;
 use std::path::Path;
 use std::sync::Arc;
@@ -34,8 +36,8 @@ pub const TOP_MAINNET_CONTRACTS: &[&str] = &[
 
 #[derive(Debug, Clone)]
 pub struct BackfillOptions {
+    /// The oldest block to index.
     pub from_block: u64,
-    pub to_block: u64,
     pub concurrency: usize,
     pub trace_internal: bool,
 }
@@ -45,147 +47,98 @@ pub struct BackfillReport {
     pub blocks_indexed: u64,
     pub txs_indexed: u64,
     pub internal_txs_indexed: u64,
-    pub errors: u64,
     pub elapsed_secs: f64,
 }
 
-/// Runs parallel historical block ingestion from `ethrex` into `ExplorerStore`
-/// (ClickHouse + Postgres + Memory).
+/// Blocks written at once.
+const CHUNK: usize = 256;
+
+/// Extends the ledger downwards, from its first block to `from_block`.
+///
+/// Blocks are read in parallel and written in descending order, each one the parent of the block
+/// above it. So the ledger stays one chain without gaps, whatever stops the backfill, and running
+/// it again goes on where it stopped.
 pub async fn run_backfill(
     client: Arc<EthrexClient>,
     store: Arc<dyn ExplorerStore>,
     opts: BackfillOptions,
 ) -> Result<BackfillReport> {
-    if opts.from_block > opts.to_block {
-        anyhow::bail!(
-            "from_block ({}) must be <= to_block ({})",
-            opts.from_block,
-            opts.to_block
+    let first = store
+        .check_ledger()
+        .await?
+        .context("the ledger is empty. Run the explorer first, a backfill goes on from there")?
+        .first;
+    if opts.from_block >= first.number {
+        info!("The ledger already goes back to block {}", first.number);
+        return Ok(BackfillReport::default());
+    }
+    ensure!(
+        client.block_hash(first.number).await? == Some(first.hash),
+        "the first block of the ledger, {}, is not on the chain of the node",
+        first.number
+    );
+    store.delete_unfinished_before(first.number).await?;
+
+    let total = first.number - opts.from_block;
+    let started = Instant::now();
+    info!("Backfilling {total} blocks, from {} down", first.number - 1);
+    let mut report = BackfillReport::default();
+    let mut parent_hash = first.parent_hash;
+    let mut chunks = stream::iter((opts.from_block..first.number).rev())
+        .map(|number| read_block(&client, number, opts.trace_internal))
+        .buffered(opts.concurrency.max(1))
+        .try_chunks(CHUNK);
+    while let Some(chunk) = chunks.next().await {
+        // A failed read drops the blocks of its chunk that were read before it. They are read
+        // again the next time.
+        let chunk = chunk.map_err(|err| err.1)?;
+        let mut blocks = Vec::with_capacity(chunk.len());
+        let mut calls = Vec::new();
+        for (block, txs, internal) in chunk {
+            ensure!(
+                block.hash == parent_hash,
+                "block {} of the node is not the parent of the block above it",
+                block.number
+            );
+            parent_hash = block.parent_hash;
+            report.txs_indexed += txs.len() as u64;
+            calls.extend(internal);
+            blocks.push((block, txs));
+        }
+        report.blocks_indexed += blocks.len() as u64;
+        report.internal_txs_indexed += calls.len() as u64;
+        if !calls.is_empty() {
+            store.insert_internal_txs(calls).await?;
+        }
+        store.prepend_blocks(blocks).await?;
+        report.elapsed_secs = started.elapsed().as_secs_f64();
+        let speed = report.blocks_indexed as f64 / report.elapsed_secs.max(0.001);
+        info!(
+            "Backfilled {}/{total} blocks ({speed:.0} blocks/s, {:.0} s left)",
+            report.blocks_indexed,
+            (total - report.blocks_indexed) as f64 / speed
         );
     }
-
-    ensure!(
-        store.ledger_tail(1).await?.is_some(),
-        "a backfill needs --clickhouse-url, because nothing else keeps the blocks"
-    );
-    // Blocks are written in any order, so none may be replaced by a reorg.
-    let finalized = client
-        .block_number_by_tag("finalized")
-        .await?
-        .context("the node does not report a finalized block")?;
-    ensure!(
-        opts.to_block <= finalized,
-        "to_block ({}) must not be after the finalized block ({finalized})",
-        opts.to_block
-    );
-
-    let total_blocks = opts.to_block - opts.from_block + 1;
-    let concurrency = opts.concurrency.max(1);
-    let started = Instant::now();
-
-    info!(
-        "Starting parallel backfill: blocks {}..={} ({total_blocks} blocks, concurrency={concurrency}, trace_internal={})",
-        opts.from_block, opts.to_block, opts.trace_internal
-    );
-
-    let blocks_done = Arc::new(AtomicU64::new(0));
-    let txs_done = Arc::new(AtomicU64::new(0));
-    let internal_done = Arc::new(AtomicU64::new(0));
-    let errors = Arc::new(AtomicU64::new(0));
-
-    let trace_internal = opts.trace_internal;
-
-    stream::iter(opts.from_block..=opts.to_block)
-        .map(|num| {
-            let client = client.clone();
-            let store = store.clone();
-            let blocks_done = blocks_done.clone();
-            let txs_done = txs_done.clone();
-            let internal_done = internal_done.clone();
-            let errors = errors.clone();
-            async move {
-                match fetch_and_store_single_block(&client, &*store, num, trace_internal).await {
-                    Ok((tx_count, it_count)) => {
-                        let done = blocks_done.fetch_add(1, Ordering::Relaxed) + 1;
-                        let total_txs = txs_done.fetch_add(tx_count, Ordering::Relaxed) + tx_count;
-                        internal_done.fetch_add(it_count, Ordering::Relaxed);
-                        if done == total_blocks || done.is_multiple_of(25) {
-                            let secs = started.elapsed().as_secs_f64().max(0.001);
-                            let bps = done as f64 / secs;
-                            let tps = total_txs as f64 / secs;
-                            let remaining = total_blocks.saturating_sub(done);
-                            let eta_secs = if bps > 0.0 {
-                                remaining as f64 / bps
-                            } else {
-                                0.0
-                            };
-                            info!(
-                                "Backfill progress: {done}/{total_blocks} blocks ({:.1} blk/s, {:.1} tx/s, ETA {:.0}s)",
-                                bps, tps, eta_secs
-                            );
-                        }
-                    }
-                    Err(err) => {
-                        errors.fetch_add(1, Ordering::Relaxed);
-                        warn!("Backfill error at block #{num}: {err}");
-                    }
-                }
-            }
-        })
-        .buffer_unordered(concurrency)
-        .collect::<Vec<()>>()
-        .await;
-
-    let report = BackfillReport {
-        blocks_indexed: blocks_done.load(Ordering::Relaxed),
-        txs_indexed: txs_done.load(Ordering::Relaxed),
-        internal_txs_indexed: internal_done.load(Ordering::Relaxed),
-        errors: errors.load(Ordering::Relaxed),
-        elapsed_secs: started.elapsed().as_secs_f64(),
-    };
-    info!(
-        "Backfill finished: {} blocks, {} txs, {} internal txs, {} errors in {:.2}s",
-        report.blocks_indexed,
-        report.txs_indexed,
-        report.internal_txs_indexed,
-        report.errors,
-        report.elapsed_secs
-    );
     Ok(report)
 }
 
-async fn fetch_and_store_single_block(
-    client: &EthrexClient,
-    store: &dyn ExplorerStore,
-    number: u64,
-    trace_internal: bool,
-) -> Result<(u64, u64)> {
+type BlockData = (Block, Vec<Transaction>, Vec<InternalTx>);
+
+async fn read_block(client: &EthrexClient, number: u64, trace: bool) -> Result<BlockData> {
     let (block, txs) = fetch_block_from_node(client, number)
         .await?
-        .with_context(|| format!("block #{number} not found"))?;
-    let tx_count = txs.len() as u64;
-
-    let mut internal_count = 0u64;
-    if trace_internal {
-        let mut all_internal = Vec::new();
-        for tx in &txs {
-            if tx.to.is_some() && !tx.input.is_empty() {
-                let trace = client
-                    .debug_trace_transaction(tx.hash)
-                    .await
-                    .with_context(|| format!("tracing {}", tx.hash))?;
-                let flat = flatten_call_trace(&trace, tx.block_number, tx.hash, tx.timestamp);
-                all_internal.extend(flat);
-            }
-        }
-        if !all_internal.is_empty() {
-            internal_count = all_internal.len() as u64;
-            store.insert_internal_txs(all_internal).await?;
+        .with_context(|| format!("the node does not have block {number}"))?;
+    let mut internal = Vec::new();
+    if trace {
+        for tx in txs.iter().filter(|t| t.to.is_some() && !t.input.is_empty()) {
+            let trace = client
+                .debug_trace_transaction(tx.hash)
+                .await
+                .with_context(|| format!("tracing {}", tx.hash))?;
+            internal.extend(flatten_call_trace(&trace, number, tx.hash, tx.timestamp));
         }
     }
-
-    store.insert_block_with_txs(block, txs).await?;
-    Ok((tx_count, internal_count))
+    Ok((block, txs, internal))
 }
 
 #[derive(Debug, Clone, Default)]
