@@ -278,6 +278,19 @@ impl TryFrom<RawCallTrace> for CallTrace {
     }
 }
 
+/// A URL for logs: scheme, host and port. The rest can have a password or an API key in it.
+pub fn redacted_url(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(url) => format!(
+            "{}://{}{}",
+            url.scheme(),
+            url.host_str().unwrap_or("?"),
+            url.port().map(|p| format!(":{p}")).unwrap_or_default()
+        ),
+        Err(_) => "(invalid URL)".to_string(),
+    }
+}
+
 /// Parses a hex quantity. Values that decide what is indexed must not turn into 0 when they
 /// are malformed.
 pub fn quantity(hex: &str) -> Result<u128, RpcError> {
@@ -328,8 +341,8 @@ impl EthrexClient {
 
     pub fn endpoint_label(&self) -> String {
         match &self.endpoint {
-            EthrexEndpoint::Http(u) => u.clone(),
-            EthrexEndpoint::Ipc(p) => format!("ipc://{}", p.display()),
+            EthrexEndpoint::Http(url) => redacted_url(url),
+            EthrexEndpoint::Ipc(path) => format!("ipc://{}", path.display()),
         }
     }
 
@@ -634,22 +647,24 @@ impl EthrexClient {
         Ok(decode_hex_bytes(&hex))
     }
 
-    /// Queries live ERC-20 `allowance(address owner, address spender)` returning raw uint256 hex.
+    /// The ERC-20 `allowance(owner, spender)` of now as a hex number, `None` if the contract does
+    /// not have one. An error if the node could not say.
     pub async fn erc20_allowance(
         &self,
         token: Address,
         owner: Address,
         spender: Address,
-    ) -> Option<String> {
+    ) -> Result<Option<String>, RpcError> {
         let mut calldata = [0u8; 68];
         calldata[..4].copy_from_slice(&[0xdd, 0x62, 0xed, 0x3e]); // allowance(address,address)
         calldata[16..36].copy_from_slice(&owner.0);
         calldata[48..68].copy_from_slice(&spender.0);
-        let ret = self.eth_call(token, &calldata).await.ok()?;
-        if ret.len() >= 32 {
-            Some(format!("0x{}", hex::encode(&ret[..32])))
-        } else {
-            None
+        match self.eth_call(token, &calldata).await {
+            Ok(ret) if ret.len() >= 32 => Ok(Some(format!("0x{}", hex::encode(&ret[..32])))),
+            Ok(_) => Ok(None),
+            // Execution reverted.
+            Err(RpcError::Rpc { code: 3, .. }) => Ok(None),
+            Err(err) => Err(err),
         }
     }
 
@@ -798,6 +813,13 @@ mod tests {
         let requests = server.await.unwrap();
         let sent = requests.iter().filter(|r| r.contains("sendRaw")).count();
         assert_eq!(sent, 1);
+    }
+
+    #[test]
+    fn logged_urls_have_no_secrets() {
+        let url = "https://user:pass@node.example:8545/v3/key?token=x";
+        assert_eq!(redacted_url(url), "https://node.example:8545");
+        assert_eq!(redacted_url("nonsense"), "(invalid URL)");
     }
 
     #[test]

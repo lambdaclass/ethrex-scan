@@ -630,3 +630,51 @@ async fn token_units_are_those_of_now_and_not_remembered_ones() {
     let remembered = s.store.get_token_info(token).await.unwrap().unwrap();
     assert_eq!(remembered.decimals, Some(18));
 }
+
+#[tokio::test]
+async fn a_backfill_that_finishes_after_a_failed_pass_is_seen() {
+    let mut s = Setup::new(chain(6, NO_FORK), 1).await;
+    s.advance().await.unwrap();
+    let old = chain(6, NO_FORK);
+    let new = chain(6, 5);
+    s.node.lock().blocks = new.clone();
+    assert!(s.advance().await.is_err());
+    s.node.lock().blocks = old;
+    s.store_directly(2..=5).await;
+    s.node.lock().blocks = new;
+    s.advance().await.unwrap();
+    assert_eq!(s.numbers(), [2, 3, 4, 5, 6]);
+}
+
+#[tokio::test]
+async fn nothing_is_written_while_the_ledger_fails_its_check() {
+    let mut s = Setup::new(chain(6, NO_FORK), 1).await;
+    s.advance().await.unwrap();
+    // Leaves a gap.
+    s.store_directly(2..=3).await;
+    s.node.lock().blocks = chain(6, 5);
+    assert!(s.advance().await.is_err());
+    s.node.lock().blocks = chain(7, NO_FORK);
+    let err = s.advance().await.unwrap_err();
+    assert!(format!("{err:#}").contains("not one chain"));
+    assert_eq!(s.store.get_stats().await.unwrap().indexed_blocks, 3);
+}
+
+#[tokio::test]
+async fn metadata_does_not_change_the_number_of_transfers() {
+    let mut s = Setup::new(chain(1, NO_FORK), 100).await;
+    s.advance().await.unwrap();
+    let token = Address([0; 20]);
+    let token = Address({
+        let mut bytes = token.0;
+        bytes[19] = 7;
+        bytes
+    });
+    // Read before more transfers are indexed, and written after.
+    let stale = s.store.get_token_info(token).await.unwrap().unwrap();
+    s.node.lock().blocks = chain(3, NO_FORK);
+    s.advance().await.unwrap();
+    s.store.upsert_token_info(stale).await.unwrap();
+    let info = s.store.get_token_info(token).await.unwrap().unwrap();
+    assert_eq!(info.transfers_count, 8);
+}

@@ -249,7 +249,12 @@ impl From<anyhow::Error> for Failed {
 
 impl IntoResponse for Failed {
     fn into_response(self) -> Response {
-        unavailable(&ChainStats::unknown(), "This page", &self.0)
+        // The page itself says what is wrong.
+        let stats = ChainStats {
+            index_error: None,
+            ..ChainStats::unknown()
+        };
+        unavailable(&stats, "This page", &self.0)
     }
 }
 

@@ -5,7 +5,7 @@ use axum::{
     response::sse::{Event, KeepAlive, Sse},
     routing::{get, post},
 };
-use ethrex_scan_client::EthrexClient;
+use ethrex_scan_client::{EthrexClient, RpcError, quantity_u64};
 use ethrex_scan_debugger::{SimulationRequest, simulate_transaction};
 use ethrex_scan_decoder::{
     TOPIC_APPROVAL, decode_abi_values, decode_revert_reason, disassemble_bytecode,
@@ -532,12 +532,10 @@ async fn etherscan_compat_get(
             let Some(target) = q.blockno else {
                 return err_resp("Missing blockno parameter");
             };
-            let current = state
-                .store
-                .get_stats()
-                .await
-                .map(|s| s.head_block)
-                .unwrap_or(0);
+            let current = match state.client.block_number().await {
+                Ok(head) => head,
+                Err(err) => return err_resp(&err.to_string()),
+            };
             let remaining = target.saturating_sub(current);
             ok_resp(json!({
                 "CurrentBlock": current.to_string(),
@@ -1173,6 +1171,11 @@ async fn api_disassemble(
     }))
 }
 
+/// Newest blocks in which the node searches for approvals of an account.
+const APPROVAL_BLOCKS: u64 = 10_000;
+/// Allowances that are read for one account.
+const MAX_ALLOWANCES: usize = 100;
+
 async fn api_token_approvals(
     State(state): State<ApiState>,
     Path(address): Path<String>,
@@ -1183,45 +1186,60 @@ async fn api_token_approvals(
     let owner_topic = format!("0x000000000000000000000000{}", hex::encode(owner.0));
     let approval_t0: H256 = TOPIC_APPROVAL.parse().unwrap_or(H256::ZERO);
 
-    // 1. Collect candidate (token, spender) pairs from indexed logs + live eth_getLogs window
+    // ERC-721 has an event with the same signature, but with three indexed fields.
+    let is_erc20 = |topics: &[H256]| topics.len() == 3;
     let mut pairs: HashMap<(Address, Address), u64> = HashMap::new();
-    if let Ok(indexed_logs) = state.store.list_logs(None, Some(approval_t0), 500).await {
-        for log in indexed_logs {
-            if log.topics.len() >= 3 && log.topics[1].as_address() == owner {
-                let spender = log.topics[2].as_address();
-                pairs
-                    .entry((log.address, spender))
-                    .or_insert(log.block_number);
-            }
-        }
-    }
-    if let Ok(head) = state.client.block_number().await {
-        let from_blk = head.saturating_sub(2_000);
-        let filter = json!({
-            "fromBlock": format!("0x{from_blk:x}"),
-            "toBlock": "latest",
-            "topics": [TOPIC_APPROVAL, owner_topic],
-        });
-        if let Ok(rpc_logs) = state.client.get_logs(filter).await {
-            for rl in rpc_logs {
-                if rl.topics.len() >= 3 {
-                    let spender = rl.topics[2].as_address();
-                    let bnum = rl
-                        .block_number
-                        .as_deref()
-                        .and_then(|n| ethrex_scan_client::quantity_u64(n).ok())
-                        .unwrap_or(0);
-                    pairs.insert((rl.address, spender), bnum);
+    // What the index has can be older than what the node is asked for below.
+    match state.store.list_logs(None, Some(approval_t0), 500).await {
+        Ok(logs) => {
+            for log in logs {
+                if is_erc20(&log.topics) && log.topics[1].as_address() == owner {
+                    let pair = (log.address, log.topics[2].as_address());
+                    pairs.entry(pair).or_insert(log.block_number);
                 }
             }
         }
+        Err(err) => return Json(json!({ "ok": false, "error": format!("{err:#}") })),
+    }
+    let searched = async {
+        let head = state.client.block_number().await?;
+        let from = head.saturating_sub(APPROVAL_BLOCKS);
+        let filter = json!({
+            "fromBlock": format!("0x{from:x}"),
+            "toBlock": format!("0x{head:x}"),
+            "topics": [TOPIC_APPROVAL, owner_topic],
+        });
+        Ok::<_, RpcError>((from, head, state.client.get_logs(filter).await?))
+    };
+    let (from, head, logs) = match searched.await {
+        Ok(found) => found,
+        Err(err) => {
+            let error = format!("the node could not search for approvals: {err}");
+            return Json(json!({ "ok": false, "error": error }));
+        }
+    };
+    for log in logs.iter().filter(|l| is_erc20(&l.topics)) {
+        let number = log
+            .block_number
+            .as_deref()
+            .and_then(|n| quantity_u64(n).ok());
+        let pair = (log.address, log.topics[2].as_address());
+        pairs.insert(pair, number.unwrap_or(head));
     }
 
-    // 2. Verify live on-chain allowance(owner, spender) so revoked approvals are excluded
+    // The newest first, so that a cut leaves out the oldest.
+    let mut pairs: Vec<_> = pairs.into_iter().collect();
+    pairs.sort_by_key(|(pair, number)| (std::cmp::Reverse(*number), *pair));
+    let mut not_checked = pairs.len().saturating_sub(MAX_ALLOWANCES);
     let mut active = Vec::new();
-    for ((token, spender), block_number) in pairs.into_iter().take(40) {
-        let Some(allow_hex) = state.client.erc20_allowance(token, owner, spender).await else {
-            continue;
+    for ((token, spender), block_number) in pairs.into_iter().take(MAX_ALLOWANCES) {
+        let allow_hex = match state.client.erc20_allowance(token, owner, spender).await {
+            Ok(Some(allowance)) => allowance,
+            Ok(None) => continue,
+            Err(_) => {
+                not_checked += 1;
+                continue;
+            }
         };
         let is_unlimited = allow_hex
             .trim_start_matches("0x")
@@ -1264,6 +1282,10 @@ async fn api_token_approvals(
         "owner": owner.to_checksum(),
         "count": active.len(),
         "items": active,
+        "from_block": from,
+        "to_block": head,
+        // Approvals that were found, but whose allowance is not known.
+        "not_checked": not_checked,
     }))
 }
 

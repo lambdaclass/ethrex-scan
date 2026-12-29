@@ -108,6 +108,7 @@ impl Indexer {
     /// so the index never has a gap or a mix of two forks.
     async fn advance(&self, indexed: &mut IndexedChain) -> Result<()> {
         let head = self.client.block_number().await?;
+        indexed.fresh = false;
         if !indexed.restored {
             self.restore(indexed).await?;
         }
@@ -167,6 +168,8 @@ impl Indexer {
     /// have succeeded. Deletes nothing: what has to go is only known once the blocks are compared
     /// with the node.
     async fn restore(&self, indexed: &mut IndexedChain) -> Result<()> {
+        // Until all of it has succeeded, nothing is known and nothing may be written.
+        indexed.restored = false;
         let tail = self
             .store
             .ledger_tail(IndexedChain::DEPTH)
@@ -245,7 +248,6 @@ impl Indexer {
             indexed.restored = true;
             indexed.rollback_from = None;
         }
-        indexed.fresh = false;
         Ok(())
     }
 
