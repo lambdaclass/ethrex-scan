@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use ethrex_scan_client::EthrexClient;
 use ethrex_scan_indexer::{fetch_block_from_node, flatten_call_trace};
 use ethrex_scan_primitives::{Address, AddressLabelRecord, ContractInfo, ContractSourceFile};
@@ -63,6 +63,21 @@ pub async fn run_backfill(
             opts.to_block
         );
     }
+
+    ensure!(
+        store.ledger_tail(1).await?.is_some(),
+        "a backfill needs --clickhouse-url, because nothing else keeps the blocks"
+    );
+    // Blocks are written in any order, so none may be replaced by a reorg.
+    let finalized = client
+        .block_number_by_tag("finalized")
+        .await?
+        .context("the node does not report a finalized block")?;
+    ensure!(
+        opts.to_block <= finalized,
+        "to_block ({}) must not be after the finalized block ({finalized})",
+        opts.to_block
+    );
 
     let total_blocks = opts.to_block - opts.from_block + 1;
     let concurrency = opts.concurrency.max(1);

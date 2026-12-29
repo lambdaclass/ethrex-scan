@@ -10,7 +10,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
-use ethrex_scan_client::{EthlambdaClient, EthrexClient};
+use ethrex_scan_client::{EthlambdaClient, EthrexClient, quantity, quantity_u64};
 use ethrex_scan_debugger::compute_balance_changes;
 use ethrex_scan_decoder::{
     decode_calldata_with_abi, decode_calldata_with_signature, decode_method_name,
@@ -22,7 +22,6 @@ use ethrex_scan_indexer::{
 };
 use ethrex_scan_primitives::{
     Address, ChainStats, ContractInfo, H256, format_eth, format_utc, parse_eip7702_delegation,
-    parse_hex_u64, parse_hex_u128,
 };
 use ethrex_scan_storage::{ExplorerStore, PageResult};
 use ethrex_scan_verifier::{
@@ -691,29 +690,21 @@ async fn pending_txs_list(State(state): State<WebState>) -> HtmlPage {
     let raw = state.client.get_pending_transactions(50).await;
     let items: Vec<pages::PendingTxView> = raw
         .into_iter()
-        .map(|t| {
+        .filter_map(|t| {
             let input_bytes = ethrex_scan_client::decode_hex_bytes(&t.input);
             let (_, method_name) = decode_method_name(&input_bytes, t.to);
-            let gas_price_wei = t
-                .gas_price
-                .as_deref()
-                .or(t.max_fee_per_gas.as_deref())
-                .map(parse_hex_u128)
-                .unwrap_or(0);
-            pages::PendingTxView {
+            let gas_price = t.gas_price.as_deref().or(t.max_fee_per_gas.as_deref());
+            // Leaves out a transaction with malformed numbers.
+            Some(pages::PendingTxView {
                 hash: t.hash,
                 from: t.from,
                 to: t.to,
-                value_wei: parse_hex_u128(&t.value),
-                gas_price_wei,
-                nonce: parse_hex_u64(&t.nonce),
-                tx_type: t
-                    .tx_type
-                    .as_deref()
-                    .map(|s| parse_hex_u64(s) as u8)
-                    .unwrap_or(0),
+                value_wei: quantity(&t.value).ok()?,
+                gas_price_wei: gas_price.map_or(Ok(0), quantity).ok()?,
+                nonce: quantity_u64(&t.nonce).ok()?,
+                tx_type: t.tx_type.as_deref().map_or(Ok(0), quantity_u64).ok()? as u8,
                 method_name,
-            }
+            })
         })
         .collect();
     pages::pending_txs_page(&stats, &items)

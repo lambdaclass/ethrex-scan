@@ -16,7 +16,7 @@ use ethrex_scan_indexer::{
 };
 use ethrex_scan_primitives::{
     Address, ContractInfo, H256, LiveEvent, TokenStandard, Transaction, WEI_PER_GWEI,
-    format_token_amount, lookup_label_record, parse_hex_u128,
+    format_token_amount, lookup_label_record,
 };
 use ethrex_scan_storage::ExplorerStore;
 use ethrex_scan_verifier::{
@@ -888,7 +888,9 @@ async fn api_blocks(State(state): State<ApiState>, Query(q): Query<PageQuery>) -
         Ok(p) => Json(json!({
             "page": p.page,
             "page_size": p.page_size,
-            "total": p.total,
+            // `null` if there are more, but it is not known how many.
+            "total": p.exact_total(),
+            "has_more": p.page < p.total_pages(),
             "items": p.items,
         })),
         Err(e) => Json(json!({ "error": e.to_string() })),
@@ -913,7 +915,9 @@ async fn api_txs(State(state): State<ApiState>, Query(q): Query<PageQuery>) -> J
         Ok(p) => Json(json!({
             "page": p.page,
             "page_size": p.page_size,
-            "total": p.total,
+            // `null` if there are more, but it is not known how many.
+            "total": p.exact_total(),
+            "has_more": p.page < p.total_pages(),
             "items": p.items,
         })),
         Err(e) => Json(json!({ "error": e.to_string() })),
@@ -962,7 +966,7 @@ async fn api_address_summary(
         "balance_wei": balance.map(|b| b.to_string()),
         "nonce": nonce,
         "is_contract": is_contract,
-        "indexed_tx_count": txs.as_ref().map(|t| t.total).unwrap_or(0),
+        "indexed_tx_count": txs.as_ref().and_then(|t| t.exact_total()),
     }))
 }
 
@@ -1171,7 +1175,7 @@ async fn api_token_approvals(
                     let bnum = rl
                         .block_number
                         .as_deref()
-                        .map(ethrex_scan_primitives::parse_hex_u64)
+                        .and_then(|n| ethrex_scan_client::quantity_u64(n).ok())
                         .unwrap_or(0);
                     pairs.insert((rl.address, spender), bnum);
                 }
@@ -1185,11 +1189,14 @@ async fn api_token_approvals(
         let Some(allow_hex) = state.client.erc20_allowance(token, owner, spender).await else {
             continue;
         };
-        let raw = parse_hex_u128(&allow_hex);
         let is_unlimited = allow_hex
             .trim_start_matches("0x")
             .starts_with("ffffffffffffffffffffffff");
-        if raw == 0 && !is_unlimited {
+        if allow_hex
+            .trim_start_matches("0x")
+            .bytes()
+            .all(|b| b == b'0')
+        {
             continue;
         }
         let info = enrich_token_metadata(&state.client, state.store.as_ref(), token).await;

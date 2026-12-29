@@ -1,7 +1,7 @@
 pub mod beacon;
 pub use beacon::{BeaconError, ConsensusBlockInfo, EthlambdaClient};
 
-use ethrex_scan_primitives::{Address, CallTrace, H256, parse_hex_u64, parse_hex_u128};
+use ethrex_scan_primitives::{Address, CallTrace, H256};
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -164,7 +164,7 @@ pub struct RpcBlock {
     pub excess_blob_gas: Option<String>,
     pub size: Option<String>,
     pub extra_data: String,
-    #[serde(default)]
+    /// Required, because a block without the list must not pass for an empty one.
     pub transactions: Vec<RpcTransaction>,
     #[serde(default)]
     pub withdrawals: Option<Vec<Value>>,
@@ -213,7 +213,6 @@ pub struct RpcReceipt {
     pub effective_gas_price: Option<String>,
     pub contract_address: Option<Address>,
     pub status: Option<String>,
-    #[serde(default)]
     pub logs: Vec<RpcLog>,
 }
 
@@ -232,9 +231,9 @@ pub struct RpcLog {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawCallTrace {
-    #[serde(rename = "type", default)]
+    #[serde(rename = "type")]
     call_type: String,
-    from: Option<Address>,
+    from: Address,
     to: Option<Address>,
     value: Option<String>,
     gas: Option<String>,
@@ -246,24 +245,28 @@ struct RawCallTrace {
     calls: Vec<RawCallTrace>,
 }
 
-impl From<RawCallTrace> for CallTrace {
-    fn from(raw: RawCallTrace) -> Self {
-        Self {
-            call_type: if raw.call_type.is_empty() {
-                "CALL".to_string()
-            } else {
-                raw.call_type
-            },
-            from: raw.from.unwrap_or(Address::ZERO),
+impl TryFrom<RawCallTrace> for CallTrace {
+    type Error = RpcError;
+
+    fn try_from(raw: RawCallTrace) -> Result<Self, RpcError> {
+        // A field that a kind of call does not have, such as the value of a STATICCALL, is 0.
+        let number = |field: Option<&str>| field.map_or(Ok(0), quantity_u64);
+        Ok(Self {
+            call_type: raw.call_type,
+            from: raw.from,
             to: raw.to,
-            value_wei: raw.value.as_deref().map(parse_hex_u128).unwrap_or(0),
-            gas: raw.gas.as_deref().map(parse_hex_u64).unwrap_or(0),
-            gas_used: raw.gas_used.as_deref().map(parse_hex_u64).unwrap_or(0),
+            value_wei: raw.value.as_deref().map_or(Ok(0), quantity)?,
+            gas: number(raw.gas.as_deref())?,
+            gas_used: number(raw.gas_used.as_deref())?,
             input: decode_hex_bytes(raw.input.as_deref().unwrap_or("")),
             output: decode_hex_bytes(raw.output.as_deref().unwrap_or("")),
             error: raw.error,
-            calls: raw.calls.into_iter().map(CallTrace::from).collect(),
-        }
+            calls: raw
+                .calls
+                .into_iter()
+                .map(CallTrace::try_from)
+                .collect::<Result<_, _>>()?,
+        })
     }
 }
 
@@ -271,6 +274,8 @@ impl From<RawCallTrace> for CallTrace {
 /// are malformed.
 pub fn quantity(hex: &str) -> Result<u128, RpcError> {
     hex.strip_prefix("0x")
+        // `from_str_radix` also takes a sign.
+        .filter(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()))
         .and_then(|digits| u128::from_str_radix(digits, 16).ok())
         .ok_or_else(|| RpcError::InvalidQuantity(hex.to_string()))
 }
@@ -433,17 +438,17 @@ impl EthrexClient {
 
     pub async fn gas_price(&self) -> Result<u128, RpcError> {
         let hex: String = self.call("eth_gasPrice", json!([])).await?;
-        Ok(parse_hex_u128(&hex))
+        quantity(&hex)
     }
 
     pub async fn max_priority_fee_per_gas(&self) -> Result<u128, RpcError> {
         let hex: String = self.call("eth_maxPriorityFeePerGas", json!([])).await?;
-        Ok(parse_hex_u128(&hex))
+        quantity(&hex)
     }
 
     pub async fn blob_base_fee(&self) -> Result<u128, RpcError> {
         let hex: String = self.call("eth_blobBaseFee", json!([])).await?;
-        Ok(parse_hex_u128(&hex))
+        quantity(&hex)
     }
 
     /// The oldest block whose receipts the node still has, `None` if it does not say.
@@ -559,7 +564,7 @@ impl EthrexClient {
 
     pub async fn estimate_gas(&self, call_obj: Value) -> Result<u64, RpcError> {
         let hex: String = self.call("eth_estimateGas", json!([call_obj])).await?;
-        Ok(parse_hex_u64(&hex))
+        quantity_u64(&hex)
     }
 
     pub async fn get_transaction_count(&self, address: Address) -> Result<u64, RpcError> {
@@ -569,7 +574,7 @@ impl EthrexClient {
                 json!([address.to_hex_lower(), "latest"]),
             )
             .await?;
-        Ok(parse_hex_u64(&hex))
+        quantity_u64(&hex)
     }
 
     pub async fn eth_call(&self, to: Address, data: &[u8]) -> Result<Vec<u8>, RpcError> {
@@ -595,7 +600,7 @@ impl EthrexClient {
                 json!([hash.to_hex(), { "tracer": "callTracer" }]),
             )
             .await?;
-        Ok(CallTrace::from(raw))
+        raw.try_into()
     }
 
     pub async fn debug_trace_call(
@@ -609,7 +614,7 @@ impl EthrexClient {
                 json!([call_obj, block_tag, { "tracer": "callTracer" }]),
             )
             .await?;
-        Ok(CallTrace::from(raw))
+        raw.try_into()
     }
 
     pub async fn eth_call_obj(
@@ -790,7 +795,7 @@ mod tests {
     #[test]
     fn a_malformed_quantity_is_not_zero() {
         assert_eq!(quantity_u64("0x10").unwrap(), 16);
-        for bad in ["", "0x", "10", "0xzz", "0x10000000000000000"] {
+        for bad in ["", "0x", "10", "0xzz", "0x+0", "0x10000000000000000"] {
             assert!(quantity_u64(bad).is_err(), "{bad}");
         }
     }

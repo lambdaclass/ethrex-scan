@@ -99,7 +99,7 @@ enum Command {
         /// First block to index (defaults to `to_block - 100` when omitted)
         #[arg(long)]
         from_block: Option<u64>,
-        /// Last block to index (defaults to current ethrex head block)
+        /// Last block to index (defaults to the finalized block)
         #[arg(long)]
         to_block: Option<u64>,
         /// Number of concurrent block fetch/index workers
@@ -256,7 +256,10 @@ async fn run_subcommand(
             set_chain_id(client.chain_id().await?);
             let tip = match to_block {
                 Some(n) => n,
-                None => client.block_number().await?,
+                None => client
+                    .block_number_by_tag("finalized")
+                    .await?
+                    .context("the node does not report a finalized block")?,
             };
             let start = from_block.unwrap_or_else(|| tip.saturating_sub(100));
             let report = run_backfill(

@@ -4,7 +4,6 @@ use async_trait::async_trait;
 use ethrex_scan_primitives::{
     Address, Block, ChainStats, ContractInfo, DailyStat, H256, InternalTx, LogEntry, TokenHolder,
     TokenInfo, TokenStandard, TokenTransfer, Transaction, format_utc_date, lookup_known_token,
-    parse_hex_u128,
 };
 use parking_lot::RwLock;
 use std::collections::{BTreeMap, HashMap};
@@ -19,7 +18,6 @@ struct Inner {
     token_transfers: Vec<TokenTransfer>,
     transfers_by_token: HashMap<Address, Vec<usize>>,
     transfers_by_address: HashMap<Address, Vec<usize>>,
-    token_balances: HashMap<Address, HashMap<Address, u128>>,
     internal_txs: Vec<InternalTx>,
     internal_by_tx: HashMap<H256, Vec<usize>>,
     internal_by_address: HashMap<Address, Vec<usize>>,
@@ -36,18 +34,6 @@ impl Inner {
         self.transfers_by_address.entry(from).or_default().push(idx);
         if to != from {
             self.transfers_by_address.entry(to).or_default().push(idx);
-        }
-        if transfer.standard == TokenStandard::Erc20 {
-            let amount = parse_hex_u128(&transfer.amount_hex);
-            let holders = self.token_balances.entry(token).or_default();
-            if !from.is_zero() {
-                let balance = holders.entry(from).or_insert(0);
-                *balance = balance.saturating_sub(amount);
-            }
-            if !to.is_zero() {
-                let balance = holders.entry(to).or_insert(0);
-                *balance = balance.saturating_add(amount);
-            }
         }
         let info = self.tokens.entry(token).or_insert_with(|| {
             lookup_known_token(&token)
@@ -107,7 +93,6 @@ impl MemoryStore {
                 token_transfers: Vec::new(),
                 transfers_by_token: HashMap::new(),
                 transfers_by_address: HashMap::new(),
-                token_balances: HashMap::new(),
                 internal_txs: Vec::new(),
                 internal_by_tx: HashMap::new(),
                 internal_by_address: HashMap::new(),
@@ -149,8 +134,18 @@ fn paginate<T: Clone>(items: &[T], page: usize, page_size: usize) -> PageResult<
     PageResult {
         items: slice,
         total,
+        has_unknown_rest: false,
         page,
         page_size,
+    }
+}
+
+impl MemoryStore {
+    /// The blocks from `number` on.
+    pub(crate) fn blocks_from(&self, number: u64) -> Vec<Block> {
+        let guard = self.inner.read();
+        let blocks = guard.blocks_by_num.range(number..);
+        blocks.map(|(_, block)| block.clone()).collect()
     }
 }
 
@@ -236,7 +231,6 @@ impl ExplorerStore for MemoryStore {
         let transfers = std::mem::take(&mut guard.token_transfers);
         guard.transfers_by_token.clear();
         guard.transfers_by_address.clear();
-        guard.token_balances.clear();
         for token in guard.tokens.values_mut() {
             token.transfers_count = 0;
         }
@@ -313,6 +307,7 @@ impl ExplorerStore for MemoryStore {
         Ok(PageResult {
             items,
             total: page_hashes.total,
+            has_unknown_rest: false,
             page: page_hashes.page,
             page_size: page_hashes.page_size,
         })
@@ -362,6 +357,7 @@ impl ExplorerStore for MemoryStore {
         Ok(PageResult {
             items,
             total: page_idxs.total,
+            has_unknown_rest: false,
             page: page_idxs.page,
             page_size: page_idxs.page_size,
         })
@@ -403,6 +399,7 @@ impl ExplorerStore for MemoryStore {
         Ok(PageResult {
             items,
             total: page_idxs.total,
+            has_unknown_rest: false,
             page: page_idxs.page,
             page_size: page_idxs.page_size,
         })
@@ -410,29 +407,11 @@ impl ExplorerStore for MemoryStore {
 
     async fn list_token_holders(&self, token: Address, limit: usize) -> Result<Vec<TokenHolder>> {
         let guard = self.inner.read();
-        let Some(map) = guard.token_balances.get(&token) else {
-            return Ok(Vec::new());
-        };
-        let mut rows: Vec<(Address, u128)> = map
-            .iter()
-            .filter(|(_, b)| **b > 0)
-            .map(|(&a, &b)| (a, b))
-            .collect();
-        rows.sort_by_key(|(_, b)| std::cmp::Reverse(*b));
-        let total: u128 = rows.iter().map(|(_, b)| *b).sum();
-        Ok(rows
-            .into_iter()
-            .take(limit)
-            .map(|(address, balance_raw)| TokenHolder {
-                address,
-                balance_raw,
-                share_pct: if total == 0 {
-                    0.0
-                } else {
-                    (balance_raw as f64 / total as f64) * 100.0
-                },
-            })
-            .collect())
+        let transfers = guard.transfers_by_token.get(&token).into_iter().flatten();
+        let erc20 = transfers
+            .map(|&i| &guard.token_transfers[i])
+            .filter(|t| t.standard == TokenStandard::Erc20);
+        crate::holders::rank(erc20, limit)
     }
 
     async fn list_logs(
