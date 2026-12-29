@@ -303,6 +303,7 @@ pub fn state_changes(accounts: &[AccountDiff]) -> Markup {
         (account, &account.storage[..shown])
     });
     let changed: Vec<_> = changed.collect();
+    let shown: usize = changed.iter().map(|(_, slots)| slots.len()).sum();
     html! {
         div class="card" style="margin-top:16px;" {
             div class="card-header" {
@@ -319,9 +320,9 @@ pub fn state_changes(accounts: &[AccountDiff]) -> Markup {
                         (format_u64_commas(accounts as u64)) " accounts. The API has all of them."
                     }
                 }
-                @if total > MAX_SLOTS {
+                @if shown < total {
                     p class="muted small" {
-                        "Showing the first " (format_u64_commas(MAX_SLOTS as u64)) " of "
+                        "Showing the first " (format_u64_commas(shown as u64)) " of "
                         (format_u64_commas(total as u64)) " storage changes. The API has all of them."
                     }
                 }

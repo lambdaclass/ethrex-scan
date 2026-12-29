@@ -284,6 +284,11 @@ pub struct Transaction {
 }
 
 impl Transaction {
+    /// Whether the account sent or received the transaction, or was created by it.
+    pub fn involves(&self, address: Address) -> bool {
+        self.from == address || self.to == Some(address) || self.created_contract == Some(address)
+    }
+
     pub fn failed(&self) -> bool {
         self.status == Some(false)
     }

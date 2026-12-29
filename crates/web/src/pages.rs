@@ -436,7 +436,7 @@ pub fn block_detail_page(
                             div class="kv-val" { strong { (block.number) } }
                         }
                         div class="kv-row" {
-                            div class="kv-label" { (help_q("Finality status verified via ethlambda consensus checkpoints")) "Status:" }
+                            div class="kv-label" { (help_q("Finality as reported by the safe and finalized blocks of the execution node")) "Status:" }
                             div class="kv-val" { span class=(status.1) { (status.0) } }
                         }
                         div class="kv-row" {
@@ -648,10 +648,17 @@ pub fn txs_page(
     stats: &ChainStats,
     page: &PageResult<Transaction>,
     block_filter: Option<u64>,
+    address_filter: Option<Address>,
+    from_node: bool,
 ) -> HtmlPage {
-    let base_url = match block_filter {
-        Some(b) => format!("/txs?block={b}"),
-        None => "/txs".to_string(),
+    let filters: Vec<String> = block_filter
+        .map(|b| format!("block={b}"))
+        .into_iter()
+        .chain(address_filter.map(|a| format!("a={}", a.to_checksum())))
+        .collect();
+    let base_url = match filters.is_empty() {
+        true => "/txs".to_string(),
+        false => format!("/txs?{}", filters.join("&")),
     };
     let subtitle = match block_filter {
         Some(b) => format!("For Block #{b}"),
@@ -669,7 +676,12 @@ pub fn txs_page(
             div class="card" {
                 div class="card-header" {
                     span class="small muted" {
-                        "Indexed transactions: " (page.total_text())
+                        @if from_node {
+                            "Transactions in this block: " (page.total_text())
+                            ". It is not indexed, so they come from the node and are missing in lists of accounts."
+                        } @else {
+                            "Indexed transactions: " (page.total_text())
+                        }
                     }
                     span class="xsmall muted" { "Click 'Age' or 'Txn Fee' headers to toggle units" }
                 }
@@ -2256,18 +2268,25 @@ pub fn apis_page(stats: &ChainStats) -> HtmlPage {
 }
 
 pub fn simulate_page(stats: &ChainStats, prefill_tx: Option<&Transaction>) -> HtmlPage {
+    // The example call is a contract of Mainnet.
+    let example = |text: &str| match stats.chain_id {
+        1 => text.to_string(),
+        _ => String::new(),
+    };
     let from = prefill_tx
         .map(|t| t.from.to_checksum())
-        .unwrap_or_else(|| "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045".to_string());
-    let to = prefill_tx
-        .and_then(|t| t.to.map(|a| a.to_checksum()))
-        .unwrap_or_else(|| "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2".to_string());
+        .unwrap_or_else(|| example("0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"));
+    let to = match prefill_tx {
+        // Empty for a contract creation.
+        Some(tx) => tx.to.map(|a| a.to_checksum()).unwrap_or_default(),
+        None => example("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"),
+    };
     let value_wei = prefill_tx
         .map(|t| t.value_wei.to_string())
         .unwrap_or_else(|| "0".to_string());
     let data_hex = prefill_tx
         .map(|t| format!("0x{}", hex::encode(&t.input)))
-        .unwrap_or_else(|| "0x95d89b41".to_string()); // symbol()
+        .unwrap_or_else(|| example("0x95d89b41")); // symbol()
     let block_tag = prefill_tx
         .map(|t| t.block_number.saturating_sub(1).to_string())
         .unwrap_or_else(|| "latest".to_string());
@@ -2291,7 +2310,7 @@ pub fn simulate_page(stats: &ChainStats, prefill_tx: Option<&Transaction>) -> Ht
                         }
                         div style="margin-bottom:12px;" {
                             div class="stat-label" { "To (Target Contract / Address)" }
-                            input name="to" type="text" class="fn-input" value=(to) required;
+                            input name="to" type="text" class="fn-input" value=(to) placeholder="Empty to create a contract with the calldata as init code";
                         }
                         div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px;" {
                             div {

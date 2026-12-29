@@ -280,7 +280,12 @@ fn decode_list<'a>(
     let mut at = 0usize;
     let mut items = Vec::new();
     for ty in types {
-        items.push(decode_at(frame, head_size, at, ty, budget)?);
+        let item = decode_at(frame, head_size, at, ty, budget)?;
+        items.push(match ty {
+            // Quoted, because a text can contain the separator or be empty.
+            AbiType::String => format!("{item:?}"),
+            _ => item,
+        });
         at = at.checked_add(ty.head_size()?)?;
     }
     Some(items.join(", "))
@@ -370,7 +375,21 @@ mod tests {
                     "6869000000000000000000000000000000000000000000000000000000000000",
                 ]
             ),
-            some(&["[(42, hi)]", "5"])
+            some(&["[(42, \"hi\")]", "5"])
+        );
+    }
+
+    #[test]
+    fn texts_in_lists_keep_their_limits() {
+        let text = |s: &str| format!("{:0<64}", hex::encode(s));
+        let one = |len: &str, s: &str| decode(&["string[]"], &["20", "1", "20", len, &text(s)]);
+        assert_eq!(one("0", ""), some(&["[\"\"]"]));
+        assert_eq!(one("4", "a, b"), some(&["[\"a, b\"]"]));
+        assert_eq!(one("1", "\""), some(&["[\"\\\"\"]"]));
+        assert_eq!(decode(&["string[]"], &["20", "0"]), some(&["[]"]));
+        assert_eq!(
+            decode(&["string"], &["20", "4", &text("a, b")]),
+            some(&["a, b"])
         );
     }
 

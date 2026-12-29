@@ -186,17 +186,46 @@ pub fn matching_failure(root: &CallTrace) -> Option<&CallTrace> {
 #[derive(Debug, Clone, Deserialize)]
 pub struct SimulationRequest {
     pub from: Option<String>,
-    pub to: String,
+    /// Empty to create a contract with `data` as its init code.
+    #[serde(default)]
+    pub to: Option<String>,
     pub value_wei: Option<String>,
     pub data: Option<String>,
     pub block_tag: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Success,
+    /// The contract gave up, possibly with a reason.
+    Reverted,
+    /// The EVM stopped it, for example because it ran out of gas.
+    Halted,
+    /// It never ran, because of the request or of the node.
+    NotExecuted,
+}
+
+impl Outcome {
+    fn of_error(err: &RpcError) -> Self {
+        let RpcError::Rpc { code, message, .. } = err else {
+            return Self::NotExecuted;
+        };
+        // Nodes use code 3 for both, and some use a general code when there is no reason.
+        if message.to_lowercase().contains("execution reverted") {
+            Self::Reverted
+        } else if *code == 3 {
+            Self::Halted
+        } else {
+            Self::NotExecuted
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SimulationResult {
     pub ok: bool,
-    /// The call ran and reverted. If neither this nor `ok` is set, it did not run.
-    pub reverted: bool,
+    pub outcome: Outcome,
     pub gas_estimate: Option<u64>,
     pub return_data: String,
     pub decoded_revert: Option<String>,
@@ -209,7 +238,7 @@ impl SimulationResult {
     fn not_executed(error: String) -> Self {
         Self {
             ok: false,
-            reverted: false,
+            outcome: Outcome::NotExecuted,
             gas_estimate: None,
             return_data: "0x".to_string(),
             decoded_revert: None,
@@ -244,7 +273,17 @@ pub async fn simulate_transaction(
     if let Some(from) = req.from.as_deref().filter(|s| !s.trim().is_empty()) {
         call_obj.insert("from".into(), json!(from.trim()));
     }
-    call_obj.insert("to".into(), json!(req.to.trim()));
+    let given = |field: &Option<String>| field.as_deref().is_some_and(|s| !s.trim().is_empty());
+    match req.to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(to) => {
+            call_obj.insert("to".into(), json!(to));
+        }
+        None if given(&req.data) => {}
+        None => {
+            let error = "enter a target, or init code to create a contract".to_string();
+            return SimulationResult::not_executed(error);
+        }
+    }
     if let Some(val) = req.value_wei.as_deref().filter(|s| !s.trim().is_empty()) {
         let trimmed = val.trim();
         let hex_val = if trimmed.starts_with("0x") {
@@ -284,7 +323,7 @@ pub async fn simulate_transaction(
     match call_res {
         Ok(ret_bytes) => SimulationResult {
             ok: true,
-            reverted: false,
+            outcome: Outcome::Success,
             gas_estimate,
             return_data: format!("0x{}", hex::encode(&ret_bytes)),
             decoded_revert: None,
@@ -294,11 +333,13 @@ pub async fn simulate_transaction(
         },
         Err(err) => {
             let err_str = err.to_string();
-            let decoded_revert = extract_revert_from_rpc_err(&err);
+            let decoded_revert = match Outcome::of_error(&err) {
+                Outcome::Reverted => extract_revert_from_rpc_err(&err),
+                _ => None,
+            };
             SimulationResult {
                 ok: false,
-                // Everything else is a problem of the node or of the request.
-                reverted: matches!(err, RpcError::Rpc { code: 3, .. }),
+                outcome: Outcome::of_error(&err),
                 gas_estimate,
                 return_data: "0x".to_string(),
                 decoded_revert,

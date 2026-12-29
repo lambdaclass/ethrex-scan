@@ -271,7 +271,16 @@ impl ExplorerStore for MemoryStore {
     ) -> Result<PageResult<Transaction>> {
         let guard = self.inner.read();
         let hashes: Vec<H256> = if let Some(bnum) = block_filter {
-            guard.txs_by_block.get(&bnum).cloned().unwrap_or_default()
+            let mut hashes = guard.txs_by_block.get(&bnum).cloned().unwrap_or_default();
+            if let Some(address) = address_filter {
+                hashes.retain(|h| {
+                    guard
+                        .txs_by_hash
+                        .get(h)
+                        .is_some_and(|t| t.involves(address))
+                });
+            }
+            hashes
         } else if let Some(addr) = address_filter {
             guard
                 .txs_by_address
@@ -301,11 +310,12 @@ impl ExplorerStore for MemoryStore {
         &self,
         token_filter: Option<Address>,
         address_filter: Option<Address>,
+        standard: Option<TokenStandard>,
         page: usize,
         page_size: usize,
     ) -> Result<PageResult<TokenTransfer>> {
         let guard = self.inner.read();
-        let indices: Vec<usize> = match (token_filter, address_filter) {
+        let mut indices: Vec<usize> = match (token_filter, address_filter) {
             (Some(tok), Some(addr)) => guard
                 .transfers_by_token
                 .get(&tok)
@@ -332,6 +342,9 @@ impl ExplorerStore for MemoryStore {
                 .unwrap_or_default(),
             (None, None) => (0..guard.token_transfers.len()).rev().collect(),
         };
+        if let Some(standard) = standard {
+            indices.retain(|&i| guard.token_transfers[i].standard == standard);
+        }
         let page_idxs = paginate(&indices, page, page_size);
         let items = page_idxs
             .items

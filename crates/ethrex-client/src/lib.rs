@@ -7,6 +7,7 @@ use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -671,32 +672,34 @@ impl EthrexClient {
         }
     }
 
-    /// Fetches live pending mempool transactions via `txpool_content`, falling back to `eth_getBlockByNumber("pending", true)`.
-    pub async fn get_pending_transactions(&self, limit: usize) -> Vec<RpcTransaction> {
-        if let Ok(val) = self.call_raw("txpool_content", json!([])).await
-            && let Some(pending) = val.get("pending").and_then(|v| v.as_object())
-        {
-            let mut out = Vec::new();
-            'outer: for nonces in pending.values() {
-                if let Some(nmap) = nonces.as_object() {
-                    for tx_val in nmap.values() {
-                        if let Ok(tx) = serde_json::from_value::<RpcTransaction>(tx_val.clone()) {
-                            out.push(tx);
-                            if out.len() >= limit {
-                                break 'outer;
-                            }
-                        }
-                    }
+    /// Transactions of the mempool that can be included next. Without `txpool_content`, those of
+    /// the pending block. An error if the node offers neither.
+    pub async fn get_pending_transactions(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<RpcTransaction>, RpcError> {
+        #[derive(Deserialize)]
+        struct Pool {
+            pending: BTreeMap<String, BTreeMap<String, RpcTransaction>>,
+        }
+        match self.call::<Pool>("txpool_content", json!([])).await {
+            Ok(pool) => {
+                let by_sender = pool.pending.into_values();
+                let txs = by_sender.flat_map(|by_nonce| by_nonce.into_values());
+                Ok(txs.take(limit).collect())
+            }
+            Err(RpcError::Rpc { .. }) => {
+                #[derive(Deserialize)]
+                struct PendingBlock {
+                    transactions: Vec<RpcTransaction>,
                 }
+                let block: PendingBlock = self
+                    .call("eth_getBlockByNumber", json!(["pending", true]))
+                    .await?;
+                Ok(block.transactions.into_iter().take(limit).collect())
             }
-            if !out.is_empty() {
-                return out;
-            }
+            Err(err) => Err(err),
         }
-        if let Ok(Some(blk)) = self.get_block_by_tag("pending").await {
-            return blk.transactions.into_iter().take(limit).collect();
-        }
-        Vec::new()
     }
 }
 
