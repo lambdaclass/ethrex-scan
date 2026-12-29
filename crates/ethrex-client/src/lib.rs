@@ -582,8 +582,11 @@ impl EthrexClient {
         hex.parse::<H256>().map_err(|_| RpcError::MissingResult)
     }
 
-    pub async fn estimate_gas(&self, call_obj: Value) -> Result<u64, RpcError> {
-        let hex: String = self.call("eth_estimateGas", json!([call_obj])).await?;
+    /// The gas that a call would take on the state of `block_tag`.
+    pub async fn estimate_gas(&self, call_obj: Value, block_tag: &str) -> Result<u64, RpcError> {
+        let hex: String = self
+            .call("eth_estimateGas", json!([call_obj, block_tag]))
+            .await?;
         quantity_u64(&hex)
     }
 
