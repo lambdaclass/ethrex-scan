@@ -1,7 +1,7 @@
 use ethrex_scan_client::{EthrexClient, RpcError, decode_hex_bytes};
 use ethrex_scan_decoder::decode_revert_reason;
 use ethrex_scan_primitives::{
-    Address, CallTrace, TokenStandard, Transaction, format_eth, format_token_amount,
+    AccountDiff, Address, CallTrace, TokenStandard, Transaction, format_eth, format_token_amount,
     lookup_known_token, parse_hex_u128,
 };
 use serde::{Deserialize, Serialize};
@@ -25,12 +25,15 @@ pub struct AccountBalanceChange {
     pub deltas: Vec<AssetDelta>,
 }
 
-/// Computes a Tenderly/Phalcon-style consolidated Net Balance Changes Matrix
-/// across ETH (value + gas fee + builder tip) and all ERC-20/721/1155 transfers.
+/// The net asset changes of a transaction: ether, and ERC-20/721/1155 transfers from its logs.
+///
+/// With `state_diff` the ether changes are exact. Without it they are derived from the value and
+/// the fee of the transaction, which misses ether that contracts moved.
 pub fn compute_balance_changes(
     tx: &Transaction,
     block_miner: Option<Address>,
     base_fee_per_gas: Option<u128>,
+    state_diff: Option<&[AccountDiff]>,
 ) -> Vec<AccountBalanceChange> {
     let mut eth_net: BTreeMap<Address, i128> = BTreeMap::new();
     let mut erc20_net: BTreeMap<(Address, Address), i128> = BTreeMap::new();
@@ -115,6 +118,25 @@ pub fn compute_balance_changes(
 
     let mut by_addr: BTreeMap<Address, Vec<AssetDelta>> = BTreeMap::new();
 
+    if let Some(diff) = state_diff {
+        for account in diff {
+            let Some(change) = &account.balance else {
+                continue;
+            };
+            let (is_positive, amount) = change.delta();
+            by_addr
+                .entry(account.address)
+                .or_default()
+                .push(AssetDelta {
+                    symbol: "ETH".to_string(),
+                    token_address: None,
+                    standard: "Native".to_string(),
+                    is_positive,
+                    formatted_amount: format_token_amount(&amount.to_hex(), 18),
+                });
+        }
+        eth_net.clear();
+    }
     for (addr, delta) in eth_net {
         if delta == 0 {
             continue;
@@ -163,6 +185,22 @@ pub fn compute_balance_changes(
     // Put sender first for intuitive reading
     out.sort_by_key(|c| if c.address == tx.from { 0 } else { 1 });
     out
+}
+
+/// The call that caused a failed transaction to fail: the deepest frame that failed with the
+/// same return data as the transaction.
+pub fn failing_frame(root: &CallTrace) -> Option<&CallTrace> {
+    root.error.as_ref()?;
+    let mut frame = root;
+    while let Some(cause) = frame
+        .calls
+        .iter()
+        .rev()
+        .find(|c| c.error.is_some() && !c.output.is_empty() && c.output == root.output)
+    {
+        frame = cause;
+    }
+    Some(frame)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -347,7 +385,7 @@ mod tests {
             }],
         };
 
-        let changes = compute_balance_changes(&tx, None, None);
+        let changes = compute_balance_changes(&tx, None, None, None);
         assert_eq!(changes.len(), 2);
         assert_eq!(changes[0].address, sender);
         assert!(
@@ -356,5 +394,34 @@ mod tests {
                 .iter()
                 .any(|d| d.symbol == "USDC" && d.is_positive && d.formatted_amount == "1,000")
         );
+    }
+
+    #[test]
+    fn the_failing_frame_is_the_deepest_one_with_the_same_revert_data() {
+        let frame = |to: u8, output: &[u8], error: Option<&str>, calls: Vec<CallTrace>| CallTrace {
+            call_type: "CALL".into(),
+            from: Address::ZERO,
+            to: Some(Address([to; 20])),
+            value_wei: 0,
+            gas: 0,
+            gas_used: 0,
+            input: vec![],
+            output: output.to_vec(),
+            error: error.map(str::to_string),
+            calls,
+        };
+        let reverted = Some("execution reverted");
+        // The first child fails for another reason, which the root handles.
+        let root = frame(
+            1,
+            &[9],
+            reverted,
+            vec![
+                frame(2, &[5], reverted, vec![]),
+                frame(3, &[9], reverted, vec![frame(4, &[9], reverted, vec![])]),
+            ],
+        );
+        assert_eq!(failing_frame(&root).unwrap().to, Some(Address([4; 20])));
+        assert!(failing_frame(&frame(1, &[], None, vec![])).is_none());
     }
 }

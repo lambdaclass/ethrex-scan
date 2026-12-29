@@ -1,10 +1,13 @@
 pub mod abi;
 pub mod opcodes;
 pub mod openchain;
+mod signatures;
+mod value;
 
 pub use abi::*;
 pub use opcodes::{DisassembledOp, disassemble_bytecode};
 pub use openchain::{lookup_event_signature, lookup_function_signature};
+pub use signatures::known_function_signature;
 
 use ethrex_scan_primitives::{
     Address, H256, LogEntry, TokenStandard, TokenTransfer, format_eth, format_token_amount,

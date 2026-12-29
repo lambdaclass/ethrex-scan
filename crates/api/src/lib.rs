@@ -62,6 +62,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/txs/pending", get(api_pending_txs))
         .route("/api/v1/txs/{hash}", get(api_tx_detail))
         .route("/api/v1/txs/{hash}/trace", get(api_tx_trace))
+        .route("/api/v1/txs/{hash}/state-diff", get(api_tx_state_diff))
         .route("/api/v1/tx/broadcast", post(api_broadcast_tx))
         .route("/api/v1/address/{address}", get(api_address_summary))
         .route("/api/v1/approvals/{address}", get(api_token_approvals))
@@ -908,6 +909,25 @@ async fn api_tx_trace(State(state): State<ApiState>, Path(hash): Path<String>) -
     match state.client.debug_trace_transaction(h).await {
         Ok(trace) => Json(json!(trace)),
         Err(e) => Json(json!({ "error": format!("ethrex trace unavailable: {e}") })),
+    }
+}
+
+async fn api_tx_state_diff(
+    State(state): State<ApiState>,
+    Path(hash): Path<String>,
+) -> (StatusCode, Json<Value>) {
+    let Ok(h) = hash.parse::<H256>() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid tx hash" })),
+        );
+    };
+    match state.client.debug_state_diff(h).await {
+        Ok(diff) => (StatusCode::OK, Json(json!(diff))),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": format!("the node could not trace it: {e}") })),
+        ),
     }
 }
 

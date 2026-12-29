@@ -1,3 +1,4 @@
+pub mod execution;
 pub mod highlight;
 pub mod layout;
 pub mod pages;
@@ -28,6 +29,7 @@ use ethrex_scan_storage::ExplorerStore;
 use ethrex_scan_verifier::{
     EnsResolver, SourcifyClient, compute_normalized_code_hash, detect_proxy, merge_abi_jsons,
 };
+use execution::{ExecutionView, Failure, Functions};
 use layout::HtmlPage;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -351,27 +353,32 @@ async fn tx_detail(
         .map(|p| p.items)
         .unwrap_or_default();
 
-    let (trace, trace_err) = if tab == "traces" || (tab == "internaltx" && internal_txs.is_empty())
-    {
-        match state.client.debug_trace_transaction(hash).await {
-            Ok(t) => {
-                if internal_txs.is_empty() {
-                    let flat = flatten_call_trace(&t, tx.block_number, tx.hash, tx.timestamp);
-                    if !flat.is_empty() {
-                        let _ = state.store.insert_internal_txs(flat.clone()).await;
-                        internal_txs = flat;
-                    }
+    let store = state.store.as_ref();
+    let mut execution = ExecutionView::default();
+    let explain_failure = !tx.status && tab == "overview";
+    if tab == "traces" || (tab == "internaltx" && internal_txs.is_empty()) || explain_failure {
+        let trace = state.client.debug_trace_transaction(hash).await;
+        if let Ok(trace) = &trace {
+            if internal_txs.is_empty() {
+                let flat = flatten_call_trace(trace, tx.block_number, tx.hash, tx.timestamp);
+                if !flat.is_empty() {
+                    let _ = store.insert_internal_txs(flat.clone()).await;
+                    internal_txs = flat;
                 }
-                (Some(t), None)
             }
-            Err(e) => (
-                None,
-                Some(format!("ethrex debug_traceTransaction unavailable: {e}")),
-            ),
+            if tab == "traces" {
+                execution.functions = Functions::resolve(store, trace).await;
+            }
+            if explain_failure {
+                execution.failure = Failure::find(store, trace).await;
+            }
         }
-    } else {
-        (None, None)
-    };
+        execution.trace = Some(trace.map_err(|e| e.to_string()));
+    }
+    if tab == "state" {
+        let diff = state.client.debug_state_diff(hash).await;
+        execution.state_diff = Some(diff.map_err(|e| e.to_string()));
+    }
 
     let block_meta = state
         .store
@@ -383,6 +390,10 @@ async fn tx_detail(
         &tx,
         block_meta.as_ref().map(|b| b.miner),
         block_meta.as_ref().and_then(|b| b.base_fee_per_gas),
+        execution
+            .state_diff
+            .as_ref()
+            .and_then(|d| d.as_deref().ok()),
     );
 
     pages::tx_detail_page(
@@ -392,8 +403,7 @@ async fn tx_detail(
         decoded_input.as_ref(),
         &balance_changes,
         &internal_txs,
-        trace.as_ref(),
-        trace_err.as_deref(),
+        &execution,
     )
     .into_response()
 }

@@ -1,4 +1,5 @@
 pub mod beacon;
+mod state_diff;
 pub use beacon::{BeaconError, BeaconStatus, ConsensusBlockInfo, EthlambdaClient};
 
 use ethrex_scan_primitives::{Address, CallTrace, H256, parse_hex_u64, parse_hex_u128};

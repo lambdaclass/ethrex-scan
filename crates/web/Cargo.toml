@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+futures.workspace = true
 axum.workspace = true
 ethrex-scan-client.workspace = true
 ethrex-scan-debugger.workspace = true

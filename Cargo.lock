@@ -735,6 +735,7 @@ dependencies = [
  "ethrex-scan-primitives",
  "ethrex-scan-storage",
  "ethrex-scan-verifier",
+ "futures",
  "hex",
  "maud",
  "serde",

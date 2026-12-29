@@ -92,11 +92,12 @@ We measure competitiveness objectively—not by guesswork:
 *Goal: Deliver Tenderly/Phalcon-grade transaction comprehension for free inside Etherscan's familiar `/tx/{hash}` flow.*
 - [x] **Net Balance Changes Matrix (`crates/debugger`)**: Consolidated table on `/tx/{hash}?tab=state` showing net ETH + gas + builder tip + ERC-20/721/1155 deltas per address
 - [x] **1-Click Replay & Simulate Tool (`/simulate`)**: Modify `from`, `to`, `value`, `calldata`, or `blockNumber` and run live `eth_call` + `eth_estimateGas` + `debug_traceCall` against `ethrex`
+- [x] **Execution views from the node's own LEVM**: the call tree, state changes and revert reasons come from `debug_traceTransaction` (`callTracer` and `prestateTracer` in `diffMode`). A running ethrex holds an exclusive lock on its datadir, so an EVM embedded in the explorer could only read a stopped node or a snapshot. The item below is for those.
 - [ ] **Direct `ethrex-levm` Inspector Integration (`crates/debugger`)**:
   - Execute transactions directly in-process against `ethrex` historical state without needing an external archive `debug_traceTransaction` endpoint or storing 50 TB of raw opcodes
   - Cache hot debug traces in Valkey / R2
-- [ ] **Decoded Interactive Call Tree Tab**: Nested `CALL`/`DELEGATECALL`/`STATICCALL`/`CREATE2` tree with decoded function names, arguments, return values, gas per frame, and exact failing frame / Solidity line highlighting
-- [ ] **Decoded Storage State Diffs**: Map modified storage slots back to Solidity state variable names (`oldValue → newValue`) using verified contract storage layouts (beats Etherscan & matches Tenderly)
+- [~] **Decoded Call Tree Tab**: function names, arguments, return values and gas per frame, and the contract and custom error that made a transaction fail. Solidity line highlighting next
+- [~] **Storage State Diffs**: changed slots, nonces and code per account (`/tx/{hash}?tab=state`, `/api/v1/txs/{hash}/state-diff`). Next: map modified storage slots back to Solidity state variable names (`oldValue → newValue`) using verified contract storage layouts (beats Etherscan & matches Tenderly)
 
 ### Milestone 5 — Modern Ethereum Protocol & DeFi Intelligence (Months 4–5)
 *Goal: Best-in-class support for 2025/2026 Ethereum upgrades (Pectra, Fusaka, Amsterdam, Blobs, AA).*
