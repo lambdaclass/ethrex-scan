@@ -128,6 +128,13 @@ impl ExplorerStore for HybridStore {
     // Lists come from the ledger if there is one, because memory only has the blocks of this run.
     // Rows that memory also has are replaced by the complete record.
 
+    async fn is_indexed(&self, number: u64) -> Result<bool> {
+        match self.readable_ledger()? {
+            Some(ch) => ch.has_block(number).await,
+            None => self.hot.is_indexed(number).await,
+        }
+    }
+
     async fn list_blocks(&self, page: usize, page_size: usize) -> Result<PageResult<Block>> {
         let Some(ch) = self.readable_ledger()? else {
             return self.hot.list_blocks(page, page_size).await;

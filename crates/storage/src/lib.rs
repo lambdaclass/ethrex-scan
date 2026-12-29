@@ -134,6 +134,11 @@ pub trait ExplorerStore: Send + Sync {
         Ok(None)
     }
 
+    /// Whether a block is in the index, whatever a list with filters shows of it.
+    async fn is_indexed(&self, number: u64) -> Result<bool> {
+        Ok(self.get_block_by_number(number).await?.is_some())
+    }
+
     /// A complete block, `None` if only the node has all of it.
     async fn get_block_by_number(&self, number: u64) -> Result<Option<Block>>;
     async fn get_block_by_hash(&self, hash: H256) -> Result<Option<Block>>;

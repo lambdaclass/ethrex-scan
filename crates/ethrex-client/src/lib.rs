@@ -34,6 +34,8 @@ pub enum RpcError {
     },
     #[error("missing result field in RPC response")]
     MissingResult,
+    #[error("the node does not offer its mempool. ethrex needs `txpool` in --http.api")]
+    NoPendingData,
     #[error("the node answered a different request")]
     WrongId,
     #[error("the node returned an invalid quantity: {0}")]
@@ -691,11 +693,16 @@ impl EthrexClient {
             Err(RpcError::Rpc { .. }) => {
                 #[derive(Deserialize)]
                 struct PendingBlock {
+                    number: String,
                     transactions: Vec<RpcTransaction>,
                 }
                 let block: PendingBlock = self
                     .call("eth_getBlockByNumber", json!(["pending", true]))
                     .await?;
+                // Some nodes answer with the latest block, whose transactions are not pending.
+                if quantity_u64(&block.number)? <= self.block_number().await? {
+                    return Err(RpcError::NoPendingData);
+                }
                 Ok(block.transactions.into_iter().take(limit).collect())
             }
             Err(err) => Err(err),

@@ -724,6 +724,16 @@ impl ClickHouseStore {
             .collect()
     }
 
+    pub async fn has_block(&self, number: u64) -> Result<bool> {
+        let sql = format!(
+            "SELECT count() AS blocks, 0 AS txs FROM {}.blocks FINAL WHERE block_number = {number}",
+            self.database
+        );
+        let rows = self.select_json_each_row::<ChCountsRow>(&sql).await?;
+        let counts = rows.first().context("ClickHouse returned no counts")?;
+        Ok(counts.blocks > 0)
+    }
+
     pub async fn query_blocks(&self, page: usize, page_size: usize) -> Result<PageResult<Block>> {
         let (page, page_size) = page_bounds(page, page_size);
         let offset = (page - 1).saturating_mul(page_size);
@@ -1179,6 +1189,8 @@ mod tests {
         assert_eq!((beyond.items.len(), beyond.total), (0, None));
         let one = store.query_txs(None, None, 0, 0).await.unwrap();
         assert_eq!(one.items.len(), 1);
+        assert!(store.has_block(5).await.unwrap());
+        assert!(!store.has_block(6).await.unwrap());
         let range = store.check_ledger().await.unwrap().unwrap();
         assert_eq!((range.first.number, range.last.number), (1, 5));
         let activity = store.token_activity(10).await.unwrap();
